@@ -104,6 +104,8 @@ export interface Customer {
   fiberCoreColor?: string;
   /** Send Admin SMS/Alert notification whenever this specific customer's link goes down */
   linkDownSmsEnabled?: boolean;
+  /** Receive MikroTik online/offline notifications; defaults to enabled */
+  networkNotificationsEnabled?: boolean;
   /** Optional MikroTik PPPoE username (populated from Username column on upload) */
   pppoeUsername?: string;
   /** Optional ONU MAC address or GPON SN */

@@ -140,6 +140,7 @@ export function detectNetworkTransitionEvents(params: {
       if (!prev) continue;
 
       const matchedCustomer = findMatchingCustomerForOnu(next, customers);
+      if (!matchedCustomer || matchedCustomer.networkNotificationsEnabled === false) continue;
       const customerName =
         matchedCustomer?.name || next.onuName || next.description || `ONU #${next.onuId}`;
       const pppoeUsername =
@@ -274,6 +275,7 @@ export function detectNetworkTransitionEvents(params: {
         if (notifiedUserKeys.has(`down::${uKey}`)) continue;
 
         const matchedCustomer = findMatchingCustomerForSession(next || prev, customers);
+        if (!matchedCustomer || matchedCustomer.networkNotificationsEnabled === false) continue;
         if (!shouldEmitLinkDown(prefs.linkDownScope, matchedCustomer)) continue;
 
         const customerName = matchedCustomer?.name || prev.username;
@@ -304,6 +306,7 @@ export function detectNetworkTransitionEvents(params: {
         if (notifiedUserKeys.has(`online::${uKey}`)) continue;
 
         const matchedCustomer = findMatchingCustomerForSession(next, customers);
+        if (!matchedCustomer || matchedCustomer.networkNotificationsEnabled === false) continue;
         const customerName = matchedCustomer?.name || next.username;
         const tjLabel = formatTjLabel(matchedCustomer?.tjNumber) || undefined;
         const ipPart = next.ipAddress ? ` · IP ${next.ipAddress}` : '';
@@ -350,6 +353,7 @@ export function buildActiveNetworkAlertsList(params: {
 
   for (const onu of oltOnus) {
     const matchedCustomer = findMatchingCustomerForOnu(onu, customers);
+    if (!matchedCustomer || matchedCustomer.networkNotificationsEnabled === false) continue;
     const customerName =
       matchedCustomer?.name || onu.onuName || onu.description || `ONU #${onu.onuId}`;
     const pppoeUsername =
@@ -411,6 +415,7 @@ export function buildActiveNetworkAlertsList(params: {
     if (session.online) continue;
     const userKey = session.username.trim().toLowerCase();
     const matchedCustomer = findMatchingCustomerForSession(session, customers);
+    if (!matchedCustomer || matchedCustomer.networkNotificationsEnabled === false) continue;
     if (coveredUsers.has(userKey)) continue;
     if (matchedCustomer && coveredUsers.has(`cust::${matchedCustomer.id}`)) continue;
 

@@ -528,8 +528,8 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       (e) => e.active && Boolean(String(e.pinHash || '').trim())
     );
 
-    // Older scripts may not match the v2.2 sheet schema; preserve fields locally during migration.
-    const isOutdatedRemote = result.schemaVersion !== '2.2';
+    // Older scripts may not preserve customer notification preferences; keep local values during migration.
+    const isOutdatedRemote = result.schemaVersion !== '2.3';
     const localCustById = new Map(db.customers.map((c) => [c.id, c]));
     const localCustByCustId = new Map(
       db.customers.filter((c) => c.custId).map((c) => [c.custId.toLowerCase(), c])
@@ -542,6 +542,10 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
           if (!prev) return rc;
           return {
             ...rc,
+            networkNotificationsEnabled:
+              typeof rc.networkNotificationsEnabled === 'boolean'
+                ? rc.networkNotificationsEnabled
+                : prev.networkNotificationsEnabled,
             pppoeUsername: rc.pppoeUsername || prev.pppoeUsername,
             onuMac: rc.onuMac || prev.onuMac,
             oltToTjMeters: rc.oltToTjMeters ?? prev.oltToTjMeters,
@@ -2232,14 +2236,14 @@ export function createApiApp(): express.Express {
       }
 
       lastAppsScriptSchemaVersion = pushResult.schemaVersion || '1.0';
-      const isOutdatedScript = lastAppsScriptSchemaVersion !== '2.2';
+      const isOutdatedScript = lastAppsScriptSchemaVersion !== '2.3';
       res.json({
         ok: true,
         direction: 'push',
         schemaVersion: lastAppsScriptSchemaVersion,
         outdatedScript: isOutdatedScript,
         message: isOutdatedScript
-          ? 'ডাটা পাঠানো হয়েছে, তবে Apps Script v2.2 আপডেট প্রয়োজন। নতুন Code.gs বসিয়ে setup() চালান, তারপর Deploy → Manage deployments → Edit → New version দিয়ে redeploy করুন।'
+          ? 'ডাটা পাঠানো হয়েছে, তবে Apps Script v2.3 আপডেট প্রয়োজন। নতুন Code.gs বসিয়ে setup() চালান, তারপর Deploy → Manage deployments → Edit → New version দিয়ে redeploy করুন।'
           : 'গ্রাহক (PPPoE Username সহ), পেমেন্ট, PON/TJ এবং network diagram ডাটা Google Sheet-এ সেভ হয়েছে।',
         syncedAt: new Date().toISOString(),
         counts: {
@@ -3044,6 +3048,34 @@ export function createApiApp(): express.Express {
       const enabled = Boolean(req.body?.enabled);
       if (enabled) target.linkDownSmsEnabled = true;
       else delete target.linkDownSmsEnabled;
+      target.updatedAt = new Date().toISOString();
+      await persistDatabase(db);
+      res.json({ ok: true, customer: target });
+    }
+  );
+
+  app.patch(
+    '/api/customers/:id/network-notifications',
+    requireAuth,
+    async (req: AuthedRequest, res) => {
+      const emp = req.employee!;
+      if (
+        !emp.permissions.customers &&
+        !emp.permissions.mikrotik &&
+        !emp.permissions.networkDiagram &&
+        emp.role !== 'Admin'
+      ) {
+        res.status(403).json({ error: 'Permission denied to update customer notifications.' });
+        return;
+      }
+      const target = db.customers.find((c) => c.id === req.params.id);
+      if (!target) {
+        res.status(404).json({ error: 'Customer not found.' });
+        return;
+      }
+      const enabled = req.body?.enabled !== false;
+      if (enabled) delete target.networkNotificationsEnabled;
+      else target.networkNotificationsEnabled = false;
       target.updatedAt = new Date().toISOString();
       await persistDatabase(db);
       res.json({ ok: true, customer: target });
@@ -3885,11 +3917,11 @@ export function createApiApp(): express.Express {
           sheetsWarning = `Google Sheet-এ সেভ করতে সমস্যা হয়েছে: ${persistRes.error || 'Unknown error'}`;
         } else if (
           isSheetsDatabaseConfigured(db.appsScriptUrl) &&
-          persistRes.schemaVersion !== '2.2'
+          persistRes.schemaVersion !== '2.3'
         ) {
           sheetsSaved = false;
           sheetsWarning =
-            'আপনার Google Apps Script এখনো v2.2 নয় — নতুন Code.gs বসিয়ে setup() চালান, তারপর Deploy → Manage deployments → Edit → New version দিয়ে redeploy করুন এবং Sync দিন।';
+            'আপনার Google Apps Script এখনো v2.3 নয় — নতুন Code.gs বসিয়ে setup() চালান, তারপর Deploy → Manage deployments → Edit → New version দিয়ে redeploy করুন এবং Sync দিন।';
         }
       }
       res.json({

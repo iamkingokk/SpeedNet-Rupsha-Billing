@@ -61,6 +61,7 @@ interface CustomersViewProps {
   areas?: PonArea[];
   tjBoxes?: PonTjBox[];
   mikrotikSessions?: MikrotikSession[];
+  mikrotikStatusAvailable?: boolean;
   oltOnus?: VsolOnuRecord[];
   referenceDate: string;
   onCreateCustomer: (payload: {
@@ -110,7 +111,7 @@ interface CustomersViewProps {
       isNewConnection?: boolean;
     }
   ) => Promise<void>;
-  onToggleLinkDownAlert?: (id: string, enabled: boolean) => Promise<void>;
+  onToggleNetworkNotifications?: (id: string, enabled: boolean) => Promise<void>;
   onDeleteCustomer: (id: string) => Promise<void>;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
 }
@@ -122,20 +123,32 @@ type StatusFilter =
   | 'Expiring Soon'
   | 'Expired'
   | 'Due'
-  | 'LinkDownAlert';
+  | 'LinkDownAlert'
+  | 'mikrotik-online'
+  | 'mikrotik-offline';
 
-function CustomerConnectionIcon({ session }: { session?: MikrotikSession }) {
-  if (!session) return null;
+function getCustomerMikrotikStatus(
+  customer: Customer,
+  sessions: MikrotikSession[],
+  statusAvailable: boolean
+): boolean | null {
+  const session = findMatchingSessionForCustomer(customer, sessions);
+  if (session) return session.online;
+  return statusAvailable ? false : null;
+}
 
-  const label = session.online ? 'Online' : 'Offline';
-  const Icon = session.online ? Wifi : WifiOff;
+function CustomerConnectionIcon({ online }: { online: boolean | null }) {
+  if (online === null) return null;
+
+  const label = online ? 'Online' : 'Offline';
+  const Icon = online ? Wifi : WifiOff;
 
   return (
     <span
       role="img"
       aria-label={`MikroTik ${label}`}
       title={`MikroTik ${label}`}
-      className={`inline-flex shrink-0 ${session.online ? 'text-amber-400' : 'text-slate-400'}`}
+      className={`inline-flex shrink-0 ${online ? 'text-amber-400' : 'text-slate-400'}`}
     >
       <Icon className="h-3.5 w-3.5" />
     </span>
@@ -148,11 +161,12 @@ export function CustomersView({
   areas = [],
   tjBoxes = [],
   mikrotikSessions = [],
+  mikrotikStatusAvailable = false,
   oltOnus = [],
   referenceDate,
   onCreateCustomer,
   onUpdateCustomer,
-  onToggleLinkDownAlert,
+  onToggleNetworkNotifications,
   onDeleteCustomer,
   onOpenWhatsApp,
 }: CustomersViewProps) {
@@ -262,9 +276,30 @@ export function CustomersView({
     [customers]
   );
 
+  const mikrotikConnectionCounts = useMemo(() => {
+    const counts = { online: 0, offline: 0 };
+    for (const customer of customers) {
+      const online = getCustomerMikrotikStatus(
+        customer,
+        mikrotikSessions,
+        mikrotikStatusAvailable
+      );
+      if (online === null) continue;
+      if (online) counts.online += 1;
+      else counts.offline += 1;
+    }
+    return counts;
+  }, [customers, mikrotikSessions, mikrotikStatusAvailable]);
+
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
     const matched = customers.filter((c) => {
+      if (statusFilter === 'mikrotik-online' || statusFilter === 'mikrotik-offline') {
+        const online = getCustomerMikrotikStatus(c, mikrotikSessions, mikrotikStatusAvailable);
+        if (online === null) return false;
+        if (statusFilter === 'mikrotik-online' && !online) return false;
+        if (statusFilter === 'mikrotik-offline' && online) return false;
+      }
       const effective = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
       if (statusFilter === 'Due' && getCustomerDueAmount(c) <= 0) return false;
       if (statusFilter === 'LinkDownAlert' && !c.linkDownSmsEnabled) return false;
@@ -276,6 +311,8 @@ export function CustomersView({
         statusFilter !== 'Due' &&
         statusFilter !== 'LinkDownAlert' &&
         statusFilter !== 'New Connection' &&
+        statusFilter !== 'mikrotik-online' &&
+        statusFilter !== 'mikrotik-offline' &&
         effective !== statusFilter
       ) {
         return false;
@@ -325,6 +362,7 @@ export function CustomersView({
     areas,
     customers,
     mikrotikSessions,
+    mikrotikStatusAvailable,
     ponFilter,
     pons,
     referenceDate,
@@ -565,11 +603,53 @@ export function CustomersView({
                   : sf === 'New Connection'
                     ? `${NEW_CONNECTION_TAG_LABEL} (${newConnectionCount})`
                     : sf === 'LinkDownAlert'
-                      ? `Alert ON (${alertEnabledCount})`
+                      ? `SMS Alert ON (${alertEnabledCount})`
                       : sf}
               </button>
             ))}
           </div>
+        </div>
+
+        <div
+          className="flex items-center gap-2 self-start lg:self-auto shrink-0"
+          aria-label="MikroTik customer connection counts"
+        >
+          <button
+            type="button"
+            aria-pressed={statusFilter === 'mikrotik-online'}
+            onClick={() =>
+              setStatusFilter((current) =>
+                current === 'mikrotik-online' ? 'all' : 'mikrotik-online'
+              )
+            }
+            title="Software customer matched to an online MikroTik session"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-bold transition-colors ${
+              statusFilter === 'mikrotik-online'
+                ? 'border-amber-500 bg-amber-100 text-amber-900 dark:border-amber-500 dark:bg-amber-950/60 dark:text-amber-200'
+                : 'border-amber-300/70 bg-amber-50/80 text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/30 dark:text-amber-300'
+            }`}
+          >
+            <Wifi className="h-3.5 w-3.5 text-amber-400" />
+            Online {mikrotikConnectionCounts.online}
+          </button>
+          <button
+            type="button"
+            aria-pressed={statusFilter === 'mikrotik-offline'}
+            onClick={() =>
+              setStatusFilter((current) =>
+                current === 'mikrotik-offline' ? 'all' : 'mikrotik-offline'
+              )
+            }
+            title="Software customer matched to an offline MikroTik session"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-bold transition-colors ${
+              statusFilter === 'mikrotik-offline'
+                ? 'border-slate-500 bg-slate-200 text-slate-900 dark:border-slate-500 dark:bg-slate-700 dark:text-white'
+                : 'border-slate-300/80 bg-slate-100/80 text-slate-600 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300'
+            }`}
+          >
+            <WifiOff className="h-3.5 w-3.5 text-slate-400" />
+            Offline {mikrotikConnectionCounts.offline}
+          </button>
         </div>
 
         <button
@@ -592,7 +672,11 @@ export function CustomersView({
           ) : (
             filteredCustomers.map((c) => {
               const effective = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
-              const mikrotikSession = findMatchingSessionForCustomer(c, mikrotikSessions);
+              const mikrotikOnline = getCustomerMikrotikStatus(
+                c,
+                mikrotikSessions,
+                mikrotikStatusAvailable
+              );
               const isExpired = effective === 'Expired';
               const isExpiringSoon = effective === 'Expiring Soon';
               const paid = isCustomerPaid(c, referenceDate);
@@ -607,7 +691,7 @@ export function CustomersView({
                         <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
                           {c.name}
                         </p>
-                        <CustomerConnectionIcon session={mikrotikSession} />
+                        <CustomerConnectionIcon online={mikrotikOnline} />
                         {newConnDays !== null && (
                           <span
                             title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন (${formatLongDate(c.newConnectionUntil || '')} পর্যন্ত)`}
@@ -695,31 +779,34 @@ export function CustomersView({
                     </div>
                   </div>
                   <div className="flex items-center gap-2 pt-0.5">
-                    {onToggleLinkDownAlert && (
+                    {onToggleNetworkNotifications && (
                       <button
                         type="button"
                         disabled={togglingAlertId === c.id}
                         onClick={async () => {
                           setTogglingAlertId(c.id);
                           try {
-                            await onToggleLinkDownAlert(c.id, !c.linkDownSmsEnabled);
+                            await onToggleNetworkNotifications(
+                              c.id,
+                              c.networkNotificationsEnabled === false
+                            );
                           } finally {
                             setTogglingAlertId(null);
                           }
                         }}
-                        aria-label={`Link-Down Alert ${c.name}`}
+                        aria-label={`Online/offline notifications ${c.name}`}
                         title={
-                          c.linkDownSmsEnabled
-                            ? 'Link-Down Alert ON'
-                            : 'Link-Down Alert OFF'
+                          c.networkNotificationsEnabled === false
+                            ? 'Online/offline notifications OFF (click to enable)'
+                            : 'Online/offline notifications ON (click to disable)'
                         }
                         className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
-                          c.linkDownSmsEnabled
+                          c.networkNotificationsEnabled !== false
                             ? 'border-amber-400 bg-amber-500/15 text-amber-700 dark:text-amber-300'
                             : 'border-slate-300/80 dark:border-slate-700 text-slate-400'
                         }`}
                       >
-                        {c.linkDownSmsEnabled ? (
+                        {c.networkNotificationsEnabled !== false ? (
                           <Bell className="h-3.5 w-3.5" />
                         ) : (
                           <BellOff className="h-3.5 w-3.5" />
@@ -783,7 +870,11 @@ export function CustomersView({
               ) : (
                 filteredCustomers.map((c) => {
                   const effective = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
-                  const mikrotikSession = findMatchingSessionForCustomer(c, mikrotikSessions);
+                  const mikrotikOnline = getCustomerMikrotikStatus(
+                    c,
+                    mikrotikSessions,
+                    mikrotikStatusAvailable
+                  );
                   const isExpired = effective === 'Expired';
                   const isExpiringSoon = effective === 'Expiring Soon';
                   const paid = isCustomerPaid(c, referenceDate);
@@ -803,7 +894,7 @@ export function CustomersView({
                       <td className="py-3.5 px-3 max-w-[260px]">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <p className="font-bold text-slate-900 dark:text-white">{c.name}</p>
-                          <CustomerConnectionIcon session={mikrotikSession} />
+                          <CustomerConnectionIcon online={mikrotikOnline} />
                           {newConnDays !== null && (
                             <span
                               title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন (${formatLongDate(c.newConnectionUntil || '')} পর্যন্ত)`}
@@ -895,31 +986,34 @@ export function CustomersView({
                       </td>
                       <td className="py-3.5 px-3">
                         <div className="flex items-center justify-end gap-1.5">
-                          {onToggleLinkDownAlert && (
+                          {onToggleNetworkNotifications && (
                             <button
                               type="button"
                               disabled={togglingAlertId === c.id}
                               onClick={async () => {
                                 setTogglingAlertId(c.id);
                                 try {
-                                  await onToggleLinkDownAlert(c.id, !c.linkDownSmsEnabled);
+                                  await onToggleNetworkNotifications(
+                                    c.id,
+                                    c.networkNotificationsEnabled === false
+                                  );
                                 } finally {
                                   setTogglingAlertId(null);
                                 }
                               }}
-                              aria-label={`Link-Down Alert ${c.name}`}
+                              aria-label={`Online/offline notifications ${c.name}`}
                               title={
-                                c.linkDownSmsEnabled
-                                  ? 'Link-Down Alert ON (ক্লিক করে বন্ধ করুন)'
-                                  : 'Link-Down Alert OFF (ক্লিক করে চালু করুন)'
+                                c.networkNotificationsEnabled === false
+                                  ? 'Online/offline notifications OFF (ক্লিক করে চালু করুন)'
+                                  : 'Online/offline notifications ON (ক্লিক করে বন্ধ করুন)'
                               }
                               className={`flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
-                                c.linkDownSmsEnabled
+                                c.networkNotificationsEnabled !== false
                                   ? 'border-amber-400 bg-amber-500/15 text-amber-700 dark:text-amber-300'
                                   : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
                               }`}
                             >
-                              {c.linkDownSmsEnabled ? (
+                              {c.networkNotificationsEnabled !== false ? (
                                 <Bell className="h-3.5 w-3.5" />
                               ) : (
                                 <BellOff className="h-3.5 w-3.5" />

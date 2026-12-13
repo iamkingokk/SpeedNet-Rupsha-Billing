@@ -497,6 +497,19 @@ export default function App() {
     [showToast]
   );
 
+  const handleToggleCustomerNotifications = useCallback(
+    async (id: string, enabled: boolean) => {
+      const res = await api.updateCustomerNetworkNotifications(id, enabled);
+      setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
+      showToast(
+        enabled
+          ? `${res.customer.name}-এর online/offline notification চালু হয়েছে।`
+          : `${res.customer.name}-এর online/offline notification বন্ধ হয়েছে।`
+      );
+    },
+    [showToast]
+  );
+
   const handleDeleteCustomer = useCallback(
     async (id: string) => {
       await api.deleteCustomer(id);
@@ -1157,10 +1170,15 @@ export default function App() {
                   areas={areas}
                   tjBoxes={tjBoxes}
                   mikrotikSessions={mikrotikSessions}
+                  mikrotikStatusAvailable={Boolean(
+                    networkSummary?.mikrotikConfigured &&
+                      networkSummary.mikrotikLastSyncAt &&
+                      !networkSummary.mikrotikLastError
+                  )}
                   referenceDate={referenceDate}
                   onCreateCustomer={handleCreateCustomer}
                   onUpdateCustomer={handleUpdateCustomer}
-                  onToggleLinkDownAlert={handleToggleCustomerLinkDownAlert}
+                  onToggleNetworkNotifications={handleToggleCustomerNotifications}
                   onDeleteCustomer={handleDeleteCustomer}
                   onOpenWhatsApp={setWhatsAppPayload}
                 />

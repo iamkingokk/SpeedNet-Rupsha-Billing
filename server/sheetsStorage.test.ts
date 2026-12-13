@@ -110,6 +110,7 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
         manualPowerDbm: -19.456,
         fiberCoreColor: 'blue',
         linkDownSmsEnabled: true,
+        networkNotificationsEnabled: false,
         onuMac: 'e0-67-b3-11-22-33',
         updatedAt: '2026-12-01T00:00:00Z',
       },
@@ -153,6 +154,7 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
   assert.equal(clean.customers[0].manualPowerDbm, -19.46);
   assert.equal(clean.customers[0].fiberCoreColor, 'blue');
   assert.equal(clean.customers[0].linkDownSmsEnabled, true);
+  assert.equal(clean.customers[0].networkNotificationsEnabled, false);
 
   // Portable backups strip removed OLT fields and secret connection configs.
   const portable = buildSanitizedPortableDatabase(dirtyDb);
@@ -162,18 +164,20 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
   assert.equal(portable.tjBoxes?.length, 2);
   assert.equal(portable.oltOnus, undefined);
   assert.equal(portable.customers[0].pppoeUsername, 'jakir_15011');
+  assert.equal(portable.customers[0].networkNotificationsEnabled, false);
   assert.equal(portable.customers[0].oltToTjMeters, undefined);
   assert.equal(portable.tjBoxes?.[0].oltToTjMeters, undefined);
   assert.equal(portable.networkDiagram?.oltLabel, 'Main OLT-01');
   assert.equal(portable.networkDiagram?.positions['pon::pon-1']?.x, 420);
 });
 
-test('google-apps-script/Code.gs v2.2 template removes legacy OLT columns and persists the remaining sheets', () => {
+test('google-apps-script/Code.gs v2.3 template removes legacy OLT columns and persists customer notification preferences', () => {
   const code = readAppsScriptTemplate();
-  assert.ok(code.includes("var SCHEMA_VERSION = '2.2';"));
+  assert.ok(code.includes("var SCHEMA_VERSION = '2.3';"));
   assert.ok(code.includes('function setup()'));
   assert.ok(code.includes('function initializeSheets(ss)'));
   assert.ok(code.includes('function removeLegacyOltData(ss)'));
+  assert.ok(code.includes('customerNetworkNotificationsJson'));
   assert.ok(code.includes('networkDiagramJson'));
   for (const sheet of [
     'Customers',

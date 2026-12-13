@@ -190,6 +190,10 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
       const fiberCoreColor = String(c.fiberCoreColor || '').trim().slice(0, 32) || undefined;
       const linkDownSmsEnabled =
         typeof c.linkDownSmsEnabled === 'boolean' ? c.linkDownSmsEnabled : undefined;
+      const networkNotificationsEnabled =
+        typeof c.networkNotificationsEnabled === 'boolean'
+          ? c.networkNotificationsEnabled
+          : undefined;
       const onuMac = c.onuMac ? normalizeMacAddress(c.onuMac) : undefined;
       const netBillNum = Number(c.netBill);
       const balNum = Number(c.balance);
@@ -205,6 +209,7 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
         ...(manualPowerDbm !== undefined ? { manualPowerDbm } : {}),
         ...(fiberCoreColor ? { fiberCoreColor } : {}),
         ...(linkDownSmsEnabled !== undefined ? { linkDownSmsEnabled } : {}),
+        ...(networkNotificationsEnabled !== undefined ? { networkNotificationsEnabled } : {}),
         onuMac,
         lastPaymentDate: c.lastPaymentDate ? normalizeSheetDate(c.lastPaymentDate) : undefined,
         newConnectionUntil: c.newConnectionUntil

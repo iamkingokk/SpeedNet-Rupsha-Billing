@@ -602,6 +602,15 @@ export const api = {
       }
     ),
 
+  updateCustomerNetworkNotifications: (id: string, enabled: boolean) =>
+    apiFetch<{ ok: boolean; customer: Customer }>(
+      `/api/customers/${encodeURIComponent(id)}/network-notifications`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+
   deleteCustomer: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/customers/${encodeURIComponent(id)}`, {
       method: 'DELETE',

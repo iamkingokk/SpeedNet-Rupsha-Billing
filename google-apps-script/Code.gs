@@ -1,5 +1,5 @@
 /**
- * SpeedNet Rupsha — Google Sheets Database API (Google Apps Script) — Schema v2.2
+ * SpeedNet Rupsha — Google Sheets Database API (Google Apps Script) — Schema v2.3
  *
  * Manages 7 structured Google Sheet tabs automatically:
  *   1. Customers         (20 cols: billing, PON, Area, TJ, TJ->User distance, PPPoE, ONU MAC, Last Logout)
@@ -23,7 +23,7 @@
  *    Apps Script page of SpeedNet Rupsha Billing Portal (or set GOOGLE_APPS_SCRIPT_URL env var).
  */
 
-var SCHEMA_VERSION = '2.2';
+var SCHEMA_VERSION = '2.3';
 var SPREADSHEET_ID_PROPERTY = 'SPREADSHEET_ID';
 
 var SHEET_CUSTOMERS = 'Customers';
@@ -426,6 +426,7 @@ function readAllData() {
   var metaBroadcasts = [];
   var metaAutoPushConfig = undefined;
   var metaNetworkDiagram = undefined;
+  var metaCustomerNotificationPrefs = undefined;
   if (metaSheet.getLastRow() > 1) {
     var mRows = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
     for (var m = 0; m < mRows.length; m++) {
@@ -467,10 +468,21 @@ function readAllData() {
         try {
           metaNetworkDiagram = JSON.parse(mVal);
         } catch (err) {}
+      } else if (mKey === 'customerNetworkNotificationsJson' && mVal) {
+        try {
+          metaCustomerNotificationPrefs = JSON.parse(mVal);
+        } catch (err) {}
       }
     }
   }
 
+  var resolvedCustomers = customers.map(function (customer) {
+    var pref = metaCustomerNotificationPrefs
+      ? metaCustomerNotificationPrefs[String(customer.id)]
+      : undefined;
+    if (typeof pref === 'boolean') customer.networkNotificationsEnabled = pref;
+    return customer;
+  });
   var resolvedPons = pons.length > 0 ? pons : metaPons;
   var resolvedAreas = areas.length > 0 ? areas : metaAreas;
   var resolvedTjs = stripOltDistanceFromTjBoxes(tjBoxes.length > 0 ? tjBoxes : metaTjs);
@@ -488,7 +500,7 @@ function readAllData() {
       !metaNetworkDiagram,
     database: {
       adminClaimed: adminClaimed,
-      customers: customers,
+      customers: resolvedCustomers,
       receipts: receipts,
       employees: employees,
       pons: resolvedPons,
@@ -657,6 +669,17 @@ function writeAllData(db) {
       }
       metaRows.push(['networkDiagramJson', networkDiagramStr]);
     }
+    var customerNotificationPrefs = {};
+    (db.customers || []).forEach(function (customer) {
+      if (customer && customer.id && customer.networkNotificationsEnabled === false) {
+        customerNotificationPrefs[String(customer.id)] = false;
+      }
+    });
+    var customerNotificationPrefsStr = JSON.stringify(customerNotificationPrefs);
+    if (customerNotificationPrefsStr.length > 40000) {
+      throw new Error('Customer notification preferences are too large to safely store in Google Sheets.');
+    }
+    metaRows.push(['customerNetworkNotificationsJson', customerNotificationPrefsStr]);
 
     replaceSheetRows(metaSheet, META_HEADERS, metaRows);
 

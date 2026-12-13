@@ -77,6 +77,17 @@ test('detectNetworkTransitionEvents emits Connection Down, Back Online, and High
       tjNumber: 'TJ-02',
       pppoeUsername: 'karim15012@sp',
     },
+    {
+      id: 'onu-unmanaged',
+      ponPort: 'EPON0/1',
+      onuId: '3',
+      macOrSn: 'AA:BB:CC:DD:EE:FF',
+      status: 'Online',
+      onuRxDbm: -19.5,
+      oltRxDbm: null,
+      distanceMeters: 500,
+      pppoeUsername: 'unmanaged-user',
+    },
   ];
 
   const nextOnus: VsolOnuRecord[] = [
@@ -90,18 +101,27 @@ test('detectNetworkTransitionEvents emits Connection Down, Back Online, and High
       status: 'Online',
       onuRxDbm: -20.4, // came back online!
     },
+    {
+      ...prevOnus[2],
+      status: 'LOS',
+      onuRxDbm: -33.0,
+    },
   ];
 
   const prevSessions: MikrotikSession[] = [
     { id: 's1', username: 'bakkar15000@sp', online: true },
     { id: 's2', username: 'karim15012@sp', online: false },
     { id: 's3', username: 'salam15013@sp', online: true },
+    { id: 's4', username: 'unmanaged-online', online: true },
+    { id: 's5', username: 'unmanaged-offline', online: false },
   ];
 
   const nextSessions: MikrotikSession[] = [
     { id: 's1', username: 'bakkar15000@sp', online: false }, // already covered by ONU down!
     { id: 's2', username: 'karim15012@sp', online: true, ipAddress: '10.20.1.12' }, // already covered by ONU online!
-    { id: 's3', username: 'salam15013@sp', online: false, lastLog: 'Terminated' }, // PPPoE-only drop!
+    { id: 's3', username: 'salam15013@sp', online: false, lastLog: 'Terminated' },
+    { id: 's4', username: 'unmanaged-online', online: false },
+    { id: 's5', username: 'unmanaged-offline', online: true },
   ];
 
   const events = detectNetworkTransitionEvents({
@@ -121,8 +141,8 @@ test('detectNetworkTransitionEvents emits Connection Down, Back Online, and High
     nowIso: '2026-12-10T00:05:00.000Z',
   });
 
-  // Expect: 1 ONU down (Abu Bakkar), 1 High dB (Abu Bakkar), 1 ONU back online (Karim Mia), 1 PPPoE-only down (salam15013@sp)
-  assert.equal(events.length, 4);
+  // Only ONU and PPPoE sessions matched to portal customers should emit notifications.
+  assert.equal(events.length, 3);
   const bakkarDown = events.find((e) => e.type === 'connection_down' && e.customerName === 'Abu Bakkar');
   assert.ok(bakkarDown);
   assert.equal(bakkarDown.pppoeUsername, 'bakkar15000@sp');
@@ -136,8 +156,49 @@ test('detectNetworkTransitionEvents emits Connection Down, Back Online, and High
   assert.ok(karimOnline);
   assert.equal(karimOnline.pppoeUsername, 'karim15012@sp');
 
-  const salamDown = events.find((e) => e.type === 'connection_down' && e.pppoeUsername === 'salam15013@sp');
-  assert.ok(salamDown);
+  assert.equal(events.some((e) => e.pppoeUsername?.startsWith('unmanaged-')), false);
+  assert.equal(events.some((e) => e.pppoeUsername === 'salam15013@sp'), false);
+});
+
+test('per-customer notification opt-outs suppress online, offline, and active issue alerts', () => {
+  const customers = sampleCustomers.map((customer) =>
+    customer.id === 'c2' ? { ...customer, networkNotificationsEnabled: false } : customer
+  );
+  const prevSessions: MikrotikSession[] = [
+    { id: 's1', username: 'bakkar15000@sp', online: true },
+    { id: 's2', username: 'karim15012@sp', online: false },
+  ];
+  const nextSessions: MikrotikSession[] = [
+    { id: 's1', username: 'bakkar15000@sp', online: false },
+    { id: 's2', username: 'karim15012@sp', online: true },
+  ];
+
+  const events = detectNetworkTransitionEvents({
+    prevOnus: [],
+    nextOnus: [],
+    prevSessions,
+    nextSessions,
+    customers,
+    prefs: {
+      notifyConnectionDown: true,
+      notifyConnectionOnline: true,
+      linkDownScope: 'all',
+    },
+    nowIso: '2026-12-10T02:00:00.000Z',
+  });
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.customerName, 'Abu Bakkar');
+  assert.equal(events[0]?.type, 'connection_down');
+
+  const activeAlerts = buildActiveNetworkAlertsList({
+    mikrotikSessions: [
+      { id: 's1', username: 'bakkar15000@sp', online: false },
+      { id: 's2', username: 'karim15012@sp', online: false },
+    ],
+    customers,
+  });
+  assert.equal(activeAlerts.length, 1);
+  assert.equal(activeAlerts[0]?.customerName, 'Abu Bakkar');
 });
 
 test('detectNetworkTransitionEvents respects linkDownScope (all vs specific vs off) and buildActiveNetworkAlertsList includes offline MikroTik sessions', () => {
@@ -192,6 +253,7 @@ test('detectNetworkTransitionEvents respects linkDownScope (all vs specific vs o
     mikrotikSessions: [
       { id: 's1', username: 'bakkar15000@sp', online: false, downtime: '12m 5s', ipAddress: '10.10.2.15' },
       { id: 's2', username: 'karim15012@sp', online: true, uptime: '1h2m' },
+      { id: 's3', username: 'unmanaged-offline', online: false },
     ],
     customers: sampleCustomers,
   });
