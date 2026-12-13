@@ -8,6 +8,8 @@ import {
   Search,
   Trash2,
   X,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type {
@@ -36,7 +38,10 @@ import {
   sortCustomersByExpiryAsc,
   toBengaliDigits,
 } from '../utils/billing';
-import { getCustomerLiveAccountStatus } from '../utils/network';
+import {
+  findMatchingSessionForCustomer,
+  getCustomerLiveAccountStatus,
+} from '../utils/network';
 import { FIBER_CORE_COLORS, resolveCoreColorInfo } from '../utils/networkTopology';
 import {
   collectUniqueAreaOptions,
@@ -118,6 +123,24 @@ type StatusFilter =
   | 'Expired'
   | 'Due'
   | 'LinkDownAlert';
+
+function CustomerConnectionIcon({ session }: { session?: MikrotikSession }) {
+  if (!session) return null;
+
+  const label = session.online ? 'Online' : 'Offline';
+  const Icon = session.online ? Wifi : WifiOff;
+
+  return (
+    <span
+      role="img"
+      aria-label={`MikroTik ${label}`}
+      title={`MikroTik ${label}`}
+      className={`inline-flex shrink-0 ${session.online ? 'text-amber-400' : 'text-slate-400'}`}
+    >
+      <Icon className="h-3.5 w-3.5" />
+    </span>
+  );
+}
 
 export function CustomersView({
   customers,
@@ -569,6 +592,7 @@ export function CustomersView({
           ) : (
             filteredCustomers.map((c) => {
               const effective = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
+              const mikrotikSession = findMatchingSessionForCustomer(c, mikrotikSessions);
               const isExpired = effective === 'Expired';
               const isExpiringSoon = effective === 'Expiring Soon';
               const paid = isCustomerPaid(c, referenceDate);
@@ -583,6 +607,7 @@ export function CustomersView({
                         <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
                           {c.name}
                         </p>
+                        <CustomerConnectionIcon session={mikrotikSession} />
                         {newConnDays !== null && (
                           <span
                             title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন (${formatLongDate(c.newConnectionUntil || '')} পর্যন্ত)`}
@@ -758,6 +783,7 @@ export function CustomersView({
               ) : (
                 filteredCustomers.map((c) => {
                   const effective = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
+                  const mikrotikSession = findMatchingSessionForCustomer(c, mikrotikSessions);
                   const isExpired = effective === 'Expired';
                   const isExpiringSoon = effective === 'Expiring Soon';
                   const paid = isCustomerPaid(c, referenceDate);
@@ -777,6 +803,7 @@ export function CustomersView({
                       <td className="py-3.5 px-3 max-w-[260px]">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <p className="font-bold text-slate-900 dark:text-white">{c.name}</p>
+                          <CustomerConnectionIcon session={mikrotikSession} />
                           {newConnDays !== null && (
                             <span
                               title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন (${formatLongDate(c.newConnectionUntil || '')} পর্যন্ত)`}
