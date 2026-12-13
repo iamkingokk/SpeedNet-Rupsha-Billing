@@ -1622,3 +1622,92 @@ export function buildOltDashboardSummary(params: {
     ledgerRows,
   };
 }
+
+export type CustomerLiveLinkState = 'online' | 'offline' | 'unlinked';
+
+export interface CustomerLiveLinkInfo {
+  state: CustomerLiveLinkState;
+  online: boolean | null;
+  matchedSession?: MikrotikSession;
+  uptime?: string;
+  downtime?: string;
+  offlineSince?: string;
+  ipAddress?: string;
+  uploadBytes: number | null;
+  downloadBytes: number | null;
+  uploadRateBps: number | null;
+  downloadRateBps: number | null;
+}
+
+export function getCustomerLiveLinkState(
+  customer: Pick<Customer, 'custId' | 'pppoeUsername' | 'onuMac' | 'lastLogout'>,
+  mikrotikSessions: MikrotikSession[]
+): CustomerLiveLinkInfo {
+  const matchedSession = findMatchingSessionForCustomer(customer, mikrotikSessions);
+  const hasRouterData = mikrotikSessions.length > 0;
+  const state: CustomerLiveLinkState = matchedSession
+    ? matchedSession.online
+      ? 'online'
+      : 'offline'
+    : hasRouterData
+      ? 'offline'
+      : 'unlinked';
+
+  const online = state === 'online' ? true : state === 'offline' ? false : null;
+  const downtime =
+    state === 'offline' && matchedSession
+      ? matchedSession.downtime ||
+        formatDowntimeDuration(
+          matchedSession.offlineSince,
+          matchedSession.lastLog || customer.lastLogout
+        )
+      : undefined;
+
+  return {
+    state,
+    online,
+    matchedSession,
+    uptime: state === 'online' ? matchedSession?.uptime : undefined,
+    downtime,
+    offlineSince: matchedSession?.offlineSince,
+    ipAddress: state === 'online' ? matchedSession?.ipAddress : matchedSession?.ipAddress,
+    uploadBytes: matchedSession?.uploadBytes ?? matchedSession?.txBytes ?? null,
+    downloadBytes: matchedSession?.downloadBytes ?? matchedSession?.rxBytes ?? null,
+    uploadRateBps: state === 'online' ? (matchedSession?.uploadRateBps ?? null) : null,
+    downloadRateBps: state === 'online' ? (matchedSession?.downloadRateBps ?? null) : null,
+  };
+}
+
+export interface CustomerOnlineStats {
+  total: number;
+  onlineCount: number;
+  offlineCount: number;
+  linkedCount: number;
+  hasRouterData: boolean;
+}
+
+export function summarizeCustomerOnlineStats(
+  customers: Customer[],
+  mikrotikSessions: MikrotikSession[]
+): CustomerOnlineStats {
+  const hasRouterData = mikrotikSessions.length > 0;
+  let onlineCount = 0;
+  let offlineCount = 0;
+  let linkedCount = 0;
+
+  for (const customer of customers) {
+    const info = getCustomerLiveLinkState(customer, mikrotikSessions);
+    if (info.matchedSession) linkedCount += 1;
+    if (info.state === 'online') onlineCount += 1;
+    else if (info.state === 'offline') offlineCount += 1;
+  }
+
+  return {
+    total: customers.length,
+    onlineCount,
+    offlineCount,
+    linkedCount,
+    hasRouterData,
+  };
+}
+

@@ -6,11 +6,13 @@ import {
   classifyOpticalSignal,
   formatDbm,
   formatDistanceMeters,
+  getCustomerLiveLinkState,
   getCustomerNetworkTelemetry,
   normalizeMacAddress,
   parseMikrotikSessionsPayload,
   parseVsolOltOnuPayload,
   resolveFiberDistanceBreakdown,
+  summarizeCustomerOnlineStats,
 } from './network';
 
 const sampleCustomer: Customer = {
@@ -376,4 +378,52 @@ test('getCustomerNetworkTelemetry and buildOltDashboardSummary correlate OLT ONU
   assert.equal(dash.ledgerRows[0].matchedCustomer?.custId, '15088');
   assert.equal(dash.ledgerRows[0].pppoeUsername, 'selim_15088');
   assert.equal(dash.ledgerRows[0].pppoeOnline, true);
+});
+
+test('getCustomerLiveLinkState and summarizeCustomerOnlineStats count only portal customers accurately', () => {
+  const cOnline: Customer = {
+    ...sampleCustomer,
+    id: 'c-online',
+    custId: '15011',
+    pppoeUsername: 'jakir_15011',
+  };
+  const cOfflineSession: Customer = {
+    ...sampleCustomer,
+    id: 'c-offline-sess',
+    custId: '15012',
+    name: 'Sakib',
+    pppoeUsername: 'sakib15012@sp',
+  };
+  const cUnmatchedWithRouter: Customer = {
+    ...sampleCustomer,
+    id: 'c-unmatched',
+    custId: '15019',
+    name: 'Alamin',
+    pppoeUsername: 'alamin15019@sp',
+  };
+
+  const portalList = [cOnline, cOfflineSession, cUnmatchedWithRouter];
+
+  const sessions = parseMikrotikSessionsPayload([
+    { name: 'jakir_15011', online: true, uptime: '4h10m', address: '10.10.1.11' },
+    { name: 'sakib15012@sp', online: false, offlineSince: '2026-12-10T01:00:00.000Z' },
+    { name: 'external_user@sp', online: true, uptime: '9h' }, // foreign user must NOT affect portal counts
+  ]);
+
+  assert.equal(getCustomerLiveLinkState(cOnline, sessions).state, 'online');
+  assert.equal(getCustomerLiveLinkState(cOfflineSession, sessions).state, 'offline');
+  assert.equal(getCustomerLiveLinkState(cUnmatchedWithRouter, sessions).state, 'offline');
+  assert.equal(getCustomerLiveLinkState(cUnmatchedWithRouter, []).state, 'unlinked');
+
+  const stats = summarizeCustomerOnlineStats(portalList, sessions);
+  assert.equal(stats.total, 3);
+  assert.equal(stats.onlineCount, 1);
+  assert.equal(stats.offlineCount, 2);
+  assert.equal(stats.hasRouterData, true);
+
+  const noSyncStats = summarizeCustomerOnlineStats(portalList, []);
+  assert.equal(noSyncStats.total, 3);
+  assert.equal(noSyncStats.onlineCount, 0);
+  assert.equal(noSyncStats.offlineCount, 0);
+  assert.equal(noSyncStats.hasRouterData, false);
 });

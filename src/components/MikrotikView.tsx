@@ -44,7 +44,10 @@ import type {
 
 export interface MikrotikViewProps {
   customers?: Customer[];
-  onToggleCustomerLinkDownAlert?: (customerId: string, enabled: boolean) => Promise<void>;
+  onToggleCustomerLinkDownAlert?: (
+    customerId: string,
+    payload: boolean | { enabled?: boolean; muted?: boolean }
+  ) => Promise<void>;
   onSessionsChange: (sessions: MikrotikSession[]) => void;
   onNetworkUpdated?: () => void;
 }
@@ -128,8 +131,9 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     message?: string;
   } | null>(null);
 
-  // One-click RouterOS script modal & JSON import state
+  // One-click RouterOS script modal, Vercel Env export modal & JSON import state
   const [scriptModalOpen, setScriptModalOpen] = useState(false);
+  const [vercelEnvModalOpen, setVercelEnvModalOpen] = useState(false);
   const [activeScriptTab, setActiveScriptTab] = useState<ScriptTabKey>('ppp');
   const [netwatchTargetIp, setNetwatchTargetIp] = useState('192.168.10.2');
   const [netwatchLabel, setNetwatchLabel] = useState('POP-1');
@@ -465,6 +469,40 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     return { pppScript, netwatchScript, syslogScript, apiUserScript };
   }, [effectiveSyslogIp, netwatchLabel, netwatchTargetIp, parsedApiPort, parsedSyslogPort, syslogTopics, useSsl, username, webhookUrl]);
 
+  const vercelEnvText = useMemo(() => {
+    const cleanUrl = apiUrl.trim() || status?.apiUrl || '';
+    const cleanUser = username.trim() || status?.username || '';
+    const cleanPass = password.trim() || '<YOUR_MIKROTIK_PASSWORD>';
+    const cleanRouter = (routerName.trim() || status?.routerName || 'SpeedNet Core MikroTik').replace(/\r?\n/g, ' ');
+    const cleanSecret = status?.webhookToken || '';
+    return [
+      `MIKROTIK_API_URL=${cleanUrl}`,
+      `MIKROTIK_MODE=${mode}`,
+      `MIKROTIK_ROUTER_NAME=${cleanRouter}`,
+      `MIKROTIK_API_PORT=${parsedApiPort}`,
+      `MIKROTIK_USE_SSL=${String(useSsl)}`,
+      `MIKROTIK_USERNAME=${cleanUser}`,
+      `MIKROTIK_PASSWORD=${cleanPass}`,
+      `MIKROTIK_INGEST_SECRET=${cleanSecret}`,
+      `MIKROTIK_AUTO_SYNC=${String(autoSyncEnabled)}`,
+      `MIKROTIK_POLLING_INTERVAL_SEC=${pollingIntervalSec}`,
+    ].join('\n');
+  }, [
+    apiUrl,
+    autoSyncEnabled,
+    mode,
+    parsedApiPort,
+    password,
+    pollingIntervalSec,
+    routerName,
+    status?.apiUrl,
+    status?.routerName,
+    status?.username,
+    status?.webhookToken,
+    useSsl,
+    username,
+  ]);
+
   const filteredSessions = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = status?.sessions || [];
@@ -510,6 +548,33 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold ${
+                status?.persistedVia === 'sheets'
+                  ? 'border-emerald-300/80 bg-emerald-50/90 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                  : status?.persistedVia === 'env'
+                    ? 'border-sky-300/80 bg-sky-50/90 text-sky-800 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-300'
+                    : 'border-amber-300/80 bg-amber-50/90 text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
+              }`}
+              title="Vercel ও ক্লাউড রিস্টার্টে সেটিংস সংরক্ষণ অবস্থা"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              {status?.persistedVia === 'sheets'
+                ? 'Always Saved · Google Sheets'
+                : status?.persistedVia === 'env'
+                  ? 'Always Saved · Vercel Env'
+                  : status?.isServerless
+                    ? 'Temporary (/tmp) — Setup Sheets/Env'
+                    : 'Saved Locally · Export Env for Vercel'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setVercelEnvModalOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/85 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 px-3.5 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-200 transition-colors"
+            >
+              <Server className="h-3.5 w-3.5" />
+              Vercel Env Vars
+            </button>
             <button
               type="button"
               onClick={() => void handleClearSessions()}
@@ -1600,6 +1665,73 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* 5. Vercel Environment Variables Modal */}
+      {vercelEnvModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">
+          <div className="glass-panel w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-white/60 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 p-5 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200/80 dark:border-slate-700/80 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="h-9 w-9 rounded-xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+                  <Server className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    Vercel Environment Variables · পার্মানেন্ট সেভ সেটআপ
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Google Sheets কানেক্ট থাকলে অটো-সেভ হয়; অতিরিক্ত ব্যাকআপ হিসেবে Vercel → Settings → Environment Variables-এ এই ভ্যালুগুলো বসাতে পারেন।
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVercelEnvModalOpen(false)}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Close Vercel Env Vars"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-200">
+              {status?.persistedVia === 'sheets' ? (
+                <span>
+                  <strong>Google Sheets সক্রিয়:</strong> আপনার MikroTik কনফিগারেশন ইতিমধ্যেই Google Sheet-এর <code className="font-mono">Portal_Meta</code> ট্যাবে অটো-সিঙ্ক হচ্ছে। কেবল নিশ্চিত করুন Vercel Env-এ <code className="font-mono">GOOGLE_APPS_SCRIPT_URL</code> সেট করা আছে এবং নতুন <code className="font-mono">Code.gs</code> ডিপ্লয় করা হয়েছে।
+                </span>
+              ) : (
+                <span>
+                  <strong>নির্দেশনা:</strong> নিচের লাইনগুলো কপি করে Vercel → Project → Settings → Environment Variables-এ পেস্ট করুন (পাসওয়ার্ডের জায়গায় আসল পাসওয়ার্ড দিন), তারপর <strong>Redeploy</strong> করুন।
+                </span>
+              )}
+            </div>
+
+            <pre className="overflow-x-auto rounded-xl bg-slate-950 p-4 text-[11px] font-mono text-emerald-300 leading-relaxed select-all">
+              {vercelEnvText}
+            </pre>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                নিরাপত্তার জন্য সেভ করা পাসওয়ার্ড এখানে দেখানো হয় না — ফর্মে নতুন পাসওয়ার্ড লিখলে বা ম্যানুয়ালি বসিয়ে নিন।
+              </p>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleCopyText('vercel-env-vars', vercelEnvText, 'Vercel Env Vars')
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 text-xs font-bold shadow-sm"
+              >
+                {copiedId === 'vercel-env-vars' ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedId === 'vercel-env-vars' ? 'Copied All!' : 'Copy All Env Vars'}
+              </button>
+            </div>
           </div>
         </div>
       )}

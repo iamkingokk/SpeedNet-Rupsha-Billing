@@ -1,10 +1,105 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { PortalDatabase } from './seedData';
-import type { OnuLinkStatus, PonTjBox, VsolOnuRecord } from '../src/types/portal';
+import type { StoredMikrotikConfig } from './networkApi';
+import type { MikrotikSession, OnuLinkStatus, PonTjBox, VsolOnuRecord } from '../src/types/portal';
 import { parseFlexibleDate } from '../src/utils/billing.js';
 import { normalizeMacAddress } from '../src/utils/network.js';
+import { clampOfflineNotifyDelaySec } from '../src/utils/networkNotifications.js';
 import { createDefaultPonGroups, formatTjLabel } from '../src/utils/pon.js';
+
+const SEALED_SECRET_PREFIX = 'enc:v1:';
+
+function getMikrotikSealKey(): Buffer | null {
+  const raw =
+    process.env.MIKROTIK_CONFIG_KEY ||
+    process.env.SESSION_SECRET ||
+    process.env.GOOGLE_APPS_SCRIPT_SECRET ||
+    process.env.ADMIN_PIN ||
+    '';
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  return crypto.createHash('sha256').update(`speednet-mk-sheets-v1:${trimmed}`).digest();
+}
+
+function sealSecretValue(plain: string | undefined): string {
+  const val = String(plain || '');
+  if (!val) return '';
+  if (val.startsWith(SEALED_SECRET_PREFIX)) return val;
+  const key = getMikrotikSealKey();
+  if (!key) return val;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(val, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${SEALED_SECRET_PREFIX}${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+function unsealSecretValue(stored: string | undefined): string {
+  const val = String(stored || '');
+  if (!val) return '';
+  if (!val.startsWith(SEALED_SECRET_PREFIX)) return val;
+  const key = getMikrotikSealKey();
+  if (!key) return '';
+  const body = val.slice(SEALED_SECRET_PREFIX.length);
+  const parts = body.split('.');
+  if (parts.length !== 3) return '';
+  try {
+    const iv = Buffer.from(parts[0], 'base64url');
+    const tag = Buffer.from(parts[1], 'base64url');
+    const ciphertext = Buffer.from(parts[2], 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+export function sealMikrotikConfigForSheets(
+  config: StoredMikrotikConfig | undefined
+): StoredMikrotikConfig | undefined {
+  if (!config) return undefined;
+  return {
+    ...config,
+    password: sealSecretValue(config.password),
+    ingestSecret: sealSecretValue(config.ingestSecret),
+  };
+}
+
+export function unsealMikrotikConfigFromSheets(
+  config: StoredMikrotikConfig | undefined
+): StoredMikrotikConfig | undefined {
+  if (!config) return undefined;
+  return {
+    ...config,
+    password: unsealSecretValue(config.password),
+    ingestSecret: unsealSecretValue(config.ingestSecret),
+  };
+}
+
+function compactMikrotikSessionsForSheets(sessions: MikrotikSession[] | undefined): MikrotikSession[] {
+  if (!Array.isArray(sessions) || sessions.length === 0) return [];
+  return sessions.slice(0, 250).map((s) => ({
+    id: String(s.id || s.username || ''),
+    username: String(s.username || '').trim(),
+    online: Boolean(s.online),
+    ...(s.ipAddress ? { ipAddress: s.ipAddress } : {}),
+    ...(s.callerId ? { callerId: s.callerId } : {}),
+    ...(s.uptime ? { uptime: s.uptime } : {}),
+    ...(s.downtime ? { downtime: s.downtime } : {}),
+    ...(s.offlineSince ? { offlineSince: s.offlineSince } : {}),
+    ...(s.service ? { service: s.service } : {}),
+    ...(s.profile ? { profile: s.profile } : {}),
+    ...(s.uploadBytes !== undefined ? { uploadBytes: s.uploadBytes } : {}),
+    ...(s.downloadBytes !== undefined ? { downloadBytes: s.downloadBytes } : {}),
+    ...(s.accountStatus ? { accountStatus: s.accountStatus } : {}),
+    ...(s.disabled ? { disabled: true } : {}),
+    ...(s.lastLog ? { lastLog: String(s.lastLog).slice(0, 120) } : {}),
+    ...(s.lastSeenAt ? { lastSeenAt: s.lastSeenAt } : {}),
+  }));
+}
 
 function normalizeSheetDate(value: unknown): string {
   const raw = String(value ?? '').trim();
@@ -190,10 +285,7 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
       const fiberCoreColor = String(c.fiberCoreColor || '').trim().slice(0, 32) || undefined;
       const linkDownSmsEnabled =
         typeof c.linkDownSmsEnabled === 'boolean' ? c.linkDownSmsEnabled : undefined;
-      const networkNotificationsEnabled =
-        typeof c.networkNotificationsEnabled === 'boolean'
-          ? c.networkNotificationsEnabled
-          : undefined;
+      const linkDownMuted = c.linkDownMuted === true ? true : undefined;
       const onuMac = c.onuMac ? normalizeMacAddress(c.onuMac) : undefined;
       const netBillNum = Number(c.netBill);
       const balNum = Number(c.balance);
@@ -209,7 +301,7 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
         ...(manualPowerDbm !== undefined ? { manualPowerDbm } : {}),
         ...(fiberCoreColor ? { fiberCoreColor } : {}),
         ...(linkDownSmsEnabled !== undefined ? { linkDownSmsEnabled } : {}),
-        ...(networkNotificationsEnabled !== undefined ? { networkNotificationsEnabled } : {}),
+        ...(linkDownMuted ? { linkDownMuted: true } : {}),
         onuMac,
         lastPaymentDate: c.lastPaymentDate ? normalizeSheetDate(c.lastPaymentDate) : undefined,
         newConnectionUntil: c.newConnectionUntil
@@ -304,8 +396,20 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
     })
     .slice(0, 60);
 
+  const unsealedMikrotik = unsealMikrotikConfigFromSheets(database.mikrotikConfig);
+
+  const normalizedAutoPushConfig = database.autoPushConfig
+    ? {
+        ...database.autoPushConfig,
+        offlineNotifyDelaySec: clampOfflineNotifyDelaySec(
+          database.autoPushConfig.offlineNotifyDelaySec
+        ),
+      }
+    : undefined;
+
   const normalizedDb: PortalDatabase = {
     ...database,
+    ...(unsealedMikrotik ? { mikrotikConfig: unsealedMikrotik } : {}),
     customers,
     receipts,
     employees: Array.isArray(database.employees) ? database.employees : [],
@@ -317,7 +421,7 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
     ...(database.networkDiagram ? { networkDiagram: database.networkDiagram } : {}),
     pushSubscriptions,
     broadcastNotifications,
-    ...(database.autoPushConfig ? { autoPushConfig: database.autoPushConfig } : {}),
+    ...(normalizedAutoPushConfig ? { autoPushConfig: normalizedAutoPushConfig } : {}),
   };
 
   return {
@@ -336,13 +440,24 @@ export function normalizeDatabaseDates(database: PortalDatabase): PortalDatabase
 
 /**
  * Strips connection secrets and removed OLT telemetry while retaining billing and PON data.
+ * Google Sheets live sync passes `{ includeMikrotikConfig: true }` with sealed secrets.
  */
 export function buildSanitizedPortableDatabase(
   database: PortalDatabase,
-  options?: { includePushRuntime?: boolean }
+  options?: { includePushRuntime?: boolean; includeMikrotikConfig?: boolean }
 ): PortalDatabase {
   const { database: normalized } = sanitizeAndNormalizeDatabase(database);
   const includePushRuntime = options?.includePushRuntime ?? true;
+  const includeMikrotikConfig = options?.includeMikrotikConfig ?? false;
+  const sealedMikrotik =
+    includeMikrotikConfig && normalized.mikrotikConfig
+      ? sealMikrotikConfigForSheets(normalized.mikrotikConfig)
+      : undefined;
+  const compactSessions =
+    includeMikrotikConfig && Array.isArray(normalized.mikrotikSessions) && normalized.mikrotikSessions.length > 0
+      ? compactMikrotikSessionsForSheets(normalized.mikrotikSessions)
+      : undefined;
+
   return {
     adminClaimed: Boolean(normalized.adminClaimed),
     customers: normalized.customers.map(omitOltToTjDistance),
@@ -352,6 +467,8 @@ export function buildSanitizedPortableDatabase(
     areas: normalized.areas || [],
     tjBoxes: (normalized.tjBoxes || []).map(omitOltToTjDistance),
     ...(normalized.networkDiagram ? { networkDiagram: normalized.networkDiagram } : {}),
+    ...(sealedMikrotik ? { mikrotikConfig: sealedMikrotik } : {}),
+    ...(compactSessions ? { mikrotikSessions: compactSessions } : {}),
     ...(includePushRuntime && normalized.pushVapidKeys
       ? { pushVapidKeys: normalized.pushVapidKeys }
       : {}),
@@ -505,6 +622,31 @@ export interface SheetsFetchResult {
   error?: string;
 }
 
+export function isTransientAppsScriptError(errorMessage: string | undefined): boolean {
+  const msg = String(errorMessage || '').toLowerCase();
+  if (!msg) return false;
+  return (
+    msg.includes('範囲の行数には') ||
+    msg.includes('範囲の列数には') ||
+    msg.includes('must be at least 1') ||
+    msg.includes('number of rows in the range') ||
+    msg.includes('number of columns in the range') ||
+    msg.includes('could not acquire lock') ||
+    msg.includes('lock timeout') ||
+    msg.includes('waitlock') ||
+    msg.includes('service invoked too many times') ||
+    msg.includes('http 429') ||
+    msg.includes('http 502') ||
+    msg.includes('http 503') ||
+    msg.includes('timed out') ||
+    msg.includes('timeout')
+  );
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Fetches the full live portal database from the configured Google Apps Script Web App API.
  */
@@ -514,43 +656,65 @@ export async function fetchDatabaseFromSheets(overrideUrl?: string): Promise<She
     return { ok: false, error: 'Google Apps Script URL is not configured.' };
   }
 
-  try {
-    const res = await postAppsScriptJson<{
-      ok?: boolean;
-      empty?: boolean;
-      schemaVersion?: string;
-      database?: PortalDatabase;
-      error?: string;
-    }>(
-      url,
-      {
-        action: 'readAll',
-        secret: getAppsScriptSecret(),
-      },
-      9000
-    );
+  const maxAttempts = 3;
+  let lastError = 'Unable to reach Google Apps Script API.';
 
-    if (!res.ok) {
-      return { ok: false, error: res.error };
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const res = await postAppsScriptJson<{
+        ok?: boolean;
+        empty?: boolean;
+        schemaVersion?: string;
+        database?: PortalDatabase;
+        error?: string;
+      }>(
+        url,
+        {
+          action: 'readAll',
+          secret: getAppsScriptSecret(),
+        },
+        9000
+      );
+
+      if (!res.ok) {
+        lastError = res.error;
+        if (attempt < maxAttempts && isTransientAppsScriptError(lastError)) {
+          await waitMs(700 * attempt);
+          continue;
+        }
+        return { ok: false, error: lastError };
+      }
+
+      const data = res.data;
+      if (!data?.ok) {
+        lastError = data?.error || 'Google Sheets API rejected read request.';
+        if (attempt < maxAttempts && isTransientAppsScriptError(lastError)) {
+          await waitMs(700 * attempt);
+          continue;
+        }
+        return { ok: false, error: lastError };
+      }
+
+      return {
+        ok: true,
+        empty: Boolean(data.empty),
+        schemaVersion: typeof data.schemaVersion === 'string' ? data.schemaVersion : undefined,
+        database: data.database ? normalizeDatabaseDates(data.database) : undefined,
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Unable to reach Google Apps Script API.';
+      if (attempt < maxAttempts && isTransientAppsScriptError(lastError)) {
+        await waitMs(700 * attempt);
+        continue;
+      }
+      return {
+        ok: false,
+        error: lastError,
+      };
     }
-
-    const data = res.data;
-    if (!data?.ok) {
-      return { ok: false, error: data?.error || 'Google Sheets API rejected read request.' };
-    }
-
-    return {
-      ok: true,
-      empty: Boolean(data.empty),
-      schemaVersion: typeof data.schemaVersion === 'string' ? data.schemaVersion : undefined,
-      database: data.database ? normalizeDatabaseDates(data.database) : undefined,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Unable to reach Google Apps Script API.',
-    };
   }
+
+  return { ok: false, error: lastError };
 }
 
 /**
@@ -565,44 +729,69 @@ export async function pushDatabaseToSheets(
     return { ok: false, error: 'Google Apps Script URL is not configured.' };
   }
 
-  // Strip local-only secrets and OLT fields excluded from the Sheets schema.
-  const sanitizedDb = buildSanitizedPortableDatabase(database);
+  // Include sealed MikroTik config & sessions when syncing to Google Sheets, while stripping OLT fields.
+  const sanitizedDb = buildSanitizedPortableDatabase(database, {
+    includePushRuntime: true,
+    includeMikrotikConfig: true,
+  });
 
-  try {
-    const res = await postAppsScriptJson<{
-      ok?: boolean;
-      syncedAt?: string;
-      schemaVersion?: string;
-      error?: string;
-    }>(
-      url,
-      {
-        action: 'syncAll',
-        secret: getAppsScriptSecret(),
-        database: sanitizedDb,
-      },
-      15000
-    );
+  const maxAttempts = 2;
+  let lastError = 'Unable to sync with Google Apps Script API.';
 
-    if (!res.ok) {
-      return { ok: false, error: res.error };
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const res = await postAppsScriptJson<{
+        ok?: boolean;
+        syncedAt?: string;
+        schemaVersion?: string;
+        error?: string;
+      }>(
+        url,
+        {
+          action: 'syncAll',
+          secret: getAppsScriptSecret(),
+          database: sanitizedDb,
+        },
+        15000
+      );
+
+      if (!res.ok) {
+        lastError = res.error;
+        if (attempt < maxAttempts && isTransientAppsScriptError(lastError)) {
+          await waitMs(850 * attempt);
+          continue;
+        }
+        return { ok: false, error: lastError };
+      }
+
+      const data = res.data;
+      if (!data?.ok) {
+        lastError = data?.error || 'Google Sheets API rejected write request.';
+        if (attempt < maxAttempts && isTransientAppsScriptError(lastError)) {
+          await waitMs(850 * attempt);
+          continue;
+        }
+        return { ok: false, error: lastError };
+      }
+      return {
+        ok: true,
+        syncedAt: data.syncedAt,
+        schemaVersion: typeof data.schemaVersion === 'string' ? data.schemaVersion : undefined,
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Unable to sync with Google Apps Script API.';
+      if (attempt < maxAttempts && isTransientAppsScriptError(lastError)) {
+        await waitMs(850 * attempt);
+        continue;
+      }
+      return {
+        ok: false,
+        error: lastError,
+      };
     }
-
-    const data = res.data;
-    if (!data?.ok) {
-      return { ok: false, error: data?.error || 'Google Sheets API rejected write request.' };
-    }
-    return {
-      ok: true,
-      syncedAt: data.syncedAt,
-      schemaVersion: typeof data.schemaVersion === 'string' ? data.schemaVersion : undefined,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Unable to sync with Google Apps Script API.',
-    };
   }
+
+  return { ok: false, error: lastError };
 }
 
 export function readAppsScriptTemplate(): string {

@@ -4,14 +4,17 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   buildDemoVsolOnus,
+  buildMikrotikPublicSnapshot,
   buildNetworkConnectionSummary,
   buildVsolOltPublicSnapshot,
   correlateOltOnusWithMikrotikAndCustomers,
+  hasAnyMikrotikEnvConfig,
   isPrivateOrReservedIp,
   maskSecretPreview,
   mergeIncomingVsolOnus,
   pullMikrotikRestSessions,
   reconcileMikrotikSessionHistory,
+  resolveEffectiveMikrotikConfig,
   resolveOltPonPorts,
   resolveStoredOlts,
   syncCustomerStatusesFromMikrotik,
@@ -618,4 +621,74 @@ test('resolveOltPonPorts & buildNetworkConnectionSummary track full OLT PON port
   assert.equal(summary.oltPonPortCount, 8);
   assert.equal(summary.oltPonPorts?.length, 8);
   assert.equal(summary.oltPonPorts?.[7], 'EPON0/8');
+});
+
+test('resolveEffectiveMikrotikConfig and buildMikrotikPublicSnapshot persist config via MIKROTIK_* env vars', () => {
+  const keys = [
+    'MIKROTIK_API_URL',
+    'MIKROTIK_MODE',
+    'MIKROTIK_ROUTER_NAME',
+    'MIKROTIK_API_PORT',
+    'MIKROTIK_USE_SSL',
+    'MIKROTIK_USERNAME',
+    'MIKROTIK_PASSWORD',
+    'MIKROTIK_INGEST_SECRET',
+    'MIKROTIK_AUTO_SYNC',
+    'MIKROTIK_POLLING_INTERVAL_SEC',
+  ] as const;
+  const backup: Record<string, string | undefined> = {};
+  for (const k of keys) backup[k] = process.env[k];
+
+  try {
+    process.env.MIKROTIK_API_URL = 'https://core.speednet.example.com';
+    process.env.MIKROTIK_MODE = 'hybrid';
+    process.env.MIKROTIK_ROUTER_NAME = 'Vercel Core CCR';
+    process.env.MIKROTIK_API_PORT = '8729';
+    process.env.MIKROTIK_USE_SSL = 'true';
+    process.env.MIKROTIK_USERNAME = 'mk-api';
+    process.env.MIKROTIK_PASSWORD = 'mk-env-password';
+    process.env.MIKROTIK_INGEST_SECRET = 'mk_env_secret_12345';
+    process.env.MIKROTIK_AUTO_SYNC = 'true';
+    process.env.MIKROTIK_POLLING_INTERVAL_SEC = '5';
+
+    assert.equal(hasAnyMikrotikEnvConfig(), true);
+
+    const resolved = resolveEffectiveMikrotikConfig(undefined);
+    assert.equal(resolved.apiUrl, 'https://core.speednet.example.com');
+    assert.equal(resolved.mode, 'hybrid');
+    assert.equal(resolved.routerName, 'Vercel Core CCR');
+    assert.equal(resolved.apiPort, 8729);
+    assert.equal(resolved.useSsl, true);
+    assert.equal(resolved.username, 'mk-api');
+    assert.equal(resolved.password, 'mk-env-password');
+    assert.equal(resolved.ingestSecret, 'mk_env_secret_12345');
+    assert.equal(resolved.autoSyncEnabled, true);
+    assert.equal(resolved.pollingIntervalSec, 5);
+
+    const snap = buildMikrotikPublicSnapshot(undefined, [], {
+      persistedVia: 'env',
+      isServerless: true,
+    });
+    assert.equal(snap.configured, true);
+    assert.equal(snap.hasPassword, true);
+    assert.equal(snap.persistedVia, 'env');
+    assert.equal(snap.isServerless, true);
+    assert.equal(snap.routerName, 'Vercel Core CCR');
+    assert.equal(snap.mode, 'hybrid');
+    assert.equal(snap.apiPort, 8729);
+    assert.equal(snap.useSsl, true);
+    assert.equal(snap.pollingIntervalSec, 5);
+
+    const summary = buildNetworkConnectionSummary(undefined, undefined);
+    assert.equal(summary.mikrotikConfigured, true);
+    assert.equal(summary.mikrotikRouterName, 'Vercel Core CCR');
+    assert.equal(summary.mikrotikMode, 'hybrid');
+    assert.equal(summary.mikrotikAutoSync, true);
+    assert.equal(summary.mikrotikPollingSec, 5);
+  } finally {
+    for (const k of keys) {
+      if (backup[k] === undefined) delete process.env[k];
+      else process.env[k] = backup[k];
+    }
+  }
 });

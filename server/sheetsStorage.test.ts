@@ -2,8 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSanitizedPortableDatabase,
+  isTransientAppsScriptError,
   readAppsScriptTemplate,
   sanitizeAndNormalizeDatabase,
+  sealMikrotikConfigForSheets,
+  unsealMikrotikConfigFromSheets,
   validateAppsScriptRedirectUrl,
   validateAppsScriptUrl,
 } from './sheetsStorage';
@@ -179,6 +182,8 @@ test('google-apps-script/Code.gs v2.3 template removes legacy OLT columns and pe
   assert.ok(code.includes('function removeLegacyOltData(ss)'));
   assert.ok(code.includes('customerNetworkNotificationsJson'));
   assert.ok(code.includes('networkDiagramJson'));
+  assert.ok(code.includes('mikrotikConfigJson'));
+  assert.ok(code.includes('mikrotikSessionsJson'));
   for (const sheet of [
     'Customers',
     'Payments_Invoices',
@@ -203,3 +208,103 @@ test('google-apps-script/Code.gs v2.3 template removes legacy OLT columns and pe
   assert.ok(!code.includes('c.oltToTjMeters'), 'Code.gs still writes customer OLT-to-TJ distance');
   assert.ok(!code.includes('t.oltToTjMeters'), 'Code.gs still writes TJ OLT-to-TJ distance');
 });
+
+test('Sheets persistence seals MikroTik secrets when key is set and keeps portable backups stripped', () => {
+  const prevKey = process.env.MIKROTIK_CONFIG_KEY;
+  process.env.MIKROTIK_CONFIG_KEY = 'unit-test-sheets-seal-key-32';
+  try {
+    const dbWithMikrotik: PortalDatabase = {
+      adminClaimed: true,
+      customers: [],
+      receipts: [],
+      employees: [],
+      mikrotikConfig: {
+        apiUrl: 'https://mk.speednet.example.com',
+        apiPort: 8729,
+        useSsl: true,
+        username: 'speednet-api',
+        password: 'super-secret-router-pass',
+        routerName: 'Rupsha Core CCR',
+        mode: 'hybrid',
+        autoSyncEnabled: true,
+        ingestSecret: 'mk_test_ingest_secret_1234',
+        pollingIntervalSec: 5,
+      },
+      mikrotikSessions: [
+        {
+          id: 'mk-1',
+          username: 'jakir_15011',
+          online: true,
+          ipAddress: '10.20.1.11',
+          uptime: '1d 2h',
+        },
+      ],
+    };
+
+    // Portable JSON download strips mikrotikConfig & mikrotikSessions by default
+    const portableBackup = buildSanitizedPortableDatabase(dbWithMikrotik, {
+      includePushRuntime: false,
+    });
+    assert.equal(portableBackup.mikrotikConfig, undefined);
+    assert.equal(portableBackup.mikrotikSessions, undefined);
+
+    // Google Sheets sync snapshot includes encrypted mikrotikConfig & compact mikrotikSessions
+    const sheetsPayload = buildSanitizedPortableDatabase(dbWithMikrotik, {
+      includePushRuntime: true,
+      includeMikrotikConfig: true,
+    });
+    assert.ok(sheetsPayload.mikrotikConfig);
+    assert.equal(sheetsPayload.mikrotikConfig?.routerName, 'Rupsha Core CCR');
+    assert.equal(sheetsPayload.mikrotikConfig?.apiPort, 8729);
+    assert.ok(sheetsPayload.mikrotikConfig?.password?.startsWith('enc:v1:'));
+    assert.ok(!sheetsPayload.mikrotikConfig?.password?.includes('super-secret-router-pass'));
+    assert.ok(sheetsPayload.mikrotikConfig?.ingestSecret?.startsWith('enc:v1:'));
+    assert.equal(sheetsPayload.mikrotikSessions?.length, 1);
+
+    // Hydrating back via sanitizeAndNormalizeDatabase unseals secrets transparently
+    const { database: restored } = sanitizeAndNormalizeDatabase(sheetsPayload);
+    assert.equal(restored.mikrotikConfig?.password, 'super-secret-router-pass');
+    assert.equal(restored.mikrotikConfig?.ingestSecret, 'mk_test_ingest_secret_1234');
+    assert.equal(restored.mikrotikConfig?.mode, 'hybrid');
+
+    // Direct seal/unseal round-trip check
+    const sealed = sealMikrotikConfigForSheets(dbWithMikrotik.mikrotikConfig);
+    const unsealed = unsealMikrotikConfigFromSheets(sealed);
+    assert.equal(unsealed?.password, 'super-secret-router-pass');
+  } finally {
+    if (prevKey === undefined) {
+      delete process.env.MIKROTIK_CONFIG_KEY;
+    } else {
+      process.env.MIKROTIK_CONFIG_KEY = prevKey;
+    }
+  }
+});
+
+test('Code.gs protects readAllData with LockService and safe row-count range guards', () => {
+  const code = readAppsScriptTemplate();
+  assert.ok(code.includes('function readSheetDataRows('));
+  assert.ok(code.includes('if (rowCount < 1) return [];'));
+  // Ensure both readAllData and writeAllData acquire LockService
+  const lockMatches = code.match(/LockService\.getScriptLock\(\)/g) || [];
+  assert.equal(lockMatches.length, 2);
+  // No unsafe uncached sheet.getLastRow() - 1 pattern inside getRange
+  assert.equal(/getRange\(2,\s*1,\s*[a-zA-Z0-9_]+\.getLastRow\(\)\s*-\s*1/.test(code), false);
+});
+
+test('isTransientAppsScriptError identifies localized getRange row-count race and lock timeouts', () => {
+  assert.equal(
+    isTransientAppsScriptError('Exception: 範囲の行数には 1 以上を指定してください。'),
+    true
+  );
+  assert.equal(
+    isTransientAppsScriptError('Exception: The number of rows in the range must be at least 1.'),
+    true
+  );
+  assert.equal(
+    isTransientAppsScriptError('Exception: Could not acquire lock within 15000 ms'),
+    true
+  );
+  assert.equal(isTransientAppsScriptError('Unauthorized secret token.'), false);
+  assert.equal(isTransientAppsScriptError(''), false);
+});
+

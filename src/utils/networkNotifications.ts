@@ -10,6 +10,7 @@ import {
   formatDbm,
   formatDowntimeDuration,
   normalizeMacAddress,
+  parseRouterOsTimestampIso,
 } from './network.js';
 import { formatTjLabel } from './pon.js';
 
@@ -23,6 +24,8 @@ export interface NetworkNotificationPrefs {
   enabled: boolean;
   notifyConnectionDown: boolean;
   linkDownScope?: LinkDownAlertScope;
+  /** Minimum continuous offline duration in seconds before notifying (0 = immediate) */
+  offlineNotifyDelaySec?: number;
   notifyConnectionOnline: boolean;
   notifyHighDb: boolean;
   includeWeakDb: boolean;
@@ -35,6 +38,7 @@ export const DEFAULT_NETWORK_NOTIFICATION_PREFS: NetworkNotificationPrefs = {
   enabled: false,
   notifyConnectionDown: true,
   linkDownScope: 'all',
+  offlineNotifyDelaySec: 0,
   notifyConnectionOnline: true,
   notifyHighDb: false,
   includeWeakDb: false,
@@ -42,12 +46,39 @@ export const DEFAULT_NETWORK_NOTIFICATION_PREFS: NetworkNotificationPrefs = {
   soundEnabled: true,
 };
 
+export function clampOfflineNotifyDelaySec(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(86_400, Math.round(n));
+}
+
+export function formatOfflineDelayLabel(seconds?: number): string {
+  const clean = clampOfflineNotifyDelaySec(seconds);
+  if (clean <= 0) return 'Instant (0s)';
+  if (clean < 60) return `${clean}s`;
+  const mins = Math.floor(clean / 60);
+  const remSec = clean % 60;
+  if (remSec === 0) return `${mins}m`;
+  return `${mins}m ${remSec}s`;
+}
+
+export function isCustomerNotificationEnabled(
+  scope: LinkDownAlertScope | undefined,
+  customer?: Pick<Customer, 'linkDownSmsEnabled' | 'linkDownMuted'>
+): boolean {
+  if (scope === 'off') return false;
+  if (!customer) return false;
+  if (scope === 'specific') return Boolean(customer.linkDownSmsEnabled);
+  return !customer.linkDownMuted;
+}
+
 export function shouldEmitLinkDown(
   scope: LinkDownAlertScope | undefined,
-  customer?: Pick<Customer, 'linkDownSmsEnabled'>
+  customer?: Pick<Customer, 'linkDownSmsEnabled' | 'linkDownMuted'>
 ): boolean {
   if (scope === 'off') return false;
   if (scope === 'specific') return Boolean(customer?.linkDownSmsEnabled);
+  if (customer?.linkDownMuted) return false;
   return true;
 }
 
@@ -58,12 +89,14 @@ export interface NetworkNotificationEvent {
   title: string;
   body: string;
   customerName: string;
+  customerId?: string;
   pppoeUsername?: string;
   ponPort?: string;
   tjLabel?: string;
   onuRxDbm?: number | null;
   statusLabel: string;
   timestamp: string;
+  outageKey?: string;
 }
 
 type DbAlertBand = 'normal' | 'weak_loss' | 'critical_loss' | 'high_power';
@@ -95,10 +128,37 @@ function formatPowerReason(onu: VsolOnuRecord): string {
   return 'ONU Online';
 }
 
+export function buildSessionOutageKey(
+  username: string,
+  offlineSince?: string,
+  fallbackStamp?: string
+): string {
+  const uKey = username.trim().toLowerCase();
+  const stamp = offlineSince || fallbackStamp || 'offline';
+  return `${uKey}::${stamp}`;
+}
+
+export function getSessionOfflineDurationMs(
+  session: Pick<MikrotikSession, 'online' | 'offlineSince' | 'lastLog'>,
+  nowMs: number,
+  customerLastLogout?: string
+): number | null {
+  if (session.online) return 0;
+  const iso =
+    (session.offlineSince && Number.isFinite(Date.parse(session.offlineSince))
+      ? session.offlineSince
+      : undefined) ||
+    parseRouterOsTimestampIso(session.lastLog || customerLastLogout, nowMs);
+  if (!iso) return null;
+  const startedMs = Date.parse(iso);
+  if (!Number.isFinite(startedMs)) return null;
+  return Math.max(0, nowMs - startedMs);
+}
+
 /**
  * Compares previous vs next MikroTik PPPoE (and optional legacy ONU) snapshots to emit
- * deduplicated real-time notification events for:
- *  - Connection Down (respecting linkDownScope: all / specific / off)
+ * deduplicated real-time notification events strictly for portal customers:
+ *  - Connection Down (respecting linkDownScope, per-customer toggle/mute, and offlineNotifyDelaySec)
  *  - Back Online (PPPoE Connected)
  */
 export function detectNetworkTransitionEvents(params: {
@@ -109,6 +169,9 @@ export function detectNetworkTransitionEvents(params: {
   customers: Customer[];
   prefs?: Partial<NetworkNotificationPrefs>;
   nowIso?: string;
+  nowMs?: number;
+  alreadyNotifiedOutageKeys?: ReadonlySet<string>;
+  onlyPortalCustomers?: boolean;
 }): NetworkNotificationEvent[] {
   const {
     prevOnus,
@@ -117,18 +180,27 @@ export function detectNetworkTransitionEvents(params: {
     nextSessions,
     customers,
     nowIso = new Date().toISOString(),
+    alreadyNotifiedOutageKeys,
+    onlyPortalCustomers = true,
   } = params;
+
+  const resolvedNowMs =
+    typeof params.nowMs === 'number' && Number.isFinite(params.nowMs)
+      ? params.nowMs
+      : Date.parse(nowIso) || Date.now();
 
   const prefs: NetworkNotificationPrefs = {
     ...DEFAULT_NETWORK_NOTIFICATION_PREFS,
     ...(params.prefs || {}),
   };
+  const delaySec = clampOfflineNotifyDelaySec(prefs.offlineNotifyDelaySec);
+  const delayMs = delaySec * 1000;
 
   const events: NetworkNotificationEvent[] = [];
   const notifiedUserKeys = new Set<string>();
 
   // 1. Optional legacy ONU transitions (only compare when a previous baseline exists)
-  if (prevOnus.length > 0 && nextOnus.length > 0) {
+  if (prevOnus.length > 0 && nextOnus.length > 0 && delayMs === 0) {
     const prevByKey = new Map<string, VsolOnuRecord>();
     for (const o of prevOnus) {
       prevByKey.set(getOnuIdentityKey(o), o);
@@ -140,7 +212,11 @@ export function detectNetworkTransitionEvents(params: {
       if (!prev) continue;
 
       const matchedCustomer = findMatchingCustomerForOnu(next, customers);
-      if (!matchedCustomer || matchedCustomer.networkNotificationsEnabled === false) continue;
+      if (onlyPortalCustomers && !matchedCustomer) continue;
+      if (matchedCustomer && !isCustomerNotificationEnabled(prefs.linkDownScope === 'off' ? 'all' : prefs.linkDownScope, matchedCustomer)) {
+        continue;
+      }
+
       const customerName =
         matchedCustomer?.name || next.onuName || next.description || `ONU #${next.onuId}`;
       const pppoeUsername =
@@ -171,6 +247,7 @@ export function detectNetworkTransitionEvents(params: {
           title: `Connection Down — ${customerName}`,
           body: `${pppoePrefix}${locText} · ${reason}${dbmText}`,
           customerName,
+          customerId: matchedCustomer?.id,
           pppoeUsername,
           ponPort: next.ponPort,
           tjLabel,
@@ -190,6 +267,7 @@ export function detectNetworkTransitionEvents(params: {
           title: `Back Online — ${customerName}`,
           body: `${pppoePrefix}${locText} · Online${dbmText}`,
           customerName,
+          customerId: matchedCustomer?.id,
           pppoeUsername,
           ponPort: next.ponPort,
           tjLabel,
@@ -243,6 +321,7 @@ export function detectNetworkTransitionEvents(params: {
               : `High dB Alert — ${customerName}`,
             body: `${pppoePrefix}${locText} · Power: ${formatDbm(next.onuRxDbm)} (${bandLabel})`,
             customerName,
+            customerId: matchedCustomer?.id,
             pppoeUsername,
             ponPort: next.ponPort,
             tjLabel,
@@ -255,7 +334,7 @@ export function detectNetworkTransitionEvents(params: {
     }
   }
 
-  // 2. MikroTik PPPoE session transitions
+  // 2. MikroTik PPPoE session transitions (strictly matched portal customers when onlyPortalCustomers is true)
   if (prevSessions.length > 0 && nextSessions.length > 0) {
     const prevByUser = new Map<string, MikrotikSession>();
     for (const s of prevSessions) {
@@ -266,34 +345,88 @@ export function detectNetworkTransitionEvents(params: {
       nextByUser.set(s.username.trim().toLowerCase(), s);
     }
 
-    // Check sessions that went offline or disappeared from active online list
-    if (prefs.notifyConnectionDown) {
-      for (const [uKey, prev] of prevByUser.entries()) {
-        if (!prev.online) continue;
-        const next = nextByUser.get(uKey);
-        if (next && next.online) continue;
-        if (notifiedUserKeys.has(`down::${uKey}`)) continue;
+    // Check sessions that went offline / crossed offline threshold
+    if (prefs.notifyConnectionDown && prefs.linkDownScope !== 'off') {
+      if (delayMs === 0) {
+        for (const [uKey, prev] of prevByUser.entries()) {
+          if (!prev.online) continue;
+          const next = nextByUser.get(uKey);
+          if (next && next.online) continue;
+          if (notifiedUserKeys.has(`down::${uKey}`)) continue;
 
-        const matchedCustomer = findMatchingCustomerForSession(next || prev, customers);
-        if (!matchedCustomer || matchedCustomer.networkNotificationsEnabled === false) continue;
-        if (!shouldEmitLinkDown(prefs.linkDownScope, matchedCustomer)) continue;
+          const matchedCustomer = findMatchingCustomerForSession(next || prev, customers);
+          if (onlyPortalCustomers && !matchedCustomer) continue;
+          if (!shouldEmitLinkDown(prefs.linkDownScope, matchedCustomer)) continue;
 
-        const customerName = matchedCustomer?.name || prev.username;
-        const tjLabel = formatTjLabel(matchedCustomer?.tjNumber) || undefined;
-        const lastLog = next?.lastLog ? ` · ${next.lastLog}` : '';
+          const customerName = matchedCustomer?.name || prev.username;
+          const tjLabel = formatTjLabel(matchedCustomer?.tjNumber) || undefined;
+          const lastLog = next?.lastLog ? ` · ${next.lastLog}` : '';
+          const outageKey = buildSessionOutageKey(
+            prev.username,
+            next?.offlineSince,
+            nowIso.slice(0, 16)
+          );
+          if (alreadyNotifiedOutageKeys?.has(outageKey)) continue;
 
-        events.push({
-          id: `down::pppoe::${uKey}::${nowIso.slice(0, 16)}`,
-          type: 'connection_down',
-          severity: 'critical',
-          title: `Connection Off — ${customerName}`,
-          body: `${prev.username}${tjLabel ? ` · ${tjLabel}` : ''} · PPPoE Disconnected${lastLog}`,
-          customerName,
-          pppoeUsername: prev.username,
-          tjLabel,
-          statusLabel: 'PPPoE Offline',
-          timestamp: nowIso,
-        });
+          events.push({
+            id: `down::pppoe::${uKey}::${nowIso.slice(0, 16)}`,
+            type: 'connection_down',
+            severity: 'critical',
+            title: `Connection Off — ${customerName}`,
+            body: `${prev.username}${tjLabel ? ` · ${tjLabel}` : ''} · PPPoE Disconnected${lastLog}`,
+            customerName,
+            customerId: matchedCustomer?.id,
+            pppoeUsername: prev.username,
+            tjLabel,
+            statusLabel: 'PPPoE Offline',
+            timestamp: nowIso,
+            outageKey,
+          });
+        }
+      } else {
+        // Delayed Link-Down Mode: emit ONLY once continuous offline duration >= delayMs
+        for (const [uKey, next] of nextByUser.entries()) {
+          if (next.online) continue;
+          if (notifiedUserKeys.has(`down::${uKey}`)) continue;
+
+          const matchedCustomer = findMatchingCustomerForSession(next, customers);
+          if (onlyPortalCustomers && !matchedCustomer) continue;
+          if (!shouldEmitLinkDown(prefs.linkDownScope, matchedCustomer)) continue;
+
+          const offlineMs = getSessionOfflineDurationMs(
+            next,
+            resolvedNowMs,
+            matchedCustomer?.lastLogout
+          );
+          if (offlineMs === null || offlineMs < delayMs) continue;
+
+          const outageKey = buildSessionOutageKey(next.username, next.offlineSince);
+          if (alreadyNotifiedOutageKeys?.has(outageKey)) continue;
+
+          const customerName = matchedCustomer?.name || next.username;
+          const tjLabel = formatTjLabel(matchedCustomer?.tjNumber) || undefined;
+          const downtimeStr =
+            formatDowntimeDuration(
+              next.offlineSince,
+              next.lastLog || matchedCustomer?.lastLogout,
+              resolvedNowMs
+            ) || formatOfflineDelayLabel(Math.round(offlineMs / 1000));
+
+          events.push({
+            id: `down::delay::${uKey}::${next.offlineSince || nowIso.slice(0, 16)}`,
+            type: 'connection_down',
+            severity: 'critical',
+            title: `Connection Off (${downtimeStr}) — ${customerName}`,
+            body: `${next.username}${tjLabel ? ` · ${tjLabel}` : ''} · ${downtimeStr} ধরে অফলাইন`,
+            customerName,
+            customerId: matchedCustomer?.id,
+            pppoeUsername: next.username,
+            tjLabel,
+            statusLabel: `Down ${downtimeStr}`,
+            timestamp: nowIso,
+            outageKey,
+          });
+        }
       }
     }
 
@@ -302,11 +435,36 @@ export function detectNetworkTransitionEvents(params: {
       for (const [uKey, next] of nextByUser.entries()) {
         if (!next.online) continue;
         const prev = prevByUser.get(uKey);
-        if (prev && prev.online) continue;
+        if (!prev || prev.online) continue;
         if (notifiedUserKeys.has(`online::${uKey}`)) continue;
 
         const matchedCustomer = findMatchingCustomerForSession(next, customers);
-        if (!matchedCustomer || matchedCustomer.networkNotificationsEnabled === false) continue;
+        if (onlyPortalCustomers && !matchedCustomer) continue;
+        if (
+          matchedCustomer &&
+          !isCustomerNotificationEnabled(
+            prefs.linkDownScope === 'off' ? 'all' : prefs.linkDownScope,
+            matchedCustomer
+          )
+        ) {
+          continue;
+        }
+
+        // If an offline delay threshold is active, suppress "Back Online" noise for micro-flaps
+        // that never lasted long enough to trigger a Link-Down alert
+        if (delayMs > 0) {
+          const prevOutageKey = buildSessionOutageKey(prev.username, prev.offlineSince);
+          const prevOfflineMs = getSessionOfflineDurationMs(
+            prev,
+            resolvedNowMs,
+            matchedCustomer?.lastLogout
+          );
+          const wasNotified = alreadyNotifiedOutageKeys
+            ? alreadyNotifiedOutageKeys.has(prevOutageKey)
+            : prevOfflineMs !== null && prevOfflineMs >= delayMs;
+          if (!wasNotified) continue;
+        }
+
         const customerName = matchedCustomer?.name || next.username;
         const tjLabel = formatTjLabel(matchedCustomer?.tjNumber) || undefined;
         const ipPart = next.ipAddress ? ` · IP ${next.ipAddress}` : '';
@@ -318,6 +476,7 @@ export function detectNetworkTransitionEvents(params: {
           title: `User Online — ${customerName}`,
           body: `${next.username}${tjLabel ? ` · ${tjLabel}` : ''} · PPPoE Connected${ipPart}`,
           customerName,
+          customerId: matchedCustomer?.id,
           pppoeUsername: next.username,
           tjLabel,
           statusLabel: 'PPPoE Online',
@@ -331,8 +490,8 @@ export function detectNetworkTransitionEvents(params: {
 }
 
 /**
- * Builds snapshot summary events for currently offline MikroTik PPPoE sessions
- * (and optional legacy ONUs) so the Notification Center shows active link-down issues.
+ * Builds snapshot summary events strictly for currently offline portal customers
+ * (ignoring any external/unmatched MikroTik router sessions).
  */
 export function buildActiveNetworkAlertsList(params: {
   oltOnus?: VsolOnuRecord[];
@@ -340,6 +499,7 @@ export function buildActiveNetworkAlertsList(params: {
   customers: Customer[];
   highLossThresholdDbm?: number;
   includeWeakDb?: boolean;
+  onlyPortalCustomers?: boolean;
 }): NetworkNotificationEvent[] {
   const {
     oltOnus = [],
@@ -347,13 +507,15 @@ export function buildActiveNetworkAlertsList(params: {
     customers,
     highLossThresholdDbm = -28,
     includeWeakDb = false,
+    onlyPortalCustomers = true,
   } = params;
   const list: NetworkNotificationEvent[] = [];
   const coveredUsers = new Set<string>();
 
   for (const onu of oltOnus) {
     const matchedCustomer = findMatchingCustomerForOnu(onu, customers);
-    if (!matchedCustomer || matchedCustomer.networkNotificationsEnabled === false) continue;
+    if (onlyPortalCustomers && !matchedCustomer) continue;
+
     const customerName =
       matchedCustomer?.name || onu.onuName || onu.description || `ONU #${onu.onuId}`;
     const pppoeUsername =
@@ -374,6 +536,7 @@ export function buildActiveNetworkAlertsList(params: {
         title: `Connection Down — ${customerName}`,
         body: `${pppoePrefix}${locText} · ${reason}`,
         customerName,
+        customerId: matchedCustomer?.id,
         pppoeUsername,
         ponPort: onu.ponPort,
         tjLabel,
@@ -401,6 +564,7 @@ export function buildActiveNetworkAlertsList(params: {
             : `High dB Alert — ${customerName}`,
         body: `${pppoePrefix}${locText} · Power: ${formatDbm(onu.onuRxDbm)}`,
         customerName,
+        customerId: matchedCustomer?.id,
         pppoeUsername,
         ponPort: onu.ponPort,
         tjLabel,
@@ -415,7 +579,7 @@ export function buildActiveNetworkAlertsList(params: {
     if (session.online) continue;
     const userKey = session.username.trim().toLowerCase();
     const matchedCustomer = findMatchingCustomerForSession(session, customers);
-    if (!matchedCustomer || matchedCustomer.networkNotificationsEnabled === false) continue;
+    if (onlyPortalCustomers && !matchedCustomer) continue;
     if (coveredUsers.has(userKey)) continue;
     if (matchedCustomer && coveredUsers.has(`cust::${matchedCustomer.id}`)) continue;
 
@@ -437,6 +601,7 @@ export function buildActiveNetworkAlertsList(params: {
       title: `Connection Down — ${customerName}`,
       body: `${session.username}${tjLabel ? ` · ${tjLabel}` : ''}${ipPart} · ${statusLabel}`,
       customerName,
+      customerId: matchedCustomer?.id,
       pppoeUsername: session.username,
       tjLabel,
       statusLabel,
@@ -446,3 +611,4 @@ export function buildActiveNetworkAlertsList(params: {
 
   return list;
 }
+

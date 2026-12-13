@@ -1,5 +1,5 @@
 /**
- * SpeedNet Rupsha — Google Sheets Database API (Google Apps Script) — Schema v2.3
+ * SpeedNet Rupsha — Google Sheets Database API (Google Apps Script) — Schema v2.2
  *
  * Manages 7 structured Google Sheet tabs automatically:
  *   1. Customers         (20 cols: billing, PON, Area, TJ, TJ->User distance, PPPoE, ONU MAC, Last Logout)
@@ -8,7 +8,7 @@
  *   4. PON_Groups        (4 cols: PON-1..PON-N definitions)
  *   5. PON_Areas         (4 cols: Area groups inside each PON)
  *   6. TJ_Splitters      (8 cols: TJ boxes, cascaded parentTjId, splitterRatio 1:4/1:8, measured power dBm)
- *   7. Portal_Meta       (key/value metadata: adminClaimed, schemaVersion, networkDiagramJson)
+ *   7. Portal_Meta       (key/value metadata: adminClaimed, schemaVersion, networkDiagramJson, mikrotikConfigJson, mikrotikSessionsJson)
  *
  * SETUP INSTRUCTIONS:
  * 1. Open your Google Sheet -> Extensions -> Apps Script.
@@ -23,7 +23,7 @@
  *    Apps Script page of SpeedNet Rupsha Billing Portal (or set GOOGLE_APPS_SCRIPT_URL env var).
  */
 
-var SCHEMA_VERSION = '2.3';
+var SCHEMA_VERSION = '2.2';
 var SPREADSHEET_ID_PROPERTY = 'SPREADSHEET_ID';
 
 var SHEET_CUSTOMERS = 'Customers';
@@ -129,16 +129,30 @@ function ensureSheet(ss, name, headers) {
   if (sheet.getMaxColumns() < headers.length) {
     sheet.insertColumnsAfter(sheet.getMaxColumns(), headers.length - sheet.getMaxColumns());
   }
-  sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
-  sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
-  sheet.setFrozenRows(1);
+  var needsHeaderWrite = sheet.getLastRow() < 1 || sheet.getLastColumn() < headers.length;
+  if (!needsHeaderWrite) {
+    var existingHeaders = sheet.getRange(1, 1, 1, headers.length).getDisplayValues()[0];
+    for (var i = 0; i < headers.length; i++) {
+      if (String(existingHeaders[i] || '').trim() !== headers[i]) {
+        needsHeaderWrite = true;
+        break;
+      }
+    }
+  }
+  if (needsHeaderWrite) {
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+    sheet.setFrozenRows(1);
+  }
   return sheet;
 }
 
 function removeColumnByHeader(ss, sheetName, headerName) {
   var sheet = ss.getSheetByName(sheetName);
-  if (!sheet || sheet.getLastColumn() === 0) return;
-  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0];
+  if (!sheet) return;
+  var lastCol = sheet.getLastColumn();
+  if (lastCol < 1) return;
+  var headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
   for (var i = headers.length - 1; i >= 0; i--) {
     if (String(headers[i]).trim() === headerName) {
       sheet.deleteColumn(i + 1);
@@ -160,8 +174,10 @@ function stripOltDistanceFromTjBoxes(records) {
 
 function removeOltDistanceFromMetadata(ss) {
   var metaSheet = ss.getSheetByName(SHEET_META);
-  if (!metaSheet || metaSheet.getLastRow() < 2) return;
-  var rows = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
+  if (!metaSheet) return;
+  var lastRow = metaSheet.getLastRow();
+  if (lastRow < 2) return;
+  var rows = metaSheet.getRange(2, 1, lastRow - 1, 2).getValues();
   for (var i = 0; i < rows.length; i++) {
     if (String(rows[i][0]) !== 'tjBoxesJson' || !rows[i][1]) continue;
     var tjs = JSON.parse(String(rows[i][1]));
@@ -262,21 +278,33 @@ function formatDateCell(val) {
   return str;
 }
 
-function readAllData() {
-  var ss = getDatabaseSpreadsheet();
-  var sheets = initializeSheets(ss);
-  var custSheet = sheets.customers;
-  var rcptSheet = sheets.receipts;
-  var empSheet = sheets.employees;
-  var ponSheet = sheets.pons;
-  var areaSheet = sheets.areas;
-  var tjSheet = sheets.tjs;
-  var metaSheet = sheets.meta;
+function readSheetDataRows(sheet, headerCount, minCols) {
+  if (!sheet) return [];
+  var lastRow = sheet.getLastRow();
+  var rowCount = lastRow - 1;
+  if (rowCount < 1) return [];
+  var lastCol = sheet.getLastColumn();
+  var colCount = minCols ? Math.min(headerCount, Math.max(minCols, lastCol)) : headerCount;
+  if (colCount < 1) return [];
+  return sheet.getRange(2, 1, rowCount, colCount).getValues();
+}
 
-  var customers = [];
-  if (custSheet.getLastRow() > 1) {
-    var colCount = Math.min(CUSTOMER_HEADERS.length, Math.max(14, custSheet.getLastColumn()));
-    var cRows = custSheet.getRange(2, 1, custSheet.getLastRow() - 1, colCount).getValues();
+function readAllData() {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var ss = getDatabaseSpreadsheet();
+    var sheets = initializeSheets(ss);
+    var custSheet = sheets.customers;
+    var rcptSheet = sheets.receipts;
+    var empSheet = sheets.employees;
+    var ponSheet = sheets.pons;
+    var areaSheet = sheets.areas;
+    var tjSheet = sheets.tjs;
+    var metaSheet = sheets.meta;
+
+    var customers = [];
+    var cRows = readSheetDataRows(custSheet, CUSTOMER_HEADERS.length, 14);
     for (var i = 0; i < cRows.length; i++) {
       var r = cRows[i];
       if (!r[1] && !r[2]) continue;
@@ -307,11 +335,9 @@ function readAllData() {
       if (lastLogout) cObj.lastLogout = lastLogout;
       customers.push(cObj);
     }
-  }
 
-  var receipts = [];
-  if (rcptSheet.getLastRow() > 1) {
-    var rRows = rcptSheet.getRange(2, 1, rcptSheet.getLastRow() - 1, RECEIPT_HEADERS.length).getValues();
+    var receipts = [];
+    var rRows = readSheetDataRows(rcptSheet, RECEIPT_HEADERS.length);
     for (var j = 0; j < rRows.length; j++) {
       var rr = rRows[j];
       if (!rr[1]) continue;
@@ -333,11 +359,9 @@ function readAllData() {
         createdAt: String(rr[14] || new Date().toISOString()),
       });
     }
-  }
 
-  var employees = [];
-  if (empSheet.getLastRow() > 1) {
-    var eRows = empSheet.getRange(2, 1, empSheet.getLastRow() - 1, EMPLOYEE_HEADERS.length).getValues();
+    var employees = [];
+    var eRows = readSheetDataRows(empSheet, EMPLOYEE_HEADERS.length);
     for (var k = 0; k < eRows.length; k++) {
       var er = eRows[k];
       if (!er[0] && !er[2]) continue;
@@ -359,12 +383,10 @@ function readAllData() {
         createdAt: String(er[8] || new Date().toISOString()),
       });
     }
-  }
 
-  // Structured PON_Groups tab
-  var pons = [];
-  if (ponSheet.getLastRow() > 1) {
-    var pRows = ponSheet.getRange(2, 1, ponSheet.getLastRow() - 1, PON_HEADERS.length).getValues();
+    // Structured PON_Groups tab
+    var pons = [];
+    var pRows = readSheetDataRows(ponSheet, PON_HEADERS.length);
     for (var p = 0; p < pRows.length; p++) {
       var pr = pRows[p];
       if (!pr[0] && !pr[1]) continue;
@@ -376,12 +398,10 @@ function readAllData() {
       if (pr[2]) pObj.description = String(pr[2]);
       pons.push(pObj);
     }
-  }
 
-  // Structured PON_Areas tab
-  var areas = [];
-  if (areaSheet.getLastRow() > 1) {
-    var aRows = areaSheet.getRange(2, 1, areaSheet.getLastRow() - 1, AREA_HEADERS.length).getValues();
+    // Structured PON_Areas tab
+    var areas = [];
+    var aRows = readSheetDataRows(areaSheet, AREA_HEADERS.length);
     for (var a = 0; a < aRows.length; a++) {
       var ar = aRows[a];
       if (!ar[0] && !ar[2]) continue;
@@ -392,12 +412,10 @@ function readAllData() {
         createdAt: String(ar[3] || new Date().toISOString()),
       });
     }
-  }
 
-  // Structured TJ_Splitters tab
-  var tjBoxes = [];
-  if (tjSheet.getLastRow() > 1) {
-    var tRows = tjSheet.getRange(2, 1, tjSheet.getLastRow() - 1, TJ_HEADERS.length).getValues();
+    // Structured TJ_Splitters tab
+    var tjBoxes = [];
+    var tRows = readSheetDataRows(tjSheet, TJ_HEADERS.length);
     for (var t = 0; t < tRows.length; t++) {
       var tr = tRows[t];
       if (!tr[0] && !tr[2]) continue;
@@ -414,21 +432,20 @@ function readAllData() {
       if (tPower !== undefined) tObj.measuredPowerDbm = Number(tPower.toFixed(2));
       tjBoxes.push(tObj);
     }
-  }
 
-  // Read Portal_Meta + backward-compatible fallback for legacy ponsJson / areasJson / tjBoxesJson
-  var adminClaimed = false;
-  var metaPons = undefined;
-  var metaAreas = undefined;
-  var metaTjs = undefined;
-  var metaVapidKeys = undefined;
-  var metaPushSubs = [];
-  var metaBroadcasts = [];
-  var metaAutoPushConfig = undefined;
-  var metaNetworkDiagram = undefined;
-  var metaCustomerNotificationPrefs = undefined;
-  if (metaSheet.getLastRow() > 1) {
-    var mRows = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
+    // Read Portal_Meta + backward-compatible fallback for legacy ponsJson / areasJson / tjBoxesJson
+    var adminClaimed = false;
+    var metaPons = undefined;
+    var metaAreas = undefined;
+    var metaTjs = undefined;
+    var metaVapidKeys = undefined;
+    var metaPushSubs = [];
+    var metaBroadcasts = [];
+    var metaAutoPushConfig = undefined;
+    var metaNetworkDiagram = undefined;
+    var metaMikrotikConfig = undefined;
+    var metaMikrotikSessions = [];
+    var mRows = readSheetDataRows(metaSheet, 2);
     for (var m = 0; m < mRows.length; m++) {
       var mKey = String(mRows[m][0]);
       var mVal = String(mRows[m][1] || '');
@@ -468,51 +485,54 @@ function readAllData() {
         try {
           metaNetworkDiagram = JSON.parse(mVal);
         } catch (err) {}
-      } else if (mKey === 'customerNetworkNotificationsJson' && mVal) {
+      } else if (mKey === 'mikrotikConfigJson' && mVal) {
         try {
-          metaCustomerNotificationPrefs = JSON.parse(mVal);
+          metaMikrotikConfig = JSON.parse(mVal);
+        } catch (err) {}
+      } else if (mKey === 'mikrotikSessionsJson' && mVal) {
+        try {
+          var parsedMkSess = JSON.parse(mVal);
+          if (Array.isArray(parsedMkSess)) metaMikrotikSessions = parsedMkSess;
         } catch (err) {}
       }
     }
+
+    var resolvedPons = pons.length > 0 ? pons : metaPons;
+    var resolvedAreas = areas.length > 0 ? areas : metaAreas;
+    var resolvedTjs = stripOltDistanceFromTjBoxes(tjBoxes.length > 0 ? tjBoxes : metaTjs);
+
+    return {
+      ok: true,
+      schemaVersion: SCHEMA_VERSION,
+      empty:
+        customers.length === 0 &&
+        receipts.length === 0 &&
+        employees.length === 0 &&
+        !(resolvedPons || []).length &&
+        !(resolvedAreas || []).length &&
+        !(resolvedTjs || []).length &&
+        !metaNetworkDiagram &&
+        !metaMikrotikConfig,
+      database: {
+        adminClaimed: adminClaimed,
+        customers: customers,
+        receipts: receipts,
+        employees: employees,
+        pons: resolvedPons,
+        areas: resolvedAreas,
+        tjBoxes: resolvedTjs,
+        pushVapidKeys: metaVapidKeys,
+        pushSubscriptions: metaPushSubs,
+        broadcastNotifications: metaBroadcasts,
+        autoPushConfig: metaAutoPushConfig,
+        networkDiagram: metaNetworkDiagram,
+        mikrotikConfig: metaMikrotikConfig,
+        mikrotikSessions: metaMikrotikSessions,
+      },
+    };
+  } finally {
+    lock.releaseLock();
   }
-
-  var resolvedCustomers = customers.map(function (customer) {
-    var pref = metaCustomerNotificationPrefs
-      ? metaCustomerNotificationPrefs[String(customer.id)]
-      : undefined;
-    if (typeof pref === 'boolean') customer.networkNotificationsEnabled = pref;
-    return customer;
-  });
-  var resolvedPons = pons.length > 0 ? pons : metaPons;
-  var resolvedAreas = areas.length > 0 ? areas : metaAreas;
-  var resolvedTjs = stripOltDistanceFromTjBoxes(tjBoxes.length > 0 ? tjBoxes : metaTjs);
-
-  return {
-    ok: true,
-    schemaVersion: SCHEMA_VERSION,
-    empty:
-      customers.length === 0 &&
-      receipts.length === 0 &&
-      employees.length === 0 &&
-      !(resolvedPons || []).length &&
-      !(resolvedAreas || []).length &&
-      !(resolvedTjs || []).length &&
-      !metaNetworkDiagram,
-    database: {
-      adminClaimed: adminClaimed,
-      customers: resolvedCustomers,
-      receipts: receipts,
-      employees: employees,
-      pons: resolvedPons,
-      areas: resolvedAreas,
-      tjBoxes: resolvedTjs,
-      pushVapidKeys: metaVapidKeys,
-      pushSubscriptions: metaPushSubs,
-      broadcastNotifications: metaBroadcasts,
-      autoPushConfig: metaAutoPushConfig,
-      networkDiagram: metaNetworkDiagram,
-    },
-  };
 }
 
 function replaceSheetRows(sheet, headers, rows) {
@@ -540,7 +560,6 @@ function writeAllData(db) {
     var ponSheet = sheets.pons;
     var areaSheet = sheets.areas;
     var tjSheet = sheets.tjs;
-    var onuSheet = sheets.oltOnus;
     var metaSheet = sheets.meta;
 
     var custRows = (db.customers || []).map(function (c) {
@@ -669,17 +688,17 @@ function writeAllData(db) {
       }
       metaRows.push(['networkDiagramJson', networkDiagramStr]);
     }
-    var customerNotificationPrefs = {};
-    (db.customers || []).forEach(function (customer) {
-      if (customer && customer.id && customer.networkNotificationsEnabled === false) {
-        customerNotificationPrefs[String(customer.id)] = false;
-      }
-    });
-    var customerNotificationPrefsStr = JSON.stringify(customerNotificationPrefs);
-    if (customerNotificationPrefsStr.length > 40000) {
-      throw new Error('Customer notification preferences are too large to safely store in Google Sheets.');
+    if (db.mikrotikConfig) {
+      var mkCfgStr = JSON.stringify(db.mikrotikConfig);
+      if (mkCfgStr.length <= 45000) metaRows.push(['mikrotikConfigJson', mkCfgStr]);
     }
-    metaRows.push(['customerNetworkNotificationsJson', customerNotificationPrefsStr]);
+    if (Array.isArray(db.mikrotikSessions) && db.mikrotikSessions.length > 0) {
+      var mkSessStr = JSON.stringify(db.mikrotikSessions.slice(0, 250));
+      if (mkSessStr.length > 45000) {
+        mkSessStr = JSON.stringify(db.mikrotikSessions.slice(0, 100));
+      }
+      if (mkSessStr.length <= 45000) metaRows.push(['mikrotikSessionsJson', mkSessStr]);
+    }
 
     replaceSheetRows(metaSheet, META_HEADERS, metaRows);
 
@@ -690,11 +709,15 @@ function writeAllData(db) {
 }
 
 function doGet(e) {
-  var secret = e && e.parameter ? e.parameter.secret : '';
-  if (!isAuthorized(secret)) {
-    return jsonResponse({ ok: false, error: 'Unauthorized secret token.' });
+  try {
+    var secret = e && e.parameter ? e.parameter.secret : '';
+    if (!isAuthorized(secret)) {
+      return jsonResponse({ ok: false, error: 'Unauthorized secret token.' });
+    }
+    return jsonResponse(readAllData());
+  } catch (err) {
+    return jsonResponse({ ok: false, error: String(err) });
   }
-  return jsonResponse(readAllData());
 }
 
 function doPost(e) {

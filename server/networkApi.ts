@@ -329,6 +329,130 @@ export function generateIngestToken(prefix: 'mk' | 'olt'): string {
   return `${prefix}_${crypto.randomBytes(18).toString('hex')}`;
 }
 
+function parseEnvBoolean(raw: string | undefined): boolean | undefined {
+  const val = String(raw || '').trim().toLowerCase();
+  if (!val) return undefined;
+  if (val === 'true' || val === '1' || val === 'yes' || val === 'on') return true;
+  if (val === 'false' || val === '0' || val === 'no' || val === 'off') return false;
+  return undefined;
+}
+
+function parseEnvPort(raw: string | undefined): number | undefined {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) return undefined;
+  return parsed;
+}
+
+function parseEnvMikrotikMode(raw: string | undefined): MikrotikConnectionMode | undefined {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'rest' || val === 'native' || val === 'hybrid' || val === 'push') {
+    return val;
+  }
+  return undefined;
+}
+
+function parseEnvPollingInterval(raw: string | undefined): MikrotikPollingIntervalSec | undefined {
+  const n = Number(String(raw || '').trim());
+  if (n === 3 || n === 5 || n === 10 || n === 30) return n;
+  return undefined;
+}
+
+export function resolveMikrotikEnvConfig() {
+  const apiUrl = String(process.env.MIKROTIK_API_URL || '').trim();
+  const username = String(process.env.MIKROTIK_USERNAME || '').trim();
+  const password = String(process.env.MIKROTIK_PASSWORD || '').trim();
+  const ingestSecret = String(process.env.MIKROTIK_INGEST_SECRET || '').trim();
+  const routerName = String(process.env.MIKROTIK_ROUTER_NAME || '').trim();
+  const mode = parseEnvMikrotikMode(process.env.MIKROTIK_MODE);
+  const useSsl = parseEnvBoolean(process.env.MIKROTIK_USE_SSL);
+  const apiPort = parseEnvPort(process.env.MIKROTIK_API_PORT);
+  const autoSyncEnabled = parseEnvBoolean(process.env.MIKROTIK_AUTO_SYNC);
+  const pollingIntervalSec = parseEnvPollingInterval(process.env.MIKROTIK_POLLING_INTERVAL_SEC);
+
+  return {
+    apiUrl,
+    username,
+    password,
+    ingestSecret,
+    routerName,
+    mode,
+    useSsl,
+    apiPort,
+    autoSyncEnabled,
+    pollingIntervalSec,
+  };
+}
+
+export function hasAnyMikrotikEnvConfig(): boolean {
+  const env = resolveMikrotikEnvConfig();
+  return Boolean(
+    env.apiUrl ||
+      env.username ||
+      env.password ||
+      env.ingestSecret ||
+      env.routerName ||
+      env.mode !== undefined ||
+      env.useSsl !== undefined ||
+      env.apiPort !== undefined ||
+      env.autoSyncEnabled !== undefined ||
+      env.pollingIntervalSec !== undefined
+  );
+}
+
+export function resolveEffectiveMikrotikConfig(
+  config: StoredMikrotikConfig | undefined
+): StoredMikrotikConfig {
+  const env = resolveMikrotikEnvConfig();
+  const apiUrl = config?.apiUrl?.trim() || env.apiUrl;
+  const username = config?.username?.trim() || env.username;
+  const password = config?.password || env.password;
+  const ingestSecret = config?.ingestSecret || env.ingestSecret;
+  const mode: MikrotikConnectionMode = config?.mode || env.mode || 'rest';
+  const useSsl = config?.useSsl !== undefined ? Boolean(config.useSsl) : Boolean(env.useSsl);
+  const apiPort = Number(config?.apiPort) || env.apiPort || (useSsl ? 8729 : 8728);
+  const pollingIntervalSec: MikrotikPollingIntervalSec =
+    config?.pollingIntervalSec === 3 ||
+    config?.pollingIntervalSec === 5 ||
+    config?.pollingIntervalSec === 10 ||
+    config?.pollingIntervalSec === 30
+      ? config.pollingIntervalSec
+      : env.pollingIntervalSec || 10;
+  const autoSyncEnabled =
+    config?.autoSyncEnabled !== undefined
+      ? Boolean(config.autoSyncEnabled)
+      : env.autoSyncEnabled !== undefined
+        ? env.autoSyncEnabled
+        : Boolean(apiUrl);
+
+  return {
+    ...(config || {}),
+    apiUrl,
+    username,
+    password,
+    ingestSecret,
+    routerName: config?.routerName?.trim() || env.routerName || 'SpeedNet Core MikroTik',
+    mode,
+    useSsl,
+    apiPort,
+    autoSyncEnabled,
+    realTimePushEnabled:
+      config?.realTimePushEnabled ?? (mode === 'hybrid' || mode === 'push'),
+    triggerPppoeAlert: config?.triggerPppoeAlert ?? true,
+    triggerNetwatchAlert: config?.triggerNetwatchAlert ?? true,
+    triggerBandwidthTelemetry: config?.triggerBandwidthTelemetry ?? true,
+    syslogEnabled: Boolean(config?.syslogEnabled),
+    syslogHost: config?.syslogHost || '',
+    syslogPort: Number(config?.syslogPort) || 514,
+    syslogTopics:
+      Array.isArray(config?.syslogTopics) && config.syslogTopics.length > 0
+        ? config.syslogTopics
+        : [...DEFAULT_SYSLOG_TOPICS],
+    pollingIntervalSec,
+  };
+}
+
 export function buildMikrotikPublicSnapshot(
   config: StoredMikrotikConfig | undefined,
   sessions: MikrotikSession[],
@@ -336,60 +460,43 @@ export function buildMikrotikPublicSnapshot(
     syslogListening?: boolean;
     syslogError?: string | null;
     recentLogs?: MikrotikLiveLogItem[];
+    persistedVia?: 'sheets' | 'env' | 'local';
+    isServerless?: boolean;
+    hasEnvConfig?: boolean;
   }
 ): MikrotikStatusSnapshot {
-  const envUrl = String(process.env.MIKROTIK_API_URL || '').trim();
-  const envUser = String(process.env.MIKROTIK_USERNAME || '').trim();
-  const envPass = String(process.env.MIKROTIK_PASSWORD || '').trim();
-  const envSecret = String(process.env.MIKROTIK_INGEST_SECRET || '').trim();
-
-  const apiUrl = config?.apiUrl || envUrl;
-  const username = config?.username || envUser;
-  const hasPassword = Boolean(config?.password || envPass);
-  const ingestSecret = config?.ingestSecret || envSecret;
-  const mode: MikrotikConnectionMode = config?.mode || 'rest';
-  const useSsl = Boolean(config?.useSsl);
-  const apiPort = Number(config?.apiPort) || (useSsl ? 8729 : 8728);
-  const realTimePushEnabled =
-    config?.realTimePushEnabled ?? (mode === 'hybrid' || mode === 'push');
-  const syslogEnabled = Boolean(config?.syslogEnabled);
+  const effective = resolveEffectiveMikrotikConfig(config);
+  const hasEnv = runtime?.hasEnvConfig ?? hasAnyMikrotikEnvConfig();
+  const hasPassword = Boolean(effective.password);
+  const ingestSecret = effective.ingestSecret || '';
+  const realTimePushEnabled = Boolean(effective.realTimePushEnabled);
   const syslogListening = Boolean(runtime?.syslogListening);
   const streamStatus: 'listening' | 'inactive' =
     realTimePushEnabled && (Boolean(ingestSecret) || syslogListening)
       ? 'listening'
       : 'inactive';
-  const pollingIntervalSec: MikrotikPollingIntervalSec =
-    config?.pollingIntervalSec === 3 ||
-    config?.pollingIntervalSec === 5 ||
-    config?.pollingIntervalSec === 10 ||
-    config?.pollingIntervalSec === 30
-      ? config.pollingIntervalSec
-      : 10;
 
   return {
-    configured: Boolean(apiUrl || ingestSecret),
-    apiUrl,
-    username,
+    configured: Boolean(effective.apiUrl || ingestSecret),
+    apiUrl: effective.apiUrl,
+    username: effective.username,
     hasPassword,
-    routerName: config?.routerName || 'SpeedNet Core MikroTik',
-    mode,
-    apiPort,
-    useSsl,
-    autoSyncEnabled: Boolean(config?.autoSyncEnabled),
+    routerName: effective.routerName,
+    mode: effective.mode,
+    apiPort: Number(effective.apiPort) || (effective.useSsl ? 8729 : 8728),
+    useSsl: Boolean(effective.useSsl),
+    autoSyncEnabled: Boolean(effective.autoSyncEnabled),
     realTimePushEnabled,
-    triggerPppoeAlert: config?.triggerPppoeAlert ?? true,
-    triggerNetwatchAlert: config?.triggerNetwatchAlert ?? true,
-    triggerBandwidthTelemetry: config?.triggerBandwidthTelemetry ?? true,
-    syslogEnabled,
-    syslogHost: config?.syslogHost || '',
-    syslogPort: Number(config?.syslogPort) || 514,
-    syslogTopics:
-      Array.isArray(config?.syslogTopics) && config.syslogTopics.length > 0
-        ? config.syslogTopics
-        : [...DEFAULT_SYSLOG_TOPICS],
+    triggerPppoeAlert: effective.triggerPppoeAlert ?? true,
+    triggerNetwatchAlert: effective.triggerNetwatchAlert ?? true,
+    triggerBandwidthTelemetry: effective.triggerBandwidthTelemetry ?? true,
+    syslogEnabled: Boolean(effective.syslogEnabled),
+    syslogHost: effective.syslogHost || '',
+    syslogPort: Number(effective.syslogPort) || 514,
+    syslogTopics: effective.syslogTopics || [...DEFAULT_SYSLOG_TOPICS],
     syslogListening,
     syslogError: runtime?.syslogError || null,
-    pollingIntervalSec,
+    pollingIntervalSec: effective.pollingIntervalSec || 10,
     streamStatus,
     ingestSecretPreview: maskSecretPreview(ingestSecret),
     ingestEndpoint: '/api/mikrotik/ingest',
@@ -403,6 +510,9 @@ export function buildMikrotikPublicSnapshot(
     routerInfo: config?.routerInfo || null,
     recentLogs: runtime?.recentLogs || [],
     isDemoPreview: Boolean(config?.isDemoPreview),
+    persistedVia: runtime?.persistedVia || (hasEnv ? 'env' : 'local'),
+    isServerless: Boolean(runtime?.isServerless),
+    hasEnvConfig: hasEnv,
     sessions,
   };
 }
@@ -565,9 +675,9 @@ export function buildNetworkConnectionSummary(
   olts?: StoredOltDevice[],
   oltOnus: VsolOnuRecord[] = []
 ): NetworkConnectionSummary {
-  const mkApiUrl = mikrotikConfig?.apiUrl || String(process.env.MIKROTIK_API_URL || '').trim();
-  const mkSecret =
-    mikrotikConfig?.ingestSecret || String(process.env.MIKROTIK_INGEST_SECRET || '').trim();
+  const effectiveMk = resolveEffectiveMikrotikConfig(mikrotikConfig);
+  const mkApiUrl = effectiveMk.apiUrl;
+  const mkSecret = effectiveMk.ingestSecret || '';
   const resolvedOlts = resolveStoredOlts(oltConfig, olts);
   const enabledOlts = resolvedOlts.filter((o) => o.enabled);
   const primaryOlt = enabledOlts[0] || resolvedOlts[0];
@@ -591,9 +701,7 @@ export function buildNetworkConnectionSummary(
     oltConfig?.lastError ||
     null;
 
-  const mkRealTime =
-    mikrotikConfig?.realTimePushEnabled ??
-    (mikrotikConfig?.mode === 'hybrid' || mikrotikConfig?.mode === 'push');
+  const mkRealTime = Boolean(effectiveMk.realTimePushEnabled);
 
   const oltPortTargetList = enabledOlts.length > 0 ? enabledOlts : resolvedOlts;
   const resolvedPortSet = new Set<string>();
@@ -616,14 +724,14 @@ export function buildNetworkConnectionSummary(
 
   return {
     mikrotikConfigured: Boolean(mkApiUrl || mkSecret),
-    mikrotikRouterName: mikrotikConfig?.routerName || 'SpeedNet Core MikroTik',
-    mikrotikMode: mikrotikConfig?.mode || 'rest',
-    mikrotikAutoSync: Boolean(mikrotikConfig?.autoSyncEnabled),
+    mikrotikRouterName: effectiveMk.routerName || 'SpeedNet Core MikroTik',
+    mikrotikMode: effectiveMk.mode || 'rest',
+    mikrotikAutoSync: Boolean(effectiveMk.autoSyncEnabled),
     mikrotikRealTime: mkRealTime,
     mikrotikStreamStatus: mkRealTime && Boolean(mkSecret) ? 'listening' : 'inactive',
     mikrotikLastSyncAt: mikrotikConfig?.lastSyncAt || null,
     mikrotikLastPingMs: mikrotikConfig?.lastPingMs ?? null,
-    mikrotikPollingSec: mikrotikConfig?.pollingIntervalSec || 10,
+    mikrotikPollingSec: effectiveMk.pollingIntervalSec || 10,
     mikrotikLastError: mikrotikConfig?.lastError || null,
     mikrotikDemo: Boolean(mikrotikConfig?.isDemoPreview),
     oltConfigured: Boolean(resolvedOlts.length > 0 || oltApiUrl || oltSecret),

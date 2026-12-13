@@ -104,8 +104,8 @@ export interface Customer {
   fiberCoreColor?: string;
   /** Send Admin SMS/Alert notification whenever this specific customer's link goes down */
   linkDownSmsEnabled?: boolean;
-  /** Receive MikroTik online/offline notifications; defaults to enabled */
-  networkNotificationsEnabled?: boolean;
+  /** Mute Link-Down/Online notifications for this customer even when global scope is "all" */
+  linkDownMuted?: boolean;
   /** Optional MikroTik PPPoE username (populated from Username column on upload) */
   pppoeUsername?: string;
   /** Optional ONU MAC address or GPON SN */
@@ -199,6 +199,9 @@ export interface MikrotikStatusSnapshot {
   routerInfo?: MikrotikRouterInfo | null;
   recentLogs?: MikrotikLiveLogItem[];
   isDemoPreview?: boolean;
+  persistedVia?: 'sheets' | 'env' | 'local';
+  isServerless?: boolean;
+  hasEnvConfig?: boolean;
   sessions: MikrotikSession[];
 }
 
@@ -412,6 +415,8 @@ export interface AutoPushConfig {
   enabled: boolean;
   notifyConnectionDown: boolean;
   linkDownScope: LinkDownAlertScope;
+  /** Minimum continuous offline duration (seconds) before emitting Link-Down alerts (0 = immediate) */
+  offlineNotifyDelaySec?: number;
   notifyConnectionOnline: boolean;
   notifyHighDb: boolean;
   includeWeakDb: boolean;

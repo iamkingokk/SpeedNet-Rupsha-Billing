@@ -55,8 +55,10 @@ import {
   buildNetworkConnectionSummary,
   DEFAULT_SYSLOG_TOPICS,
   generateIngestToken,
+  hasAnyMikrotikEnvConfig,
   pullMikrotikSessionsByConfig,
   reconcileMikrotikSessionHistory,
+  resolveEffectiveMikrotikConfig,
   syncCustomerStatusesFromMikrotik,
   validateExternalHardwareUrl,
   verifyConstantTimeSecret,
@@ -126,6 +128,8 @@ import {
   parseMikrotikSessionsPayload,
 } from '../src/utils/network.js';
 import {
+  buildSessionOutageKey,
+  clampOfflineNotifyDelaySec,
   detectNetworkTransitionEvents,
   type NetworkNotificationEvent,
 } from '../src/utils/networkNotifications.js';
@@ -441,7 +445,7 @@ function loadDatabase(): PortalDatabase {
 }
 
 let db: PortalDatabase = loadDatabase();
-let sheetsSyncQueue: Promise<void> = Promise.resolve();
+let sheetsSyncQueue: Promise<unknown> = Promise.resolve();
 let hasHydratedFromSheets = false;
 let lastHydratedAt = 0;
 let hydrationInFlight: Promise<boolean> | null = null;
@@ -450,6 +454,12 @@ let lastSheetsWriteError: string | null = null;
 let lastAppsScriptSchemaVersion: string | null = null;
 
 const SERVERLESS_HYDRATE_TTL_MS = 120_000;
+
+function enqueueSheetsOp<T>(fn: () => Promise<T>): Promise<T> {
+  const run = sheetsSyncQueue.then(fn, fn);
+  sheetsSyncQueue = run.catch(() => undefined);
+  return run;
+}
 
 /**
  * Saves locally (write-through cache) and persists directly to Google Sheets
@@ -465,41 +475,31 @@ async function persistDatabase(
     return { ok: true };
   }
   const snapshot: PortalDatabase = JSON.parse(JSON.stringify(database)) as PortalDatabase;
-  let writeResult: { ok: boolean; error?: string; schemaVersion?: string } = { ok: true };
 
-  const task = sheetsSyncQueue.then(async () => {
-    const res = await pushDatabaseToSheets(snapshot, activeUrl);
+  try {
+    const res = await enqueueSheetsOp(() => pushDatabaseToSheets(snapshot, activeUrl));
     if (!res.ok) {
       lastSheetsWriteError = res.error || 'Failed to sync to Google Sheets.';
-      writeResult = { ok: false, error: lastSheetsWriteError };
       console.warn('[Sheets Sync] Write warning:', lastSheetsWriteError);
-    } else {
-      lastSheetsWriteError = null;
-      lastHydratedAt = Date.now();
-      lastAppsScriptSchemaVersion = res.schemaVersion || '1.0';
-      writeResult = { ok: true, schemaVersion: lastAppsScriptSchemaVersion };
+      return { ok: false, error: lastSheetsWriteError };
     }
-  });
-
-  sheetsSyncQueue = task.catch((err) => {
+    lastSheetsWriteError = null;
+    lastHydratedAt = Date.now();
+    lastAppsScriptSchemaVersion = res.schemaVersion || '1.0';
+    return { ok: true, schemaVersion: lastAppsScriptSchemaVersion };
+  } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     lastSheetsWriteError = msg;
-    writeResult = { ok: false, error: msg };
     console.warn('[Sheets Sync] Unexpected error:', msg);
-  });
-
-  await task.catch(() => {
-    // Error already captured in writeResult & logged above
-  });
-
-  return writeResult;
+    return { ok: false, error: msg };
+  }
 }
 
 export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
   const activeUrl = db.appsScriptUrl;
   if (!isSheetsDatabaseConfigured(activeUrl)) return false;
 
-  const result = await fetchDatabaseFromSheets(activeUrl);
+  const result = await enqueueSheetsOp(() => fetchDatabaseFromSheets(activeUrl));
   if (!result.ok) {
     lastSheetsReadError = result.error || 'Unable to read from Google Sheets.';
     console.warn('[Sheets Sync] Read warning:', lastSheetsReadError);
@@ -513,7 +513,7 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
 
   if (result.empty || !result.database) {
     if (pushIfEmpty) {
-      await pushDatabaseToSheets(db, activeUrl);
+      await enqueueSheetsOp(() => pushDatabaseToSheets(db, activeUrl));
     }
     return false;
   }
@@ -560,8 +560,11 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       appsScriptUrl: db.appsScriptUrl,
       discordWebhook: db.discordWebhook,
       discordExpiredWebhook: db.discordExpiredWebhook,
-      mikrotikConfig: db.mikrotikConfig,
-      mikrotikSessions: db.mikrotikSessions || [],
+      mikrotikConfig: remote.mikrotikConfig || db.mikrotikConfig,
+      mikrotikSessions:
+        Array.isArray(remote.mikrotikSessions) && remote.mikrotikSessions.length > 0
+          ? remote.mikrotikSessions
+          : db.mikrotikSessions || [],
       customers: mergedCustomers,
       receipts: Array.isArray(remote.receipts) ? remote.receipts : [],
       employees: remote.employees,
@@ -591,7 +594,7 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
   }
 
   if (pushIfEmpty) {
-    await pushDatabaseToSheets(db, activeUrl);
+    await enqueueSheetsOp(() => pushDatabaseToSheets(db, activeUrl));
   }
   return false;
 }
@@ -864,6 +867,7 @@ const DEFAULT_AUTO_PUSH_CONFIG: AutoPushConfig = {
   includeWeakDb: false,
   highLossThresholdDbm: -28,
   linkDownScope: 'all',
+  offlineNotifyDelaySec: 0,
   smsGatewayUrl: '',
   smsAdminMobile: '',
   smsRelayDiscord: false,
@@ -903,6 +907,7 @@ function getResolvedAutoPushConfig(): AutoPushConfig {
         ? saved.highLossThresholdDbm
         : DEFAULT_AUTO_PUSH_CONFIG.highLossThresholdDbm,
     linkDownScope,
+    offlineNotifyDelaySec: clampOfflineNotifyDelaySec(saved.offlineNotifyDelaySec),
     smsGatewayUrl: typeof saved.smsGatewayUrl === 'string' ? saved.smsGatewayUrl : '',
     smsAdminMobile: typeof saved.smsAdminMobile === 'string' ? saved.smsAdminMobile : '',
     smsRelayDiscord: Boolean(saved.smsRelayDiscord),
@@ -913,6 +918,8 @@ let lastScheduledNetworkSyncAt = 0;
 let lastMikrotikPollAt = 0;
 let recentNetworkEvents: NetworkNotificationEvent[] = [];
 let recentMikrotikLogs: MikrotikLiveLogItem[] = [];
+let serverOutageTrackingInitialized = false;
+const serverNotifiedOutageKeys = new Set<string>();
 
 const ALLOWED_SYSLOG_TOPICS: readonly MikrotikSyslogTopic[] = [
   'info',
@@ -1025,12 +1032,21 @@ export function initMikrotikRealtimeRuntime(): void {
   });
 }
 
+function getMikrotikPersistenceSource(): 'sheets' | 'env' | 'local' {
+  if (isSheetsDatabaseConfigured(db.appsScriptUrl)) return 'sheets';
+  if (hasAnyMikrotikEnvConfig()) return 'env';
+  return 'local';
+}
+
 function getCurrentMikrotikSnapshot() {
   const syslogState = mikrotikSyslogManager.getStatus();
   return buildMikrotikPublicSnapshot(db.mikrotikConfig, db.mikrotikSessions || [], {
     syslogListening: syslogState.listening,
     syslogError: syslogState.error || undefined,
     recentLogs: recentMikrotikLogs.slice(0, 40),
+    persistedVia: getMikrotikPersistenceSource(),
+    isServerless: IS_SERVERLESS,
+    hasEnvConfig: hasAnyMikrotikEnvConfig(),
   });
 }
 
@@ -1213,13 +1229,36 @@ function recordServerNetworkTransitions(params: {
   prevSessions?: typeof db.mikrotikSessions;
   nextSessions?: typeof db.mikrotikSessions;
 }): void {
+  const nextSessions = params.nextSessions || [];
+  if (!serverOutageTrackingInitialized) {
+    serverOutageTrackingInitialized = true;
+    for (const s of params.prevSessions || []) {
+      if (s && !s.online && s.offlineSince) {
+        serverNotifiedOutageKeys.add(buildSessionOutageKey(s.username, s.offlineSince));
+      }
+    }
+  }
+  for (const s of nextSessions) {
+    if (s.online) {
+      const uKey = String(s.username || '').trim().toLowerCase();
+      if (uKey) {
+        for (const k of Array.from(serverNotifiedOutageKeys)) {
+          if (k.startsWith(`${uKey}::`)) {
+            serverNotifiedOutageKeys.delete(k);
+          }
+        }
+      }
+    }
+  }
   const autoCfg = getResolvedAutoPushConfig();
   const detected = detectNetworkTransitionEvents({
     prevOnus: [],
     nextOnus: [],
     prevSessions: params.prevSessions || [],
-    nextSessions: params.nextSessions || [],
+    nextSessions,
     customers: db.customers,
+    alreadyNotifiedOutageKeys: serverNotifiedOutageKeys,
+    onlyPortalCustomers: true,
     prefs: {
       enabled: true,
       notifyConnectionDown: autoCfg.notifyConnectionDown,
@@ -1228,9 +1267,15 @@ function recordServerNetworkTransitions(params: {
       includeWeakDb: false,
       highLossThresholdDbm: autoCfg.highLossThresholdDbm,
       linkDownScope: autoCfg.linkDownScope || 'all',
+      offlineNotifyDelaySec: autoCfg.offlineNotifyDelaySec ?? 0,
       soundEnabled: true,
     },
   });
+  for (const ev of detected) {
+    if (ev.type === 'connection_down' && ev.outageKey) {
+      serverNotifiedOutageKeys.add(ev.outageKey);
+    }
+  }
   if (detected.length === 0) return;
   const existingIds = new Set(recentNetworkEvents.map((e) => e.id));
   const fresh = detected.filter((e) => !existingIds.has(e.id));
@@ -1257,14 +1302,15 @@ export async function runScheduledNetworkSync(force = false): Promise<{
 
   const now = Date.now();
   const mkCfg = db.mikrotikConfig;
-  const mkApiUrl = (mkCfg?.apiUrl || process.env.MIKROTIK_API_URL || '').trim();
-  const mkMode: MikrotikConnectionMode = mkCfg?.mode || 'rest';
+  const effectiveCfg = resolveEffectiveMikrotikConfig(mkCfg);
+  const mkApiUrl = effectiveCfg.apiUrl;
+  const mkMode: MikrotikConnectionMode = effectiveCfg.mode;
   const mkSupportsPull = mkMode === 'rest' || mkMode === 'native' || mkMode === 'hybrid';
-  const mkPollMs = Math.max(2_500, ((mkCfg?.pollingIntervalSec as number | undefined) || 10) * 1000);
+  const mkPollMs = Math.max(2_500, ((effectiveCfg.pollingIntervalSec as number | undefined) || 10) * 1000);
   const mkEnabled = Boolean(
     mkApiUrl &&
       mkSupportsPull &&
-      mkCfg?.autoSyncEnabled !== false &&
+      effectiveCfg.autoSyncEnabled !== false &&
       (force || now - lastMikrotikPollAt >= mkPollMs)
   );
 
@@ -1281,16 +1327,6 @@ export async function runScheduledNetworkSync(force = false): Promise<{
   try {
     const today = getLocalISODate();
     lastMikrotikPollAt = Date.now();
-    const effectiveCfg: StoredMikrotikConfig = {
-      ...(mkCfg || {}),
-      apiUrl: mkApiUrl,
-      username: (mkCfg?.username || process.env.MIKROTIK_USERNAME || '').trim(),
-      password: String(mkCfg?.password || process.env.MIKROTIK_PASSWORD || ''),
-      routerName: mkCfg?.routerName || 'SpeedNet Core MikroTik',
-      mode: mkMode,
-      autoSyncEnabled: mkCfg?.autoSyncEnabled !== false,
-      ingestSecret: mkCfg?.ingestSecret || process.env.MIKROTIK_INGEST_SECRET || '',
-    };
     const mkRes = await pullMikrotikSessionsByConfig({
       ...effectiveCfg,
       password: String(effectiveCfg.password || ''),
@@ -2077,7 +2113,7 @@ export function createApiApp(): express.Express {
         saveDatabase(db);
 
         // Immediately verify live connectivity and initialize empty Google Sheet with current data
-        const probe = await fetchDatabaseFromSheets(normalizedUrl);
+        const probe = await enqueueSheetsOp(() => fetchDatabaseFromSheets(normalizedUrl));
         if (!probe.ok) {
           res.json({
             ok: true,
@@ -2095,7 +2131,7 @@ export function createApiApp(): express.Express {
         }
 
         if (probe.empty) {
-          const initPush = await pushDatabaseToSheets(db, normalizedUrl);
+          const initPush = await enqueueSheetsOp(() => pushDatabaseToSheets(db, normalizedUrl));
           if (!initPush.ok) {
             res.json({
               ok: true,
@@ -2148,11 +2184,17 @@ export function createApiApp(): express.Express {
             tjBoxes: Array.isArray(remote.tjBoxes) ? remote.tjBoxes : db.tjBoxes || [],
             oltOnus: Array.isArray(remote.oltOnus) ? remote.oltOnus : db.oltOnus || [],
             networkDiagram: remote.networkDiagram || db.networkDiagram,
+            mikrotikConfig: remote.mikrotikConfig || db.mikrotikConfig,
+            mikrotikSessions:
+              Array.isArray(remote.mikrotikSessions) && remote.mikrotikSessions.length > 0
+                ? remote.mikrotikSessions
+                : db.mikrotikSessions || [],
           };
           const { database: cleanDb, report } = sanitizeAndNormalizeDatabase(nextDb);
           db = cleanDb;
           lastIntegrityRepairs = report.repairs;
           syncEnvAdminOverrides(db);
+          initMikrotikRealtimeRuntime();
           hasHydratedFromSheets = true;
           lastHydratedAt = Date.now();
           saveDatabase(db);
@@ -2225,7 +2267,7 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const pushResult = await pushDatabaseToSheets(db, activeUrl);
+      const pushResult = await enqueueSheetsOp(() => pushDatabaseToSheets(db, activeUrl));
       if (!pushResult.ok) {
         res.status(502).json({
           error:
@@ -2789,6 +2831,7 @@ export function createApiApp(): express.Express {
           : undefined;
       const fiberCoreColor = String(req.body?.fiberCoreColor ?? '').trim().slice(0, 32);
       const linkDownSmsEnabled = Boolean(req.body?.linkDownSmsEnabled);
+      const linkDownMuted = Boolean(req.body?.linkDownMuted);
 
       if (!custId || !name || mobile.length < 10) {
         res.status(400).json({ error: 'Cust ID, Name, and valid Mobile number are required.' });
@@ -2827,6 +2870,7 @@ export function createApiApp(): express.Express {
         ...(manualPowerDbm !== undefined ? { manualPowerDbm } : {}),
         ...(fiberCoreColor ? { fiberCoreColor } : {}),
         ...(linkDownSmsEnabled ? { linkDownSmsEnabled: true } : {}),
+        ...(linkDownMuted ? { linkDownMuted: true } : {}),
         ...(pppoeUsername ? { pppoeUsername } : {}),
         ...(onuMac ? { onuMac } : {}),
         ...(lastPaymentDate ? { lastPaymentDate } : {}),
@@ -2915,6 +2959,7 @@ export function createApiApp(): express.Express {
         ? String(req.body.fiberCoreColor ?? '').trim().slice(0, 32)
         : target.fiberCoreColor || '';
       const hasLinkDownSmsField = typeof req.body?.linkDownSmsEnabled === 'boolean';
+      const hasLinkDownMutedField = typeof req.body?.linkDownMuted === 'boolean';
 
       if (!custId || !name || mobile.length < 10) {
         res.status(400).json({ error: 'Cust ID, Name, and valid Mobile number are required.' });
@@ -2987,6 +3032,10 @@ export function createApiApp(): express.Express {
         if (req.body.linkDownSmsEnabled) target.linkDownSmsEnabled = true;
         else delete target.linkDownSmsEnabled;
       }
+      if (hasLinkDownMutedField) {
+        if (req.body.linkDownMuted) target.linkDownMuted = true;
+        else delete target.linkDownMuted;
+      }
       target.status = nextStatus;
 
       const rawLastPay = req.body?.lastPaymentDate;
@@ -3045,9 +3094,21 @@ export function createApiApp(): express.Express {
         res.status(404).json({ error: 'Customer not found.' });
         return;
       }
-      const enabled = Boolean(req.body?.enabled);
-      if (enabled) target.linkDownSmsEnabled = true;
-      else delete target.linkDownSmsEnabled;
+      const hasEnabled = typeof req.body?.enabled === 'boolean';
+      const hasMuted = typeof req.body?.muted === 'boolean';
+      if (hasEnabled) {
+        if (req.body.enabled) target.linkDownSmsEnabled = true;
+        else delete target.linkDownSmsEnabled;
+      }
+      if (hasMuted) {
+        if (req.body.muted) target.linkDownMuted = true;
+        else delete target.linkDownMuted;
+      }
+      if (!hasEnabled && !hasMuted) {
+        const enabled = Boolean(req.body?.enabled);
+        if (enabled) target.linkDownSmsEnabled = true;
+        else delete target.linkDownSmsEnabled;
+      }
       target.updatedAt = new Date().toISOString();
       await persistDatabase(db);
       res.json({ ok: true, customer: target });
@@ -4105,7 +4166,10 @@ export function createApiApp(): express.Express {
     return hostCheck.ok ? { ok: true } : { ok: false, error: hostCheck.error };
   };
 
-  app.get('/api/mikrotik/status', requireAuth, requirePermission('mikrotik'), (_req, res) => {
+  app.get('/api/mikrotik/status', requireAuth, requirePermission('mikrotik'), async (_req, res) => {
+    if (IS_SERVERLESS && !hasHydratedFromSheets && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
+      await ensureHydrated({ pushIfEmpty: false });
+    }
     res.setHeader('Cache-Control', 'no-store');
     res.json(getCurrentMikrotikSnapshot());
   });
@@ -4167,7 +4231,9 @@ export function createApiApp(): express.Express {
       const ingestSecret =
         prev?.ingestSecret || process.env.MIKROTIK_INGEST_SECRET || generateIngestToken('mk');
       const resolvedPassword =
-        newPassword && newPassword.trim() !== '' ? newPassword : prev?.password || '';
+        newPassword && newPassword.trim() !== ''
+          ? newPassword
+          : prev?.password || process.env.MIKROTIK_PASSWORD || '';
 
       db.mikrotikConfig = {
         apiUrl,
@@ -4197,22 +4263,30 @@ export function createApiApp(): express.Express {
         isDemoPreview: prev?.isDemoPreview,
       };
       initMikrotikRealtimeRuntime();
-      saveDatabase(db);
+      const persistRes = await persistDatabase(db);
+      const sheetsConfigured = isSheetsDatabaseConfigured(db.appsScriptUrl);
+      const message = sheetsConfigured
+        ? persistRes.ok
+          ? 'MikroTik API কনফিগারেশন সেভ ও Google Sheet-এ স্থায়ীভাবে সিঙ্ক হয়েছে।'
+          : `MikroTik কনফিগারেশন লোকালি সেভ হয়েছে, তবে Google Sheet-এ সিঙ্ক হয়নি: ${persistRes.error || 'Sync failed'}`
+        : IS_SERVERLESS && !hasAnyMikrotikEnvConfig()
+          ? 'MikroTik কনফিগারেশন সেভ হয়েছে। Vercel-এ স্থায়ীভাবে সেভ রাখতে Google Sheets কানেক্ট করুন অথবা "Vercel Env Vars" কপি করে Environment Variables-এ যোগ করুন।'
+          : 'MikroTik Real-Time API কনফিগারেশন সেভ হয়েছে।';
 
       res.json({
         ok: true,
-        message: 'MikroTik Real-Time API কনফিগারেশন সেভ হয়েছে।',
+        message,
         snapshot: getCurrentMikrotikSnapshot(),
       });
     }
   );
 
-  app.delete('/api/mikrotik/config', requireAuth, requirePermission('mikrotik'), (_req, res) => {
+  app.delete('/api/mikrotik/config', requireAuth, requirePermission('mikrotik'), async (_req, res) => {
     delete db.mikrotikConfig;
     db.mikrotikSessions = [];
     recentMikrotikLogs = [];
     initMikrotikRealtimeRuntime();
-    saveDatabase(db);
+    await persistDatabase(db);
     res.json({
       ok: true,
       snapshot: getCurrentMikrotikSnapshot(),
@@ -4223,7 +4297,7 @@ export function createApiApp(): express.Express {
     '/api/mikrotik/rotate-secret',
     requireAuth,
     requirePermission('mikrotik'),
-    (_req, res) => {
+    async (_req, res) => {
       const secret = generateIngestToken('mk');
       const prev = db.mikrotikConfig;
       db.mikrotikConfig = {
@@ -4236,7 +4310,7 @@ export function createApiApp(): express.Express {
         autoSyncEnabled: Boolean(prev?.autoSyncEnabled),
         ingestSecret: secret,
       };
-      saveDatabase(db);
+      await persistDatabase(db);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
@@ -4248,13 +4322,14 @@ export function createApiApp(): express.Express {
 
   app.post('/api/mikrotik/test', requireAuth, requirePermission('mikrotik'), async (req, res) => {
     const saved = db.mikrotikConfig;
-    const mode = req.body?.mode ? normalizeConnectionMode(req.body.mode) : saved?.mode || 'rest';
-    const apiUrl = String(req.body?.apiUrl ?? saved?.apiUrl ?? process.env.MIKROTIK_API_URL ?? '')
+    const effective = resolveEffectiveMikrotikConfig(saved);
+    const mode = req.body?.mode ? normalizeConnectionMode(req.body.mode) : effective.mode;
+    const apiUrl = String(req.body?.apiUrl ?? effective.apiUrl ?? '')
       .trim()
       .slice(0, 500);
-    const useSsl = req.body?.useSsl !== undefined ? Boolean(req.body.useSsl) : Boolean(saved?.useSsl);
+    const useSsl = req.body?.useSsl !== undefined ? Boolean(req.body.useSsl) : Boolean(effective.useSsl);
     const parsedPort = parseOptionalPort(
-      req.body?.apiPort !== undefined ? req.body.apiPort : saved?.apiPort,
+      req.body?.apiPort !== undefined ? req.body.apiPort : effective.apiPort,
       useSsl ? 8729 : 8728
     );
     if (parsedPort === null) {
@@ -4262,12 +4337,12 @@ export function createApiApp(): express.Express {
       return;
     }
     const username = String(
-      req.body?.username ?? saved?.username ?? process.env.MIKROTIK_USERNAME ?? ''
+      req.body?.username ?? effective.username ?? ''
     ).trim();
     const rawPassword =
       req.body?.password !== undefined && String(req.body.password).trim() !== ''
         ? String(req.body.password)
-        : saved?.password || process.env.MIKROTIK_PASSWORD || '';
+        : effective.password || '';
 
     if (!apiUrl) {
       res.status(400).json({ error: 'প্রথমে MikroTik Router IP / REST URL লিখুন।' });
@@ -4281,16 +4356,13 @@ export function createApiApp(): express.Express {
     }
 
     const testCfg: StoredMikrotikConfig = {
-      ...(saved || {}),
+      ...effective,
       apiUrl,
       apiPort: parsedPort,
       useSsl,
       username,
       password: String(rawPassword || ''),
-      routerName: saved?.routerName || 'SpeedNet Core MikroTik',
       mode,
-      autoSyncEnabled: saved?.autoSyncEnabled !== false,
-      ingestSecret: saved?.ingestSecret || process.env.MIKROTIK_INGEST_SECRET || '',
     };
 
     const result = await testMikrotikConnection({
@@ -4353,11 +4425,9 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/mikrotik/sync', requireAuth, requirePermission('mikrotik'), async (_req, res) => {
-    const cfg = db.mikrotikConfig;
-    const mode: MikrotikConnectionMode = cfg?.mode || 'rest';
-    const apiUrl = (cfg?.apiUrl || process.env.MIKROTIK_API_URL || '').trim();
-    const username = (cfg?.username || process.env.MIKROTIK_USERNAME || '').trim();
-    const password = cfg?.password || process.env.MIKROTIK_PASSWORD || '';
+    const effectiveCfg = resolveEffectiveMikrotikConfig(db.mikrotikConfig);
+    const mode = effectiveCfg.mode;
+    const apiUrl = effectiveCfg.apiUrl;
 
     if (!apiUrl || mode === 'push') {
       res.status(400).json({
@@ -4365,17 +4435,6 @@ export function createApiApp(): express.Express {
       });
       return;
     }
-
-    const effectiveCfg: StoredMikrotikConfig = {
-      ...(cfg || {}),
-      apiUrl,
-      username,
-      password: String(password || ''),
-      routerName: cfg?.routerName || 'SpeedNet Core MikroTik',
-      mode,
-      autoSyncEnabled: cfg?.autoSyncEnabled !== false,
-      ingestSecret: cfg?.ingestSecret || process.env.MIKROTIK_INGEST_SECRET || '',
-    };
 
     const result = await pullMikrotikSessionsByConfig({
       ...effectiveCfg,
@@ -4413,7 +4472,7 @@ export function createApiApp(): express.Express {
       if (result.latencyMs !== undefined) db.mikrotikConfig.lastPingMs = result.latencyMs;
       if (result.routerInfo) db.mikrotikConfig.routerInfo = result.routerInfo;
     }
-    const custUpdated = syncCustomerStatusesFromMikrotik(
+    syncCustomerStatusesFromMikrotik(
       db.customers,
       nextSessions,
       getLocalISODate()
@@ -4425,11 +4484,7 @@ export function createApiApp(): express.Express {
       source: 'api',
       message: `Synced ${nextSessions.length} PPPoE sessions${result.latencyMs !== undefined ? ` (${result.latencyMs}ms)` : ''}.`,
     });
-    if (custUpdated) {
-      await persistDatabase(db);
-    } else {
-      saveDatabase(db);
-    }
+    await persistDatabase(db);
 
     res.json({
       ok: true,
@@ -4443,7 +4498,7 @@ export function createApiApp(): express.Express {
     '/api/mikrotik/demo-preview',
     requireAuth,
     requirePermission('mikrotik'),
-    (_req, res) => {
+    async (_req, res) => {
       const sessions = buildDemoMikrotikSessions(db.customers);
       const nowIso = new Date().toISOString();
       const prevSessions = db.mikrotikSessions || [];
@@ -4492,7 +4547,7 @@ export function createApiApp(): express.Express {
         source: 'webhook',
         message: `Demo Real-Time Stream ready (${sessions.length} active PPPoE sessions loaded).`,
       });
-      saveDatabase(db);
+      await persistDatabase(db);
       res.json({
         ok: true,
         message: `${sessions.length} জন কাস্টমারের জন্য MikroTik স্যাম্পল প্রিভিউ লোড হয়েছে।`,
@@ -4505,14 +4560,14 @@ export function createApiApp(): express.Express {
     '/api/mikrotik/sessions',
     requireAuth,
     requirePermission('mikrotik'),
-    (_req, res) => {
+    async (_req, res) => {
       db.mikrotikSessions = [];
       recentMikrotikLogs = [];
       if (db.mikrotikConfig) {
         db.mikrotikConfig.isDemoPreview = false;
         db.mikrotikConfig.lastError = undefined;
       }
-      saveDatabase(db);
+      await persistDatabase(db);
       res.json({
         ok: true,
         snapshot: getCurrentMikrotikSnapshot(),
@@ -4523,6 +4578,9 @@ export function createApiApp(): express.Express {
   // Instant RouterOS /tool fetch Webhook receiver (PPPoE on-up/on-down, Netwatch, Bandwidth telemetry)
   const handleMikrotikWebhook = async (req: AuthedRequest, res: Response, next: NextFunction) => {
     try {
+      if (IS_SERVERLESS && !hasHydratedFromSheets && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
+        await ensureHydrated({ pushIfEmpty: false });
+      }
       const providedToken = String(
         req.query?.token ??
           req.get('x-webhook-token') ??
@@ -4531,8 +4589,8 @@ export function createApiApp(): express.Express {
           req.body?.secret ??
           ''
       ).trim();
-      const expectedSecret =
-        db.mikrotikConfig?.ingestSecret || process.env.MIKROTIK_INGEST_SECRET || '';
+      const effectiveConfig = resolveEffectiveMikrotikConfig(db.mikrotikConfig);
+      const expectedSecret = effectiveConfig.ingestSecret || '';
       const tokenOk = Boolean(
         providedToken && expectedSecret && verifyConstantTimeSecret(providedToken, expectedSecret)
       );
@@ -4596,14 +4654,11 @@ export function createApiApp(): express.Express {
       const customMessage = String(body.message ?? req.query?.message ?? '').trim().slice(0, 240);
 
       const nowIso = new Date().toISOString();
+      const justInitializedConfig = !db.mikrotikConfig;
       if (!db.mikrotikConfig) {
         db.mikrotikConfig = {
-          apiUrl: '',
-          username: '',
-          password: '',
-          routerName: 'SpeedNet Core MikroTik',
-          mode: 'hybrid',
-          autoSyncEnabled: false,
+          ...effectiveConfig,
+          autoSyncEnabled: effectiveConfig.autoSyncEnabled ?? false,
           realTimePushEnabled: true,
           triggerPppoeAlert: true,
           triggerNetwatchAlert: true,
@@ -4742,7 +4797,7 @@ export function createApiApp(): express.Express {
           `PPPoE ${user || 'session'} ${isDownEvent ? 'disconnected (on-down)' : 'connected (on-up)'}${ip ? ` · ${ip}` : ''}`,
       });
 
-      if (custUpdated) {
+      if (justInitializedConfig || custUpdated || Boolean(user)) {
         await persistDatabase(db);
       } else {
         saveDatabase(db);
@@ -4765,11 +4820,14 @@ export function createApiApp(): express.Express {
   // Accepts either authenticated portal user (mikrotik perm) OR MikroTik /tool fetch webhook with X-Ingest-Secret
   app.post('/api/mikrotik/ingest', async (req: AuthedRequest, res, next) => {
     try {
+      if (IS_SERVERLESS && !hasHydratedFromSheets && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
+        await ensureHydrated({ pushIfEmpty: false });
+      }
       const providedSecret = String(
         req.get('x-ingest-secret') ?? req.body?.secret ?? ''
       ).trim();
-      const expectedSecret =
-        db.mikrotikConfig?.ingestSecret || process.env.MIKROTIK_INGEST_SECRET || '';
+      const effectiveConfig = resolveEffectiveMikrotikConfig(db.mikrotikConfig);
+      const expectedSecret = effectiveConfig.ingestSecret || '';
       const secretOk = Boolean(
         providedSecret && expectedSecret && verifyConstantTimeSecret(providedSecret, expectedSecret)
       );
@@ -4795,19 +4853,14 @@ export function createApiApp(): express.Express {
       db.mikrotikSessions = nextSessions;
       recordServerNetworkTransitions({ prevSessions, nextSessions });
       db.mikrotikConfig = {
-        ...(db.mikrotikConfig || {}),
-        apiUrl: db.mikrotikConfig?.apiUrl || '',
-        username: db.mikrotikConfig?.username || '',
-        password: db.mikrotikConfig?.password || '',
-        routerName: db.mikrotikConfig?.routerName || 'SpeedNet Core MikroTik',
-        mode: db.mikrotikConfig?.mode || 'push',
-        autoSyncEnabled: Boolean(db.mikrotikConfig?.autoSyncEnabled),
+        ...effectiveConfig,
+        mode: db.mikrotikConfig?.mode || effectiveConfig.mode || 'push',
         ingestSecret: expectedSecret || generateIngestToken('mk'),
         lastSyncAt: nowIso,
         lastError: undefined,
         isDemoPreview: false,
       };
-      const custUpdated = syncCustomerStatusesFromMikrotik(
+      syncCustomerStatusesFromMikrotik(
         db.customers,
         nextSessions,
         getLocalISODate()
@@ -4819,11 +4872,7 @@ export function createApiApp(): express.Express {
         source: 'webhook',
         message: `Batch ingest synced ${nextSessions.length} PPPoE sessions.`,
       });
-      if (custUpdated) {
-        await persistDatabase(db);
-      } else {
-        saveDatabase(db);
-      }
+      await persistDatabase(db);
 
       res.json({
         ok: true,
@@ -4861,7 +4910,7 @@ export function createApiApp(): express.Express {
     });
   });
 
-  app.post('/api/network/demo-preview', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/network/demo-preview', requireAuth, async (req: AuthedRequest, res) => {
     const emp = req.employee!;
     if (!emp.permissions.mikrotik && !emp.permissions.networkDiagram) {
       res.status(403).json({ error: 'Permission denied for network preview.' });
@@ -4890,7 +4939,7 @@ export function createApiApp(): express.Express {
       isDemoPreview: true,
     };
 
-    saveDatabase(db);
+    await persistDatabase(db);
     res.json({
       ok: true,
       message: `${sessions.length}টি MikroTik PPPoE সেশনের স্যাম্পল প্রিভিউ লোড হয়েছে।`,
@@ -5032,6 +5081,10 @@ export function createApiApp(): express.Express {
             ? body.highLossThresholdDbm
             : cur.highLossThresholdDbm,
         linkDownScope,
+        offlineNotifyDelaySec:
+          body.offlineNotifyDelaySec !== undefined
+            ? clampOfflineNotifyDelaySec(body.offlineNotifyDelaySec)
+            : clampOfflineNotifyDelaySec(cur.offlineNotifyDelaySec),
         smsGatewayUrl,
         smsAdminMobile,
         smsRelayDiscord:
@@ -5057,7 +5110,9 @@ export function createApiApp(): express.Express {
       const customerId = String(req.body?.customerId ?? '').trim();
       const targetCustomer = customerId
         ? db.customers.find((c) => c.id === customerId)
-        : db.customers.find((c) => c.linkDownSmsEnabled) || db.customers[0];
+        : db.customers.find((c) => c.linkDownSmsEnabled && !c.linkDownMuted) ||
+          db.customers.find((c) => !c.linkDownMuted) ||
+          db.customers[0];
 
       const nowIso = new Date().toISOString();
       const name = targetCustomer?.name || 'Test Subscriber';

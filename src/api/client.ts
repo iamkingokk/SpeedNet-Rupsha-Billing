@@ -553,6 +553,7 @@ export const api = {
     manualPowerDbm?: number | null;
     fiberCoreColor?: string;
     linkDownSmsEnabled?: boolean;
+    linkDownMuted?: boolean;
     pppoeUsername?: string;
     onuMac?: string;
     lastPaymentDate?: string;
@@ -582,6 +583,7 @@ export const api = {
       manualPowerDbm?: number | null;
       fiberCoreColor?: string | null;
       linkDownSmsEnabled?: boolean;
+      linkDownMuted?: boolean;
       pppoeUsername?: string;
       onuMac?: string;
       lastPaymentDate?: string;
@@ -593,12 +595,17 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  updateCustomerLinkDownAlert: (id: string, enabled: boolean) =>
+  updateCustomerLinkDownAlert: (
+    id: string,
+    payload: boolean | { enabled?: boolean; muted?: boolean }
+  ) =>
     apiFetch<{ ok: boolean; customer: Customer }>(
       `/api/customers/${encodeURIComponent(id)}/link-down-alert`,
       {
         method: 'PATCH',
-        body: JSON.stringify({ enabled }),
+        body: JSON.stringify(
+          typeof payload === 'boolean' ? { enabled: payload } : payload
+        ),
       }
     ),
 

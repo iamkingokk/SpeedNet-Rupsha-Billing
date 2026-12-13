@@ -37,9 +37,13 @@ import type {
   UploadPreviewRow,
 } from './types/portal';
 import { getDaysUntilExpiry, getLocalISODate } from './utils/billing';
+import { findMatchingCustomerForSession } from './utils/network';
 import {
+  buildSessionOutageKey,
+  clampOfflineNotifyDelaySec,
   DEFAULT_NETWORK_NOTIFICATION_PREFS,
   detectNetworkTransitionEvents,
+  isCustomerNotificationEnabled,
   type NetworkNotificationEvent,
   type NetworkNotificationPrefs,
 } from './utils/networkNotifications';
@@ -128,6 +132,7 @@ export default function App() {
     includeWeakDb: false,
     highLossThresholdDbm: -28,
     linkDownScope: 'all',
+    offlineNotifyDelaySec: 0,
     smsGatewayUrl: '',
     smsAdminMobile: '',
     smsRelayDiscord: false,
@@ -180,16 +185,22 @@ export default function App() {
     initialized: boolean;
     sessions: MikrotikSession[];
     seenEventIds: Set<string>;
+    notifiedOutageKeys: Set<string>;
   }>({
     initialized: false,
     sessions: [],
     seenEventIds: new Set(notifEvents.map((e) => e.id)),
+    notifiedOutageKeys: new Set<string>(),
   });
 
   const handleUpdateNotifPrefs = useCallback((next: NetworkNotificationPrefs) => {
-    setNotifPrefs(next);
+    const normalized: NetworkNotificationPrefs = {
+      ...next,
+      offlineNotifyDelaySec: clampOfflineNotifyDelaySec(next.offlineNotifyDelaySec),
+    };
+    setNotifPrefs(normalized);
     try {
-      localStorage.setItem('speednet_network_notif_prefs', JSON.stringify(next));
+      localStorage.setItem('speednet_network_notif_prefs', JSON.stringify(normalized));
     } catch {
       // ignore storage restrictions
     }
@@ -206,6 +217,15 @@ export default function App() {
   const linkDownScopeRef = useRef(autoPushConfig.linkDownScope || 'all');
   linkDownScopeRef.current = autoPushConfig.linkDownScope || 'all';
 
+  const offlineDelaySecRef = useRef<number>(
+    clampOfflineNotifyDelaySec(
+      autoPushConfig.offlineNotifyDelaySec ?? notifPrefs.offlineNotifyDelaySec ?? 0
+    )
+  );
+  offlineDelaySecRef.current = clampOfflineNotifyDelaySec(
+    autoPushConfig.offlineNotifyDelaySec ?? notifPrefs.offlineNotifyDelaySec ?? 0
+  );
+
   const processNetworkTelemetryUpdate = useCallback(
     (params: {
       nextSessions: MikrotikSession[];
@@ -216,23 +236,60 @@ export default function App() {
       const state = prevTelemetryRef.current;
       const prefs = notifPrefsRef.current;
       const activeScope = linkDownScopeRef.current;
+      const activeDelaySec = offlineDelaySecRef.current;
+
+      const belongsToPortalCustomer = (ev: NetworkNotificationEvent): boolean => {
+        if (ev.type === 'admin_broadcast') return true;
+        if (ev.customerId) {
+          const cust = nextCustomers.find((c) => c.id === ev.customerId);
+          return cust ? isCustomerNotificationEnabled(activeScope, cust) : false;
+        }
+        if (ev.pppoeUsername) {
+          const cust = findMatchingCustomerForSession(
+            { id: '', username: ev.pppoeUsername, online: false },
+            nextCustomers
+          );
+          return cust ? isCustomerNotificationEnabled(activeScope, cust) : false;
+        }
+        return false;
+      };
+
+      const portalServerEvents = serverEvents.filter(belongsToPortalCustomer);
 
       if (!state.initialized) {
         state.initialized = true;
         state.sessions = nextSessions;
-        for (const se of serverEvents) state.seenEventIds.add(se.id);
-        if (serverEvents.length > 0) {
+        for (const s of nextSessions) {
+          if (!s.online && s.offlineSince) {
+            state.notifiedOutageKeys.add(buildSessionOutageKey(s.username, s.offlineSince));
+          }
+        }
+        for (const se of portalServerEvents) state.seenEventIds.add(se.id);
+        if (portalServerEvents.length > 0) {
           setNotifEvents((prev) => {
             const existing = new Set(prev.map((p) => p.id));
-            const merged = [...serverEvents.filter((s) => !existing.has(s.id)), ...prev].slice(
-              0,
-              60
-            );
+            const merged = [
+              ...portalServerEvents.filter((s) => !existing.has(s.id)),
+              ...prev,
+            ].slice(0, 60);
             persistNotifEvents(merged);
             return merged;
           });
         }
         return;
+      }
+
+      for (const s of nextSessions) {
+        if (s.online) {
+          const uKey = String(s.username || '').trim().toLowerCase();
+          if (uKey) {
+            for (const k of Array.from(state.notifiedOutageKeys)) {
+              if (k.startsWith(`${uKey}::`)) {
+                state.notifiedOutageKeys.delete(k);
+              }
+            }
+          }
+        }
       }
 
       const localDetected = detectNetworkTransitionEvents({
@@ -241,15 +298,24 @@ export default function App() {
         prevSessions: state.sessions,
         nextSessions,
         customers: nextCustomers,
+        alreadyNotifiedOutageKeys: state.notifiedOutageKeys,
+        onlyPortalCustomers: true,
         prefs: {
           ...prefs,
           linkDownScope: activeScope,
+          offlineNotifyDelaySec: activeDelaySec,
         },
       });
 
+      for (const ev of localDetected) {
+        if (ev.type === 'connection_down' && ev.outageKey) {
+          state.notifiedOutageKeys.add(ev.outageKey);
+        }
+      }
+
       state.sessions = nextSessions;
 
-      const filteredServerEvents = serverEvents.filter((ev) => {
+      const filteredServerEvents = portalServerEvents.filter((ev) => {
         if (ev.type === 'connection_down') {
           if (!prefs.notifyConnectionDown || activeScope === 'off') return false;
           return true;
@@ -485,29 +551,44 @@ export default function App() {
   );
 
   const handleToggleCustomerLinkDownAlert = useCallback(
-    async (id: string, enabled: boolean) => {
-      const res = await api.updateCustomerLinkDownAlert(id, enabled);
+    async (id: string, payload: boolean | { enabled?: boolean; muted?: boolean }) => {
+      const res = await api.updateCustomerLinkDownAlert(id, payload);
       setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
+      const activeForCustomer = isCustomerNotificationEnabled(
+        linkDownScopeRef.current,
+        res.customer
+      );
       showToast(
-        enabled
-          ? `${res.customer.name}-এর লিংক ডাউন মেসেজ অ্যালার্ট চালু হয়েছে।`
-          : `${res.customer.name}-এর লিংক ডাউন মেসেজ অ্যালার্ট বন্ধ হয়েছে।`
+        activeForCustomer
+          ? `${res.customer.name}-এর নোটিফিকেশন ও অ্যালার্ট চালু হয়েছে।`
+          : `${res.customer.name}-এর নোটিফিকেশন বন্ধ করা হয়েছে।`
       );
     },
     [showToast]
   );
 
-  const handleToggleCustomerNotifications = useCallback(
-    async (id: string, enabled: boolean) => {
-      const res = await api.updateCustomerNetworkNotifications(id, enabled);
-      setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
-      showToast(
-        enabled
-          ? `${res.customer.name}-এর online/offline notification চালু হয়েছে।`
-          : `${res.customer.name}-এর online/offline notification বন্ধ হয়েছে।`
-      );
+  const handleUpdateAutoPushConfig = useCallback(
+    async (patch: Partial<AutoPushConfig>) => {
+      const res = await api.updateAutoPushConfig(patch);
+      setAutoPushConfig(res.autoPushConfig);
+      handleUpdateNotifPrefs({
+        ...notifPrefsRef.current,
+        ...(res.autoPushConfig.notifyConnectionDown !== undefined
+          ? { notifyConnectionDown: res.autoPushConfig.notifyConnectionDown }
+          : {}),
+        ...(res.autoPushConfig.notifyConnectionOnline !== undefined
+          ? { notifyConnectionOnline: res.autoPushConfig.notifyConnectionOnline }
+          : {}),
+        ...(res.autoPushConfig.linkDownScope !== undefined
+          ? { linkDownScope: res.autoPushConfig.linkDownScope }
+          : {}),
+        ...(res.autoPushConfig.offlineNotifyDelaySec !== undefined
+          ? { offlineNotifyDelaySec: res.autoPushConfig.offlineNotifyDelaySec }
+          : {}),
+      });
+      showToast('নোটিফিকেশন ও সময়সীমা সেটিংস সেভ হয়েছে।');
     },
-    [showToast]
+    [handleUpdateNotifPrefs, showToast]
   );
 
   const handleDeleteCustomer = useCallback(
@@ -1019,11 +1100,7 @@ export default function App() {
               prefs={notifPrefs}
               onUpdatePrefs={handleUpdateNotifPrefs}
               autoPushConfig={autoPushConfig}
-              onUpdateAutoPushConfig={async (patch) => {
-                const res = await api.updateAutoPushConfig(patch);
-                setAutoPushConfig(res.autoPushConfig);
-                showToast('অটো Push সেটিংস সেভ হয়েছে।');
-              }}
+              onUpdateAutoPushConfig={handleUpdateAutoPushConfig}
               events={notifEvents}
               unreadCount={unreadNotifIds.length}
               onMarkAllRead={() => setUnreadNotifIds([])}
@@ -1170,15 +1247,16 @@ export default function App() {
                   areas={areas}
                   tjBoxes={tjBoxes}
                   mikrotikSessions={mikrotikSessions}
-                  mikrotikStatusAvailable={Boolean(
-                    networkSummary?.mikrotikConfigured &&
-                      networkSummary.mikrotikLastSyncAt &&
-                      !networkSummary.mikrotikLastError
-                  )}
                   referenceDate={referenceDate}
+                  autoPushConfig={autoPushConfig}
+                  notifPrefs={notifPrefs}
+                  isAdmin={employee.role === 'Admin'}
+                  onUpdateAutoPushConfig={handleUpdateAutoPushConfig}
+                  onUpdateNotifPrefs={handleUpdateNotifPrefs}
+                  onOpenNotificationDrawer={() => setNotifDrawerOpen(true)}
                   onCreateCustomer={handleCreateCustomer}
                   onUpdateCustomer={handleUpdateCustomer}
-                  onToggleNetworkNotifications={handleToggleCustomerNotifications}
+                  onToggleLinkDownAlert={handleToggleCustomerLinkDownAlert}
                   onDeleteCustomer={handleDeleteCustomer}
                   onOpenWhatsApp={setWhatsAppPayload}
                 />

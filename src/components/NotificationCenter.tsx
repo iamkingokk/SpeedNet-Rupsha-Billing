@@ -40,6 +40,9 @@ import type {
 } from '../types/portal';
 import {
   buildActiveNetworkAlertsList,
+  clampOfflineNotifyDelaySec,
+  formatOfflineDelayLabel,
+  isCustomerNotificationEnabled,
   type NetworkNotificationEvent,
   type NetworkNotificationPrefs,
 } from '../utils/networkNotifications';
@@ -69,7 +72,10 @@ interface NotificationCenterProps {
   oltOnus?: VsolOnuRecord[];
   mikrotikSessions?: MikrotikSession[];
   customers: Customer[];
-  onToggleCustomerLinkDownAlert?: (customerId: string, enabled: boolean) => Promise<void>;
+  onToggleCustomerLinkDownAlert?: (
+    customerId: string,
+    payload: boolean | { enabled?: boolean; muted?: boolean }
+  ) => Promise<void>;
   broadcasts: AdminBroadcastRecord[];
   pushDevices: PushDevicePublic[];
   registeredDevicesCount: number;
@@ -294,6 +300,7 @@ export function NotificationCenter({
 
   const specificAlertCustomers = useMemo(() => {
     const q = smsCustSearch.trim().toLowerCase();
+    const scope = autoPushConfig.linkDownScope || 'all';
     const list = customers.filter((c) => {
       if (!q) return true;
       return (
@@ -304,14 +311,18 @@ export function NotificationCenter({
       );
     });
     return [...list]
-      .sort((a, b) => Number(Boolean(b.linkDownSmsEnabled)) - Number(Boolean(a.linkDownSmsEnabled)))
+      .sort(
+        (a, b) =>
+          Number(isCustomerNotificationEnabled(scope, b)) -
+          Number(isCustomerNotificationEnabled(scope, a))
+      )
       .slice(0, 60);
-  }, [customers, smsCustSearch]);
+  }, [autoPushConfig.linkDownScope, customers, smsCustSearch]);
 
-  const smsAlertEnabledCount = useMemo(
-    () => customers.filter((c) => Boolean(c.linkDownSmsEnabled)).length,
-    [customers]
-  );
+  const smsAlertEnabledCount = useMemo(() => {
+    const scope = autoPushConfig.linkDownScope || 'all';
+    return customers.filter((c) => isCustomerNotificationEnabled(scope, c)).length;
+  }, [autoPushConfig.linkDownScope, customers]);
 
   const isOsActive = prefs.enabled && permission === 'granted';
 
@@ -477,6 +488,9 @@ export function NotificationCenter({
           ? { notifyConnectionDown: patch.notifyConnectionDown }
           : {}),
         ...(patch.linkDownScope !== undefined ? { linkDownScope: patch.linkDownScope } : {}),
+        ...(patch.offlineNotifyDelaySec !== undefined
+          ? { offlineNotifyDelaySec: clampOfflineNotifyDelaySec(patch.offlineNotifyDelaySec) }
+          : {}),
         ...(patch.notifyConnectionOnline !== undefined
           ? { notifyConnectionOnline: patch.notifyConnectionOnline }
           : {}),
@@ -1157,13 +1171,60 @@ export function NotificationCenter({
                                 </div>
                                 <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
                                   {autoPushConfig.linkDownScope === 'all'
-                                    ? 'যেকোনো গ্রাহকের লিংক বন্ধ হলেই এলার্ট/SMS আসবে।'
+                                    ? 'সব পোর্টাল গ্রাহকের লিংক বন্ধ হলেই এলার্ট যাবে (যাদের Mute করা আছে তারা বাদে)।'
                                     : autoPushConfig.linkDownScope === 'specific'
                                       ? 'কেবল নিচের নির্দিষ্ট (ON) গ্রাহকদের লিংক বন্ধ হলেই এলার্ট/SMS আসবে।'
                                       : 'লিংক-ডাউন এলার্ট বন্ধ রয়েছে।'}
                                 </p>
 
-                                {autoPushConfig.linkDownScope === 'specific' && (
+                                {/* Offline Time Threshold Selector */}
+                                <div className="space-y-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-800">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[10.5px] font-bold text-slate-700 dark:text-slate-300">
+                                      অফ থাকলে নোটিফিকেশন দেরি
+                                    </span>
+                                    <span className="font-mono-num text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                                      {formatOfflineDelayLabel(autoPushConfig.offlineNotifyDelaySec)}
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {[
+                                      { sec: 0, label: 'Instant' },
+                                      { sec: 60, label: '1m' },
+                                      { sec: 120, label: '2m' },
+                                      { sec: 300, label: '5m' },
+                                      { sec: 600, label: '10m' },
+                                      { sec: 900, label: '15m' },
+                                    ].map((opt) => {
+                                      const curDelay = clampOfflineNotifyDelaySec(
+                                        autoPushConfig.offlineNotifyDelaySec
+                                      );
+                                      const active = curDelay === opt.sec;
+                                      return (
+                                        <button
+                                          key={opt.sec}
+                                          type="button"
+                                          disabled={autoPushSaving}
+                                          onClick={() =>
+                                            void handleUpdateServerAutoPush({
+                                              offlineNotifyDelaySec: opt.sec,
+                                            })
+                                          }
+                                          className={`rounded-md px-2 py-1 text-[10px] font-extrabold transition-colors ${
+                                            active
+                                              ? 'bg-emerald-600 text-white'
+                                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                                          }`}
+                                        >
+                                          {opt.label}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+
+                                {(autoPushConfig.linkDownScope === 'specific' ||
+                                  autoPushConfig.linkDownScope === 'all') && (
                                   <div className="space-y-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
                                     <input
                                       type="search"
@@ -1174,7 +1235,8 @@ export function NotificationCenter({
                                     />
                                     <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
                                       {specificAlertCustomers.map((c) => {
-                                        const isOn = Boolean(c.linkDownSmsEnabled);
+                                        const scope = autoPushConfig.linkDownScope || 'all';
+                                        const isOn = isCustomerNotificationEnabled(scope, c);
                                         return (
                                           <div
                                             key={c.id}
@@ -1195,7 +1257,15 @@ export function NotificationCenter({
                                                 onClick={async () => {
                                                   setTogglingSmsCustId(c.id);
                                                   try {
-                                                    await onToggleCustomerLinkDownAlert(c.id, !isOn);
+                                                    if (scope === 'specific') {
+                                                      await onToggleCustomerLinkDownAlert(c.id, {
+                                                        enabled: !Boolean(c.linkDownSmsEnabled),
+                                                      });
+                                                    } else {
+                                                      await onToggleCustomerLinkDownAlert(c.id, {
+                                                        muted: !Boolean(c.linkDownMuted),
+                                                      });
+                                                    }
                                                   } finally {
                                                     setTogglingSmsCustId(null);
                                                   }
@@ -1206,7 +1276,7 @@ export function NotificationCenter({
                                                     : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
                                                 }`}
                                               >
-                                                {isOn ? 'ON' : 'OFF'}
+                                                {isOn ? 'ON' : scope === 'all' ? 'Muted' : 'OFF'}
                                               </button>
                                             )}
                                           </div>
