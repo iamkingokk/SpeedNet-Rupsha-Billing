@@ -5,6 +5,7 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
   createApiApp,
+  getNetworkStreamViewerCount,
   hydrateFromSheets,
   runScheduledDiscordCheck,
   runScheduledNetworkSync,
@@ -118,7 +119,13 @@ export class ErrorOverlay extends HTMLElement {}
     setTimeout(() => void runScheduledDiscordCheck(), 4000);
     setInterval(() => void runScheduledDiscordCheck(), 60_000);
     setTimeout(() => void runScheduledNetworkSync(true), 5000);
-    setInterval(() => void runScheduledNetworkSync(), 3_000);
+    let tickCount = 0;
+    setInterval(() => {
+      tickCount += 1;
+      if (getNetworkStreamViewerCount() > 0 || tickCount % 3 === 0) {
+        void runScheduledNetworkSync();
+      }
+    }, 1_000);
   };
   if (host) {
     httpServer.listen(PORT, host, onListening);

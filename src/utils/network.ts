@@ -358,10 +358,90 @@ export function findMatchingCustomerForSession(
   return bestCustomer;
 }
 
+export interface MikrotikSessionIndex {
+  sessions: MikrotikSession[];
+  byExactUser: Map<string, MikrotikSession>;
+  byBaseUser: Map<string, MikrotikSession>;
+  byMac: Map<string, MikrotikSession>;
+  bySuffixUser: Map<string, MikrotikSession>;
+}
+
+export function createMikrotikSessionIndex(sessions: MikrotikSession[]): MikrotikSessionIndex {
+  const byExactUser = new Map<string, MikrotikSession>();
+  const byBaseUser = new Map<string, MikrotikSession>();
+  const byMac = new Map<string, MikrotikSession>();
+  const bySuffixUser = new Map<string, MikrotikSession>();
+
+  for (const s of sessions) {
+    const userFull = normalizeToken(s.username);
+    const userBase = stripPppoeRealm(s.username);
+    const macToken = s.callerId ? normalizeMacAddress(s.callerId) : '';
+
+    if (userFull && !byExactUser.has(userFull)) {
+      byExactUser.set(userFull, s);
+    }
+    if (userBase && !byBaseUser.has(userBase)) {
+      byBaseUser.set(userBase, s);
+    }
+    if (macToken && !byMac.has(macToken)) {
+      byMac.set(macToken, s);
+    }
+    if (userBase && userBase.length > 3) {
+      for (let i = 1; i <= userBase.length - 3; i += 1) {
+        if (!/[0-9]/.test(userBase[i - 1])) {
+          const suffix = userBase.slice(i);
+          if (!bySuffixUser.has(suffix)) {
+            bySuffixUser.set(suffix, s);
+          }
+        }
+      }
+    }
+  }
+
+  return { sessions, byExactUser, byBaseUser, byMac, bySuffixUser };
+}
+
 export function findMatchingSessionForCustomer(
   customer: Pick<Customer, 'custId' | 'pppoeUsername' | 'onuMac'>,
-  mikrotikSessions: MikrotikSession[]
+  mikrotikSessions: MikrotikSession[],
+  sessionIndex?: MikrotikSessionIndex
 ): MikrotikSession | undefined {
+  if (sessionIndex) {
+    if (sessionIndex.sessions.length === 0) return undefined;
+    const custPppoeFull = normalizeToken(customer.pppoeUsername);
+    if (custPppoeFull) {
+      const m100 = sessionIndex.byExactUser.get(custPppoeFull);
+      if (m100) return m100;
+    }
+    const custIdFull = normalizeToken(customer.custId);
+    if (custIdFull) {
+      const m95 = sessionIndex.byExactUser.get(custIdFull);
+      if (m95) return m95;
+    }
+    const custPppoeBase = stripPppoeRealm(customer.pppoeUsername);
+    if (custPppoeBase) {
+      const m90 = sessionIndex.byBaseUser.get(custPppoeBase);
+      if (m90) return m90;
+    }
+    const custIdBase = stripPppoeRealm(customer.custId);
+    if (custIdBase) {
+      const m85 = sessionIndex.byBaseUser.get(custIdBase);
+      if (m85) return m85;
+    }
+    const custMac = customer.onuMac ? normalizeMacAddress(customer.onuMac) : '';
+    if (custMac) {
+      const m80 = sessionIndex.byMac.get(custMac);
+      if (m80) return m80;
+    }
+    if (custIdFull.length >= 3) {
+      const m60 = sessionIndex.bySuffixUser.get(custIdFull);
+      if (m60 && stripPppoeRealm(m60.username) !== custIdFull) {
+        return m60;
+      }
+    }
+    return undefined;
+  }
+
   let bestSession: MikrotikSession | undefined;
   let bestScore = 0;
   for (const s of mikrotikSessions) {
@@ -444,13 +524,14 @@ export function findMatchingCustomerForOnu(
 export function getCustomerNetworkTelemetry(
   customer: Customer,
   mikrotikSessions: MikrotikSession[],
-  oltOnus: VsolOnuRecord[]
+  oltOnus: VsolOnuRecord[],
+  sessionIndex?: MikrotikSessionIndex
 ): CustomerNetworkTelemetry {
   const custPppoe = normalizeToken(customer.pppoeUsername);
   const custId = normalizeToken(customer.custId);
   const custMac = customer.onuMac ? normalizeMacAddress(customer.onuMac) : '';
 
-  const matchedSession = findMatchingSessionForCustomer(customer, mikrotikSessions);
+  const matchedSession = findMatchingSessionForCustomer(customer, mikrotikSessions, sessionIndex);
 
   const sessionMac = matchedSession?.callerId ? normalizeMacAddress(matchedSession.callerId) : '';
   const matchedOnu = oltOnus.find((o) => {
@@ -928,12 +1009,13 @@ export type LiveBillingStatus = 'Active' | 'Expiring Soon' | 'Expired' | 'Disabl
 export function getCustomerLiveAccountStatus(
   customer: Pick<Customer, 'expDate' | 'status' | 'custId' | 'pppoeUsername' | 'onuMac'>,
   mikrotikSessions: MikrotikSession[],
-  referenceDate: string
+  referenceDate: string,
+  sessionIndex?: MikrotikSessionIndex
 ): LiveBillingStatus {
   const baseStatus = getEffectiveCustomerStatus(customer, referenceDate);
   if (baseStatus === 'Disabled') return 'Disabled';
 
-  const matched = findMatchingSessionForCustomer(customer, mikrotikSessions);
+  const matched = findMatchingSessionForCustomer(customer, mikrotikSessions, sessionIndex);
 
   if (matched?.accountStatus === 'Disabled') return 'Disabled';
   if (matched?.accountStatus === 'Expired' || matched?.disabled) return 'Expired';
@@ -1641,9 +1723,10 @@ export interface CustomerLiveLinkInfo {
 
 export function getCustomerLiveLinkState(
   customer: Pick<Customer, 'custId' | 'pppoeUsername' | 'onuMac' | 'lastLogout'>,
-  mikrotikSessions: MikrotikSession[]
+  mikrotikSessions: MikrotikSession[],
+  sessionIndex?: MikrotikSessionIndex
 ): CustomerLiveLinkInfo {
-  const matchedSession = findMatchingSessionForCustomer(customer, mikrotikSessions);
+  const matchedSession = findMatchingSessionForCustomer(customer, mikrotikSessions, sessionIndex);
   const hasRouterData = mikrotikSessions.length > 0;
   const state: CustomerLiveLinkState = matchedSession
     ? matchedSession.online
@@ -1688,15 +1771,17 @@ export interface CustomerOnlineStats {
 
 export function summarizeCustomerOnlineStats(
   customers: Customer[],
-  mikrotikSessions: MikrotikSession[]
+  mikrotikSessions: MikrotikSession[],
+  sessionIndex?: MikrotikSessionIndex
 ): CustomerOnlineStats {
+  const index = sessionIndex || createMikrotikSessionIndex(mikrotikSessions);
   const hasRouterData = mikrotikSessions.length > 0;
   let onlineCount = 0;
   let offlineCount = 0;
   let linkedCount = 0;
 
   for (const customer of customers) {
-    const info = getCustomerLiveLinkState(customer, mikrotikSessions);
+    const info = getCustomerLiveLinkState(customer, mikrotikSessions, index);
     if (info.matchedSession) linkedCount += 1;
     if (info.state === 'online') onlineCount += 1;
     else if (info.state === 'offline') offlineCount += 1;

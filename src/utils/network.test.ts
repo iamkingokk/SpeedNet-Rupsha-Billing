@@ -4,6 +4,7 @@ import type { Customer } from '../types/portal';
 import {
   buildOltDashboardSummary,
   classifyOpticalSignal,
+  createMikrotikSessionIndex,
   formatDbm,
   formatDistanceMeters,
   getCustomerLiveLinkState,
@@ -426,4 +427,77 @@ test('getCustomerLiveLinkState and summarizeCustomerOnlineStats count only porta
   assert.equal(noSyncStats.onlineCount, 0);
   assert.equal(noSyncStats.offlineCount, 0);
   assert.equal(noSyncStats.hasRouterData, false);
+});
+
+test('createMikrotikSessionIndex matches exact/base/suffix/mac precedence in O(1) with zero parity drift', () => {
+  const mkSessions = parseMikrotikSessionsPayload([
+    { name: 'rahim15001@sp', online: true, uptime: '1h', address: '10.0.0.1' },
+    { name: 'karim_15002@isp', online: false, lastLog: 'link down' },
+    { name: 'user_suffix_only', callerId: 'AA:BB:CC:DD:EE:11', online: true, uptime: '2h' },
+    { name: 'demo15099@sp', online: true, uptime: '5m' },
+    // Bulk noise sessions
+    ...Array.from({ length: 400 }, (_, i) => ({
+      name: `bulkuser_${20000 + i}@sp`,
+      online: i % 2 === 0,
+      uptime: '10m',
+    })),
+  ]);
+
+  const idx = createMikrotikSessionIndex(mkSessions);
+
+  const exactCust: Customer = {
+    ...sampleCustomer,
+    id: 'm1',
+    custId: '15001',
+    pppoeUsername: 'rahim15001@sp',
+  };
+  const baseCust: Customer = {
+    ...sampleCustomer,
+    id: 'm2',
+    custId: '15002',
+    pppoeUsername: 'karim_15002',
+  };
+  const macCust: Customer = {
+    ...sampleCustomer,
+    id: 'm3',
+    custId: '99999',
+    pppoeUsername: '',
+    onuMac: 'aa-bb-cc-dd-ee-11',
+  };
+  const boundarySuffixCust: Customer = {
+    ...sampleCustomer,
+    id: 'm4',
+    custId: '15099',
+    pppoeUsername: '',
+  };
+  const nonBoundaryCust: Customer = {
+    ...sampleCustomer,
+    id: 'm5',
+    custId: '5099', // must NOT match demo15099@sp because char before 5099 is '1' (digit)
+    pppoeUsername: '',
+  };
+
+  for (const c of [exactCust, baseCust, macCust, boundarySuffixCust, nonBoundaryCust]) {
+    const unindexed = getCustomerNetworkTelemetry(c, mkSessions, []);
+    const indexed = getCustomerNetworkTelemetry(c, mkSessions, [], idx);
+    assert.deepEqual(indexed, unindexed);
+    assert.deepEqual(
+      getCustomerLiveLinkState(c, mkSessions, idx),
+      getCustomerLiveLinkState(c, mkSessions)
+    );
+  }
+
+  assert.equal(getCustomerLiveLinkState(exactCust, mkSessions, idx).state, 'online');
+  assert.equal(getCustomerLiveLinkState(baseCust, mkSessions, idx).state, 'offline');
+  assert.equal(getCustomerLiveLinkState(macCust, mkSessions, idx).state, 'online');
+  assert.equal(getCustomerLiveLinkState(boundarySuffixCust, mkSessions, idx).state, 'online');
+  assert.equal(getCustomerLiveLinkState(nonBoundaryCust, mkSessions, idx).state, 'offline');
+
+  const statsIndexed = summarizeCustomerOnlineStats(
+    [exactCust, baseCust, macCust, boundarySuffixCust, nonBoundaryCust],
+    mkSessions,
+    idx
+  );
+  assert.equal(statsIndexed.onlineCount, 3);
+  assert.equal(statsIndexed.offlineCount, 2);
 });

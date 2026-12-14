@@ -1,14 +1,14 @@
 /**
- * SpeedNet Rupsha — Google Sheets Database API (Google Apps Script) — Schema v2.2
+ * SpeedNet Rupsha — Google Sheets Database API (Google Apps Script) — Schema v2.3
  *
  * Manages 7 structured Google Sheet tabs automatically:
- *   1. Customers         (20 cols: billing, PON, Area, TJ, TJ->User distance, PPPoE, ONU MAC, Last Logout)
+ *   1. Customers         (25 cols: billing, PON, Area, TJ, TJ->User distance, PPPoE, ONU MAC, Last Logout, Manual Power, Fiber Core Color, Splitter Port, Link Down SMS/Muted)
  *   2. Payments_Invoices (15 cols: full payment receipt & PDF invoice log)
  *   3. Employees         (9 cols: staff login hashes & role/section permissions)
- *   4. PON_Groups        (4 cols: PON-1..PON-N definitions)
+ *   4. PON_Groups        (7 cols: PON-1..PON-N definitions, Splitter Ratio, Measured Power dBm, Core Color)
  *   5. PON_Areas         (4 cols: Area groups inside each PON)
- *   6. TJ_Splitters      (8 cols: TJ boxes, cascaded parentTjId, splitterRatio 1:4/1:8, measured power dBm)
- *   7. Portal_Meta       (key/value metadata: adminClaimed, schemaVersion, networkDiagramJson, mikrotikConfigJson, mikrotikSessionsJson)
+ *   6. TJ_Splitters      (9 cols: TJ boxes, cascaded parentTjId, splitterRatio 1:2..1:32, measured power dBm, coreColor)
+ *   7. Portal_Meta       (key/value metadata: adminClaimed, schemaVersion, customerNetworkNotificationsJson, networkDiagramJson, mikrotikConfigJson, mikrotikSessionsJson)
  *
  * SETUP INSTRUCTIONS:
  * 1. Open your Google Sheet -> Extensions -> Apps Script.
@@ -16,14 +16,14 @@
  * 3. (Recommended) Go to Project Settings -> Script Properties -> Add Script Property:
  *      Property: API_SECRET
  *      Value:    <your chosen secret passphrase>
- * 4. Click Deploy -> New deployment -> Select type: Web app (for later updates, deploy a New version)
+ * 4. Click Deploy -> New deployment -> Select type: Web app (for later updates: Deploy -> Manage deployments -> Edit -> New version)
  *      - Execute as: Me
  *      - Who has access: Anyone
  * 5. Copy the Web App URL (https://script.google.com/macros/s/.../exec) and paste it in the
  *    Apps Script page of SpeedNet Rupsha Billing Portal (or set GOOGLE_APPS_SCRIPT_URL env var).
  */
 
-var SCHEMA_VERSION = '2.2';
+var SCHEMA_VERSION = '2.3';
 var SPREADSHEET_ID_PROPERTY = 'SPREADSHEET_ID';
 
 var SHEET_CUSTOMERS = 'Customers';
@@ -56,6 +56,11 @@ var CUSTOMER_HEADERS = [
   'ONU MAC',
   'TJ Distance (m)',
   'Last Logout',
+  'Manual Power (dBm)',
+  'Fiber Core Color',
+  'Splitter Port',
+  'Link Down SMS',
+  'Link Down Muted',
 ];
 
 var RECEIPT_HEADERS = [
@@ -88,7 +93,15 @@ var EMPLOYEE_HEADERS = [
   'Created At',
 ];
 
-var PON_HEADERS = ['ID', 'Name', 'Description', 'Created At'];
+var PON_HEADERS = [
+  'ID',
+  'Name',
+  'Description',
+  'Created At',
+  'Splitter Ratio',
+  'Measured Power (dBm)',
+  'Core Color',
+];
 
 var AREA_HEADERS = ['ID', 'PON ID', 'Name', 'Created At'];
 
@@ -101,6 +114,8 @@ var TJ_HEADERS = [
   'Splitter Ratio',
   'Measured Power (dBm)',
   'Created At',
+  'Core Color',
+  'Parent Port',
 ];
 
 var META_HEADERS = ['Key', 'Value'];
@@ -310,6 +325,11 @@ function readAllData() {
       if (!r[1] && !r[2]) continue;
       var tjDist = r.length > 18 ? parseOptionalNumber(r[18]) : undefined;
       var lastLogout = r.length > 19 ? String(r[19] || '').trim() || undefined : undefined;
+      var manualPower = r.length > 20 ? parseOptionalNumber(r[20]) : undefined;
+      var fiberCoreColor = r.length > 21 ? String(r[21] || '').trim() || undefined : undefined;
+      var splitterPort = r.length > 22 ? parseOptionalNumber(r[22]) : undefined;
+      var linkDownSmsRaw = r.length > 23 ? r[23] : '';
+      var linkDownMutedRaw = r.length > 24 ? r[24] : '';
       var cObj = {
         id: String(r[0] || 'cust-' + (i + 1)),
         custId: String(r[1] || ''),
@@ -333,6 +353,17 @@ function readAllData() {
       };
       if (tjDist !== undefined) cObj.tjDistanceMeters = Math.round(tjDist);
       if (lastLogout) cObj.lastLogout = lastLogout;
+      if (manualPower !== undefined) cObj.manualPowerDbm = Number(manualPower.toFixed(2));
+      if (fiberCoreColor) cObj.fiberCoreColor = fiberCoreColor;
+      if (splitterPort !== undefined && splitterPort >= 1 && splitterPort <= 32) {
+        cObj.splitterPort = Math.round(splitterPort);
+      }
+      if (linkDownSmsRaw === true || String(linkDownSmsRaw).toLowerCase() === 'true') {
+        cObj.linkDownSmsEnabled = true;
+      }
+      if (linkDownMutedRaw === true || String(linkDownMutedRaw).toLowerCase() === 'true') {
+        cObj.linkDownMuted = true;
+      }
       customers.push(cObj);
     }
 
@@ -386,7 +417,7 @@ function readAllData() {
 
     // Structured PON_Groups tab
     var pons = [];
-    var pRows = readSheetDataRows(ponSheet, PON_HEADERS.length);
+    var pRows = readSheetDataRows(ponSheet, PON_HEADERS.length, 4);
     for (var p = 0; p < pRows.length; p++) {
       var pr = pRows[p];
       if (!pr[0] && !pr[1]) continue;
@@ -396,6 +427,10 @@ function readAllData() {
         createdAt: String(pr[3] || new Date().toISOString()),
       };
       if (pr[2]) pObj.description = String(pr[2]);
+      if (pr.length > 4 && pr[4]) pObj.splitterRatio = String(pr[4]).trim();
+      var pPower = pr.length > 5 ? parseOptionalNumber(pr[5]) : undefined;
+      if (pPower !== undefined) pObj.measuredPowerDbm = Number(pPower.toFixed(2));
+      if (pr.length > 6 && pr[6]) pObj.coreColor = String(pr[6]).trim();
       pons.push(pObj);
     }
 
@@ -415,7 +450,7 @@ function readAllData() {
 
     // Structured TJ_Splitters tab
     var tjBoxes = [];
-    var tRows = readSheetDataRows(tjSheet, TJ_HEADERS.length);
+    var tRows = readSheetDataRows(tjSheet, TJ_HEADERS.length, 8);
     for (var t = 0; t < tRows.length; t++) {
       var tr = tRows[t];
       if (!tr[0] && !tr[2]) continue;
@@ -430,6 +465,11 @@ function readAllData() {
       if (tr[5]) tObj.splitterRatio = String(tr[5]);
       var tPower = parseOptionalNumber(tr[6]);
       if (tPower !== undefined) tObj.measuredPowerDbm = Number(tPower.toFixed(2));
+      if (tr.length > 8 && tr[8]) tObj.coreColor = String(tr[8]).trim();
+      var tParentPort = tr.length > 9 ? parseOptionalNumber(tr[9]) : undefined;
+      if (tParentPort !== undefined && tParentPort >= 1 && tParentPort <= 32) {
+        tObj.parentSplitterPort = Math.round(tParentPort);
+      }
       tjBoxes.push(tObj);
     }
 
@@ -445,6 +485,7 @@ function readAllData() {
     var metaNetworkDiagram = undefined;
     var metaMikrotikConfig = undefined;
     var metaMikrotikSessions = [];
+    var metaCustNetNotifs = undefined;
     var mRows = readSheetDataRows(metaSheet, 2);
     for (var m = 0; m < mRows.length; m++) {
       var mKey = String(mRows[m][0]);
@@ -494,6 +535,19 @@ function readAllData() {
           var parsedMkSess = JSON.parse(mVal);
           if (Array.isArray(parsedMkSess)) metaMikrotikSessions = parsedMkSess;
         } catch (err) {}
+      } else if (mKey === 'customerNetworkNotificationsJson' && mVal) {
+        try {
+          metaCustNetNotifs = JSON.parse(mVal);
+        } catch (err) {}
+      }
+    }
+
+    if (metaCustNetNotifs && typeof metaCustNetNotifs === 'object') {
+      for (var ci = 0; ci < customers.length; ci++) {
+        var cid = customers[ci].id;
+        if (metaCustNetNotifs[cid] === false) {
+          customers[ci].networkNotificationsEnabled = false;
+        }
       }
     }
 
@@ -584,6 +638,11 @@ function writeAllData(db) {
         c.onuMac || '',
         c.tjDistanceMeters !== undefined && c.tjDistanceMeters !== null ? Number(c.tjDistanceMeters) : '',
         c.lastLogout || '',
+        c.manualPowerDbm !== undefined && c.manualPowerDbm !== null ? Number(c.manualPowerDbm) : '',
+        c.fiberCoreColor || '',
+        c.splitterPort !== undefined && c.splitterPort !== null ? Number(c.splitterPort) : '',
+        Boolean(c.linkDownSmsEnabled),
+        Boolean(c.linkDownMuted),
       ];
     });
     replaceSheetRows(custSheet, CUSTOMER_HEADERS, custRows);
@@ -630,6 +689,9 @@ function writeAllData(db) {
         p.name || '',
         p.description || '',
         p.createdAt || new Date().toISOString(),
+        p.splitterRatio || '',
+        p.measuredPowerDbm !== undefined && p.measuredPowerDbm !== null ? Number(p.measuredPowerDbm) : '',
+        p.coreColor || '',
       ];
     });
     replaceSheetRows(ponSheet, PON_HEADERS, ponRows);
@@ -654,6 +716,10 @@ function writeAllData(db) {
         t.splitterRatio || '',
         t.measuredPowerDbm !== undefined && t.measuredPowerDbm !== null ? Number(t.measuredPowerDbm) : '',
         t.createdAt || new Date().toISOString(),
+        t.coreColor || '',
+        t.parentSplitterPort !== undefined && t.parentSplitterPort !== null
+          ? Number(t.parentSplitterPort)
+          : '',
       ];
     });
     replaceSheetRows(tjSheet, TJ_HEADERS, tjRows);
@@ -663,6 +729,16 @@ function writeAllData(db) {
       ['adminClaimed', String(Boolean(db.adminClaimed))],
       ['lastSyncedAt', new Date().toISOString()],
     ];
+    var custNetNotifsMap = {};
+    (db.customers || []).forEach(function (c) {
+      if (c && c.id && c.networkNotificationsEnabled === false) {
+        custNetNotifsMap[c.id] = false;
+      }
+    });
+    var custNetNotifsStr = JSON.stringify(custNetNotifsMap);
+    if (custNetNotifsStr.length <= 40000) {
+      metaRows.push(['customerNetworkNotificationsJson', custNetNotifsStr]);
+    }
     // Keep small JSON mirror in Portal_Meta only when safely under Google Sheets 50k cell limit
     var ponsStr = JSON.stringify(db.pons || []);
     if (ponsStr.length <= 40000) metaRows.push(['ponsJson', ponsStr]);

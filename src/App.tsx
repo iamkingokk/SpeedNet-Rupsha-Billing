@@ -81,6 +81,7 @@ export default function App() {
   const [networkSummary, setNetworkSummary] = useState<NetworkConnectionSummary | undefined>(
     undefined
   );
+  const [liveStreamConnected, setLiveStreamConnected] = useState(false);
   const [referenceDate, setReferenceDate] = useState<string>(getLocalISODate());
   const [refreshing, setRefreshing] = useState(false);
 
@@ -531,11 +532,8 @@ export default function App() {
       const res = await api.createCustomer(payload);
       setCustomers((prev) => [res.customer, ...prev]);
       showToast(`Customer ${res.customer.name} added.`);
-      if (mikrotikSessions.length > 0) {
-        void loadPortalData(false);
-      }
     },
-    [loadPortalData, mikrotikSessions.length, showToast]
+    [showToast]
   );
 
   const handleUpdateCustomer = useCallback(
@@ -543,26 +541,61 @@ export default function App() {
       const res = await api.updateCustomer(id, payload);
       setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
       showToast(`Customer ${res.customer.name} updated.`);
-      if (mikrotikSessions.length > 0) {
-        void loadPortalData(false);
-      }
     },
-    [loadPortalData, mikrotikSessions.length, showToast]
+    [showToast]
   );
 
   const handleToggleCustomerLinkDownAlert = useCallback(
     async (id: string, payload: boolean | { enabled?: boolean; muted?: boolean }) => {
-      const res = await api.updateCustomerLinkDownAlert(id, payload);
-      setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
-      const activeForCustomer = isCustomerNotificationEnabled(
-        linkDownScopeRef.current,
-        res.customer
+      const normalized = typeof payload === 'boolean' ? { enabled: payload } : payload;
+      let previousCustomer: Customer | undefined;
+      let optimisticCustomer: Customer | undefined;
+
+      setCustomers((prev) =>
+        prev.map((c) => {
+          if (c.id !== id) return c;
+          previousCustomer = c;
+          const nextCustomer: Customer = {
+            ...c,
+            ...(typeof normalized.enabled === 'boolean'
+              ? {
+                  linkDownSmsEnabled: normalized.enabled,
+                  ...(normalized.enabled ? { linkDownMuted: false } : {}),
+                }
+              : {}),
+            ...(typeof normalized.muted === 'boolean'
+              ? {
+                  linkDownMuted: normalized.muted,
+                }
+              : {}),
+          };
+          optimisticCustomer = nextCustomer;
+          return nextCustomer;
+        })
       );
-      showToast(
-        activeForCustomer
-          ? `${res.customer.name}-এর নোটিফিকেশন ও অ্যালার্ট চালু হয়েছে।`
-          : `${res.customer.name}-এর নোটিফিকেশন বন্ধ করা হয়েছে।`
-      );
+
+      if (optimisticCustomer) {
+        const activeForCustomer = isCustomerNotificationEnabled(
+          linkDownScopeRef.current,
+          optimisticCustomer
+        );
+        showToast(
+          activeForCustomer
+            ? `${optimisticCustomer.name}-এর নোটিফিকেশন ও অ্যালার্ট চালু হয়েছে।`
+            : `${optimisticCustomer.name}-এর নোটিফিকেশন বন্ধ করা হয়েছে।`
+        );
+      }
+
+      try {
+        const res = await api.updateCustomerLinkDownAlert(id, normalized);
+        setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
+      } catch (err) {
+        if (previousCustomer) {
+          const rollback = previousCustomer;
+          setCustomers((prev) => prev.map((c) => (c.id === rollback.id ? rollback : c)));
+        }
+        showToast(err instanceof Error ? err.message : 'Failed to update alert setting.');
+      }
     },
     [showToast]
   );
@@ -660,6 +693,7 @@ export default function App() {
     async (payload: {
       name: string;
       description?: string;
+      splitterRatio?: string;
       measuredPowerDbm?: number;
       coreColor?: string;
     }) => {
@@ -676,6 +710,7 @@ export default function App() {
       payload: {
         name: string;
         description?: string;
+        splitterRatio?: string | null;
         measuredPowerDbm?: number | null;
         coreColor?: string | null;
       }
@@ -736,6 +771,7 @@ export default function App() {
       name: string;
       area?: string;
       parentTjId?: string;
+      parentSplitterPort?: number;
       splitterRatio?: string;
       oltToTjMeters?: number;
       measuredPowerDbm?: number;
@@ -756,6 +792,7 @@ export default function App() {
         name: string;
         area?: string;
         parentTjId?: string | null;
+        parentSplitterPort?: number | null;
         splitterRatio?: string | null;
         oltToTjMeters?: number | null;
         measuredPowerDbm?: number | null;
@@ -775,11 +812,19 @@ export default function App() {
   const handleDeleteTjBox = useCallback(
     async (id: string) => {
       const res = await api.deleteTjBox(id);
-      setTjBoxes((prev) =>
-        prev
-          .filter((t) => t.id !== id)
-          .map((t) => (t.parentTjId === id ? { ...t, parentTjId: undefined } : t))
-      );
+      if (Array.isArray(res.tjBoxes)) {
+        setTjBoxes(res.tjBoxes);
+      } else {
+        setTjBoxes((prev) =>
+          prev
+            .filter((t) => t.id !== id)
+            .map((t) =>
+              t.parentTjId === id
+                ? { ...t, parentTjId: undefined, parentSplitterPort: undefined }
+                : t
+            )
+        );
+      }
       setCustomers(res.customers);
       showToast('TJ Box removed.');
     },
@@ -796,6 +841,7 @@ export default function App() {
       tjDistanceMeters?: number;
       manualPowerDbm?: number | null;
       fiberCoreColor?: string | null;
+      splitterPort?: number | null;
     }) => {
       const res = await api.assignCustomersToPon(payload);
       setCustomers(res.customers);
@@ -981,6 +1027,74 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [employee, ingestIncomingBroadcasts]);
 
+  const latestCustomersRef = useRef<Customer[]>(customers);
+  latestCustomersRef.current = customers;
+
+  // Real-time 0s Server-Sent Events stream for instant MikroTik live status updates (diagram & customer list)
+  useEffect(() => {
+    if (!employee) {
+      setLiveStreamConnected(false);
+      return;
+    }
+    const canSeeTelemetry =
+      employee.permissions.dashboard ||
+      employee.permissions.customers ||
+      employee.permissions.pon ||
+      employee.permissions.networkDiagram ||
+      employee.permissions.mikrotik;
+    if (!canSeeTelemetry) return;
+
+    let cancelled = false;
+    let activeController: AbortController | null = null;
+    let reconnectTimer: number | null = null;
+
+    const connect = () => {
+      if (cancelled) return;
+      activeController = new AbortController();
+      void api
+        .subscribeNetworkStream({
+          signal: activeController.signal,
+          onConnected: () => {
+            if (!cancelled) setLiveStreamConnected(true);
+          },
+          onSnapshot: (snap) => {
+            if (cancelled) return;
+            setLiveStreamConnected(true);
+            const nextSessions = Array.isArray(snap.mikrotikSessions)
+              ? snap.mikrotikSessions
+              : [];
+            setMikrotikSessions(nextSessions);
+            if (snap.networkSummary) {
+              setNetworkSummary(snap.networkSummary);
+            }
+            processNetworkTelemetryUpdate({
+              nextSessions,
+              nextCustomers: latestCustomersRef.current,
+              serverEvents: snap.networkEvents || [],
+            });
+          },
+          onError: () => {
+            if (!cancelled) setLiveStreamConnected(false);
+          },
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setLiveStreamConnected(false);
+            reconnectTimer = window.setTimeout(connect, 2_500);
+          }
+        });
+    };
+
+    connect();
+
+    return () => {
+      cancelled = true;
+      setLiveStreamConnected(false);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      activeController?.abort();
+    };
+  }, [employee, processNetworkTelemetryUpdate]);
+
   // Auto-fetch live status periodically when MikroTik API is connected or Live Notifications are ON
   useEffect(() => {
     if (!employee) return;
@@ -1001,13 +1115,15 @@ export default function App() {
       networkSummary?.mikrotikConfigured && networkSummary.mikrotikPollingSec
         ? Math.max(3_000, networkSummary.mikrotikPollingSec * 1000)
         : null;
-    const intervalMs =
-      mkPollMs && (activeSection === 'mikrotik' || activeSection === 'networkDiagram')
+    // When SSE is active, fallback poll stays gentle so Customer clicks stay snappy
+    const intervalMs = liveStreamConnected
+      ? 25_000
+      : mkPollMs && (activeSection === 'mikrotik' || activeSection === 'networkDiagram')
         ? Math.min(baseIntervalMs, mkPollMs)
         : baseIntervalMs;
     const timer = window.setInterval(async () => {
       try {
-        const data = await api.getPortalData(Boolean(hasPullApi));
+        const data = await api.getPortalData(Boolean(hasPullApi) && !liveStreamConnected);
         setCustomers(data.customers);
         setMikrotikSessions(data.mikrotikSessions || []);
         setNetworkSummary(data.networkSummary);
@@ -1025,6 +1141,7 @@ export default function App() {
   }, [
     activeSection,
     employee,
+    liveStreamConnected,
     networkSummary?.mikrotikConfigured,
     networkSummary?.mikrotikMode,
     networkSummary?.mikrotikPollingSec,
@@ -1299,14 +1416,35 @@ export default function App() {
                   mikrotikSessions={mikrotikSessions}
                   networkDiagram={networkDiagram}
                   networkSummary={networkSummary}
+                  liveStreamConnected={liveStreamConnected}
                   referenceDate={referenceDate}
                   onSyncNow={handleSyncNetworkDashboard}
                   onSaveDiagramConfig={handleSaveDiagramConfig}
-                  onCreatePon={employee.permissions.pon ? handleCreatePon : undefined}
-                  onUpdatePon={employee.permissions.pon ? handleUpdatePon : undefined}
-                  onCreateTjBox={employee.permissions.pon ? handleCreateTjBox : undefined}
-                  onUpdateTjBox={employee.permissions.pon ? handleUpdateTjBox : undefined}
-                  onDeleteTjBox={employee.permissions.pon ? handleDeleteTjBox : undefined}
+                  onCreatePon={
+                    employee.permissions.pon || employee.permissions.networkDiagram
+                      ? handleCreatePon
+                      : undefined
+                  }
+                  onUpdatePon={
+                    employee.permissions.pon || employee.permissions.networkDiagram
+                      ? handleUpdatePon
+                      : undefined
+                  }
+                  onCreateTjBox={
+                    employee.permissions.pon || employee.permissions.networkDiagram
+                      ? handleCreateTjBox
+                      : undefined
+                  }
+                  onUpdateTjBox={
+                    employee.permissions.pon || employee.permissions.networkDiagram
+                      ? handleUpdateTjBox
+                      : undefined
+                  }
+                  onDeleteTjBox={
+                    employee.permissions.pon || employee.permissions.networkDiagram
+                      ? handleDeleteTjBox
+                      : undefined
+                  }
                   onUpdateCustomer={
                     employee.permissions.customers ? handleUpdateCustomer : undefined
                   }

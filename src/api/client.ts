@@ -266,6 +266,14 @@ async function apiFetch<T>(
   return data as T;
 }
 
+export interface LiveNetworkStreamSnapshot {
+  reason: string;
+  updatedAt: string;
+  mikrotikSessions: MikrotikSession[];
+  networkEvents: NetworkNotificationEventItem[];
+  networkSummary: NetworkConnectionSummary;
+}
+
 export const api = {
   getAuthStatus: () =>
     apiFetch<{
@@ -552,6 +560,7 @@ export const api = {
     tjDistanceMeters?: number;
     manualPowerDbm?: number | null;
     fiberCoreColor?: string;
+    splitterPort?: number | null;
     linkDownSmsEnabled?: boolean;
     linkDownMuted?: boolean;
     pppoeUsername?: string;
@@ -582,6 +591,7 @@ export const api = {
       tjDistanceMeters?: number | null;
       manualPowerDbm?: number | null;
       fiberCoreColor?: string | null;
+      splitterPort?: number | null;
       linkDownSmsEnabled?: boolean;
       linkDownMuted?: boolean;
       pppoeUsername?: string;
@@ -626,6 +636,7 @@ export const api = {
   createPon: (payload: {
     name: string;
     description?: string;
+    splitterRatio?: string;
     measuredPowerDbm?: number;
     coreColor?: string;
   }) =>
@@ -639,6 +650,7 @@ export const api = {
     payload: {
       name: string;
       description?: string;
+      splitterRatio?: string | null;
       measuredPowerDbm?: number | null;
       coreColor?: string | null;
     }
@@ -659,6 +671,7 @@ export const api = {
     name: string;
     area?: string;
     parentTjId?: string;
+    parentSplitterPort?: number;
     splitterRatio?: string;
     oltToTjMeters?: number;
     measuredPowerDbm?: number;
@@ -676,6 +689,7 @@ export const api = {
       name: string;
       area?: string;
       parentTjId?: string | null;
+      parentSplitterPort?: number | null;
       splitterRatio?: string | null;
       oltToTjMeters?: number | null;
       measuredPowerDbm?: number | null;
@@ -688,9 +702,12 @@ export const api = {
     }),
 
   deleteTjBox: (id: string) =>
-    apiFetch<{ ok: boolean; customers: Customer[] }>(`/api/tjs/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+    apiFetch<{ ok: boolean; tjBoxes?: PonTjBox[]; customers: Customer[] }>(
+      `/api/tjs/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
 
   createArea: (payload: { ponId: string; name: string }) =>
     apiFetch<{ area: PonArea }>('/api/areas', {
@@ -721,6 +738,7 @@ export const api = {
     tjDistanceMeters?: number;
     manualPowerDbm?: number | null;
     fiberCoreColor?: string | null;
+    splitterPort?: number | null;
   }) =>
     apiFetch<{ updatedCount: number; customers: Customer[] }>('/api/pon/assign-customers', {
       method: 'POST',
@@ -991,4 +1009,76 @@ export const api = {
       `/api/notifications/broadcast/${encodeURIComponent(broadcastId)}`,
       { method: 'DELETE' }
     ),
+
+  subscribeNetworkStream: async (params: {
+    signal: AbortSignal;
+    onConnected?: () => void;
+    onSnapshot: (snapshot: LiveNetworkStreamSnapshot) => void;
+    onError?: (err: unknown) => void;
+  }): Promise<void> => {
+    const { signal, onConnected, onSnapshot, onError } = params;
+    const headers = new Headers();
+    headers.set('Accept', 'text/event-stream');
+    headers.set('X-Requested-With', 'SpeedNetPortal');
+    if (authToken) {
+      headers.set('Authorization', `Bearer ${authToken}`);
+    }
+    try {
+      const res = await fetch('/api/network/stream', {
+        method: 'GET',
+        credentials: 'include',
+        headers,
+        signal,
+      });
+      if (res.status === 401) {
+        authToken = null;
+        unauthorizedHandler?.();
+        return;
+      }
+      if (!res.ok || !res.body) {
+        throw new Error(`Stream connection failed (${res.status})`);
+      }
+      onConnected?.();
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+        let sepIdx = buffer.indexOf('\n\n');
+        while (sepIdx !== -1) {
+          const rawEvent = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          if (rawEvent.trim()) {
+            let eventType = 'message';
+            const dataLines: string[] = [];
+            for (const line of rawEvent.split('\n')) {
+              if (line.startsWith(':')) continue;
+              if (line.startsWith('event:')) {
+                eventType = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
+            if (dataLines.length > 0 && (eventType === 'snapshot' || eventType === 'message')) {
+              try {
+                const parsed = JSON.parse(dataLines.join('\n')) as LiveNetworkStreamSnapshot;
+                onSnapshot(parsed);
+              } catch {
+                // Ignore malformed partial frame
+              }
+            }
+          }
+          sepIdx = buffer.indexOf('\n\n');
+        }
+      }
+    } catch (err) {
+      if (!signal.aborted) {
+        onError?.(err);
+      }
+    }
+  },
 };

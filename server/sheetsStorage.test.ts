@@ -67,7 +67,7 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
     adminClaimed: true,
     appsScriptUrl: 'https://script.google.com/macros/s/secret-url/exec',
     pons: [
-      { id: 'pon-1', name: 'PON-1', createdAt: '2026-12-01T00:00:00Z' },
+      { id: 'pon-1', name: 'PON-1', splitterRatio: '1:4', createdAt: '2026-12-01T00:00:00Z' },
     ],
     areas: [
       { id: 'area-1', ponId: 'pon-1', name: 'Rupsha East', createdAt: '2026-12-01T00:00:00Z' },
@@ -90,6 +90,7 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
         ponId: 'pon-1',
         name: 'tj 2',
         parentTjId: 'tj-1',
+        parentSplitterPort: 2,
         splitterRatio: '1:8',
         createdAt: '2026-12-01T00:00:00Z',
       },
@@ -112,6 +113,7 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
         tjDistanceMeters: 55,
         manualPowerDbm: -19.456,
         fiberCoreColor: 'blue',
+        splitterPort: 2,
         linkDownSmsEnabled: true,
         networkNotificationsEnabled: false,
         onuMac: 'e0-67-b3-11-22-33',
@@ -149,6 +151,7 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
   assert.equal(clean.tjBoxes?.[0].measuredPowerDbm, -18.26);
   // Cycle must be broken
   assert.equal(clean.tjBoxes?.[0].parentTjId, undefined);
+  assert.equal(clean.tjBoxes?.[1].parentSplitterPort, 2);
   // Customer normalized
   assert.equal(clean.customers[0].expDate, '2026-12-20');
   assert.equal(clean.customers[0].ponId, undefined);
@@ -156,8 +159,10 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
   assert.equal(clean.customers[0].onuMac, 'E0:67:B3:11:22:33');
   assert.equal(clean.customers[0].manualPowerDbm, -19.46);
   assert.equal(clean.customers[0].fiberCoreColor, 'blue');
+  assert.equal(clean.customers[0].splitterPort, 2);
   assert.equal(clean.customers[0].linkDownSmsEnabled, true);
   assert.equal(clean.customers[0].networkNotificationsEnabled, false);
+  assert.equal(clean.pons?.[0].splitterRatio, '1:4');
 
   // Portable backups strip removed OLT fields and secret connection configs.
   const portable = buildSanitizedPortableDatabase(dirtyDb);
@@ -170,6 +175,7 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
   assert.equal(portable.customers[0].networkNotificationsEnabled, false);
   assert.equal(portable.customers[0].oltToTjMeters, undefined);
   assert.equal(portable.tjBoxes?.[0].oltToTjMeters, undefined);
+  assert.equal(portable.tjBoxes?.[1].parentSplitterPort, 2);
   assert.equal(portable.networkDiagram?.oltLabel, 'Main OLT-01');
   assert.equal(portable.networkDiagram?.positions['pon::pon-1']?.x, 420);
 });
@@ -198,9 +204,16 @@ test('google-apps-script/Code.gs v2.3 template removes legacy OLT columns and pe
   for (const col of [
     'TJ Distance (m)',
     'Last Logout',
+    'Manual Power (dBm)',
+    'Fiber Core Color',
+    'Splitter Port',
+    'Link Down SMS',
+    'Link Down Muted',
+    'Core Color',
     'Parent TJ ID',
     'Splitter Ratio',
     'Measured Power (dBm)',
+    'Parent Port',
   ]) {
     assert.ok(code.includes(col), `Code.gs missing column ${col}`);
   }

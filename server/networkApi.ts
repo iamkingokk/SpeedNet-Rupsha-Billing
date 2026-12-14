@@ -20,6 +20,7 @@ import type {
   VsolOnuRecord,
 } from '../src/types/portal';
 import {
+  createMikrotikSessionIndex,
   findMatchingCustomerForSession,
   findMatchingSessionForCustomer,
   formatDowntimeDuration,
@@ -1124,9 +1125,10 @@ export function syncCustomerStatusesFromMikrotik(
 
   let changed = false;
   const nowIso = new Date().toISOString();
+  const sessionIndex = createMikrotikSessionIndex(sessions);
 
   for (const c of customers) {
-    const matched = findMatchingSessionForCustomer(c, sessions);
+    const matched = findMatchingSessionForCustomer(c, sessions, sessionIndex);
     if (!matched) continue;
 
     if (!c.pppoeUsername && matched.username) {

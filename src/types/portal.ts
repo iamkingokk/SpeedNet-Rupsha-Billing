@@ -31,6 +31,8 @@ export interface PonGroup {
   id: string;
   name: string;
   description?: string;
+  /** Optional optical splitter ratio label directly on PON output (e.g. 1:2, 1:4, 1:8) */
+  splitterRatio?: string;
   /** Optional manual optical power reading (dBm) for this PON feeder */
   measuredPowerDbm?: number;
   /** Fiber core color key (e.g. 'blue', 'orange', '#2563eb') */
@@ -54,6 +56,8 @@ export interface PonTjBox {
   area?: string;
   /** Optional parent TJ Box ID for cascaded splitters (e.g. Splitter 1:4 -> Splitter 1:8) */
   parentTjId?: string;
+  /** Optional 1-based core/port number (1..32) on parent PON/TJ splitter feeding this TJ */
+  parentSplitterPort?: number;
   /** Optional optical splitter ratio label (e.g. 1:4, 1:8, 1:16) */
   splitterRatio?: string;
   /** Distance from OLT / PON port to this TJ box in meters */
@@ -102,10 +106,14 @@ export interface Customer {
   manualPowerDbm?: number;
   /** Fiber core color key assigned to the customer's drop cable */
   fiberCoreColor?: string;
+  /** Optional 1-based output port number (1..32) on the parent PON/TJ splitter */
+  splitterPort?: number;
   /** Send Admin SMS/Alert notification whenever this specific customer's link goes down */
   linkDownSmsEnabled?: boolean;
   /** Mute Link-Down/Online notifications for this customer even when global scope is "all" */
   linkDownMuted?: boolean;
+  /** Legacy/Apps Script per-customer notification opt-out flag */
+  networkNotificationsEnabled?: boolean;
   /** Optional MikroTik PPPoE username (populated from Username column on upload) */
   pppoeUsername?: string;
   /** Optional ONU MAC address or GPON SN */

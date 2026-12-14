@@ -12,6 +12,8 @@ import type {
 import {
   buildOltDashboardSummary,
   classifyOpticalSignal,
+  createMikrotikSessionIndex,
+  findMatchingSessionForCustomer,
   formatDbm,
   formatDistanceMeters,
   getCustomerLiveAccountStatus,
@@ -69,7 +71,15 @@ export function resolveCoreColorInfo(value?: string | null): FiberCoreColorInfo 
   return null;
 }
 
-export type TopologyNodeKind = 'olt' | 'pon' | 'tj' | 'onu' | 'more';
+export function parseSplitterPortCount(ratio?: string | null): number | null {
+  const m = /^1\s*:\s*(\d{1,2})$/.exec(String(ratio || '').trim());
+  if (!m) return null;
+  const count = Number(m[1]);
+  if (!Number.isInteger(count) || count < 2 || count > 32) return null;
+  return count;
+}
+
+export type TopologyNodeKind = 'olt' | 'pon' | 'tj' | 'port' | 'onu' | 'more';
 export type TopologyVisualStatus = 'online' | 'warning' | 'critical' | 'neutral';
 export type TopologyStatusFilter = 'all' | 'online' | 'offline' | 'weak' | 'critical' | 'alerts';
 
@@ -92,6 +102,7 @@ export interface TopologyPonPayload {
   ponPort: string | null;
   ponName: string;
   description?: string;
+  splitterRatio?: string;
   measuredPowerDbm?: number | null;
   coreColor?: string;
   areas: string[];
@@ -106,6 +117,24 @@ export interface TopologyPonPayload {
   ponBreakdown?: PonPortBreakdown;
 }
 
+export interface TopologyPortPayload {
+  portKey: string;
+  portNumber: number;
+  totalPorts: number;
+  splitterRatio: string;
+  ownerKind: 'pon' | 'tj';
+  ponId: string | null;
+  ponName: string;
+  ponPort: string | null;
+  tjBoxId?: string;
+  tjName?: string;
+  area?: string;
+  assigned: boolean;
+  customer?: Customer;
+  statusLabel: 'Online' | 'Offline' | 'Idle';
+  coreColor?: string;
+}
+
 export interface TopologyTjPayload {
   tjKey: string;
   tjBoxId?: string;
@@ -115,6 +144,7 @@ export interface TopologyTjPayload {
   name: string;
   area?: string;
   parentTjId?: string;
+  parentPortNumber?: number;
   splitterRatio?: string;
   coreColor?: string;
   oltToTjMeters: number | null;
@@ -191,6 +221,7 @@ export interface TopologyNode {
   oltData?: TopologyOltPayload;
   ponData?: TopologyPonPayload;
   tjData?: TopologyTjPayload;
+  portData?: TopologyPortPayload;
   onuData?: TopologyOnuPayload;
   moreData?: TopologyMorePayload;
 }
@@ -228,6 +259,8 @@ export interface NetworkTopologyGraph {
     oltCount: number;
     ponCount: number;
     tjCount: number;
+    portCount: number;
+    idlePortCount: number;
     onuCount: number;
     onlineCount: number;
     offlineCount: number;
@@ -282,6 +315,7 @@ interface InternalTreeNode {
   oltData?: TopologyOltPayload;
   ponData?: TopologyPonPayload;
   tjData?: TopologyTjPayload;
+  portData?: TopologyPortPayload;
   onuData?: TopologyOnuPayload;
   moreData?: TopologyMorePayload;
   children: InternalTreeNode[];
@@ -292,13 +326,14 @@ interface InternalTreeNode {
 
 const NODE_DIMENSIONS: Record<TopologyNodeKind, { width: number; height: number }> = {
   olt: { width: 204, height: 72 },
-  pon: { width: 248, height: 74 },
-  tj: { width: 196, height: 66 },
-  onu: { width: 222, height: 66 },
+  pon: { width: 266, height: 74 },
+  tj: { width: 224, height: 66 },
+  port: { width: 212, height: 56 },
+  onu: { width: 226, height: 66 },
   more: { width: 138, height: 34 },
 };
 
-const HORIZONTAL_GAP = 86;
+const HORIZONTAL_GAP = 94;
 const MARGIN_X = 48;
 const MARGIN_Y = 42;
 
@@ -310,6 +345,7 @@ function extractTrailingNumber(label: string): number | null {
 function getGapAfterSibling(prev: InternalTreeNode, next: InternalTreeNode): number {
   if (prev.kind === 'pon' || next.kind === 'pon') return 30;
   if (prev.kind === 'tj' || next.kind === 'tj') return 22;
+  if (prev.kind === 'port' || next.kind === 'port') return 18;
   if (next.kind === 'more') return 10;
   return 12;
 }
@@ -392,6 +428,7 @@ function collectNodesAndEdges(
     oltData: node.oltData,
     ponData: node.ponData,
     tjData: node.tjData,
+    portData: node.portData,
     onuData: node.onuData,
     moreData: node.moreData,
   });
@@ -488,6 +525,8 @@ export function buildNetworkTopologyGraph(
     referenceDate,
   });
 
+  const sessionIndex = createMikrotikSessionIndex(mikrotikSessions);
+
   // Correlate OLT ponPorts (e.g. EPON0/1) with portal PONs (e.g. pon-1 / PON-1)
   interface PonBranchBucket {
     branchId: string;
@@ -495,6 +534,7 @@ export function buildNetworkTopologyGraph(
     ponPort: string | null;
     ponName: string;
     description?: string;
+    splitterRatio?: string;
     measuredPowerDbm: number | null;
     coreColor?: string;
     ponBreakdown?: PonPortBreakdown;
@@ -514,6 +554,7 @@ export function buildNetworkTopologyGraph(
       ponPort: null,
       ponName: p.name,
       description: p.description,
+      splitterRatio: p.splitterRatio,
       measuredPowerDbm: p.measuredPowerDbm ?? null,
       coreColor: p.coreColor,
       tjBoxes: [],
@@ -665,11 +706,8 @@ export function buildNetworkTopologyGraph(
           leafItems: [],
         }));
 
-    const liveAcc = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
-    const matchedSession = mikrotikSessions.find(
-      (s) =>
-        c.pppoeUsername && s.username.toLowerCase() === c.pppoeUsername.trim().toLowerCase()
-    );
+    const liveAcc = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate, sessionIndex);
+    const matchedSession = findMatchingSessionForCustomer(c, mikrotikSessions, sessionIndex);
     const manualDbm =
       c.manualPowerDbm !== undefined && c.manualPowerDbm !== null && Number.isFinite(c.manualPowerDbm)
         ? c.manualPowerDbm
@@ -959,6 +997,8 @@ export function buildNetworkTopologyGraph(
   let visibleOnuCount = 0;
   let visibleTjCount = 0;
   let visiblePonCount = 0;
+  let visiblePortCount = 0;
+  let visibleIdlePortCount = 0;
   let visibleOnlineCount = 0;
   let visibleOfflineCount = 0;
   let visibleWeakCount = 0;
@@ -1189,28 +1229,385 @@ export function buildNetworkTopologyGraph(
       };
     }
 
+    function buildSplitterPortNodes(params: {
+      ownerKey: string;
+      ownerKind: 'pon' | 'tj';
+      parentId: string;
+      ancestors: string[];
+      splitterRatio: string;
+      totalPorts: number;
+      ponId: string | null;
+      ponName: string;
+      ponPort: string | null;
+      tjBoxId?: string;
+      tjName?: string;
+      area?: string;
+      childTjs?: TjGroupBucket[];
+      buildChildTjNode?: (
+        grp: TjGroupBucket,
+        parentId: string,
+        ancestors: string[],
+        assignedParentPort?: number
+      ) => InternalTreeNode | null;
+      leaves: TopologyOnuPayload[];
+      defaultCoreColor?: string;
+    }): InternalTreeNode[] {
+      const {
+        ownerKey,
+        ownerKind,
+        parentId,
+        ancestors,
+        splitterRatio,
+        totalPorts,
+        ponId,
+        ponName,
+        ponPort,
+        tjBoxId,
+        tjName,
+        area,
+        childTjs = [],
+        buildChildTjNode,
+        leaves,
+        defaultCoreColor,
+      } = params;
+
+      // 1. Reserve explicit parent splitter cores for downstream TJs and explicit customer ports.
+      //    Example: 1:4 splitter (4 cores) with one 1:2 TJ on Core 1 => 1 core feeds TJ-1 (2 ports)
+      //    and only 3 remaining cores (Port 2, Port 3, Port 4) stay directly on the 1:4 splitter.
+      const tjSlotMap = new Map<number, TjGroupBucket>();
+      const unslottedTjs: TjGroupBucket[] = [];
+      const overflowTjs: TjGroupBucket[] = [];
+
+      for (const childTj of childTjs) {
+        const requestedPort = childTj.tjBox?.parentSplitterPort;
+        if (
+          typeof requestedPort === 'number' &&
+          Number.isInteger(requestedPort) &&
+          requestedPort >= 1 &&
+          requestedPort <= totalPorts &&
+          !tjSlotMap.has(requestedPort)
+        ) {
+          tjSlotMap.set(requestedPort, childTj);
+        } else {
+          unslottedTjs.push(childTj);
+        }
+      }
+
+      const portAssignments = new Map<number, TopologyOnuPayload[]>();
+      const unslottedLeaves: TopologyOnuPayload[] = [];
+
+      for (const leaf of leaves) {
+        const requestedPort = leaf.customer?.splitterPort;
+        if (
+          typeof requestedPort === 'number' &&
+          Number.isInteger(requestedPort) &&
+          requestedPort >= 1 &&
+          requestedPort <= totalPorts &&
+          !tjSlotMap.has(requestedPort)
+        ) {
+          const list = portAssignments.get(requestedPort) || [];
+          list.push(leaf);
+          portAssignments.set(requestedPort, list);
+        } else {
+          unslottedLeaves.push(leaf);
+        }
+      }
+
+      // Keep unslotted customers in front slots while still leaving enough cores for unslotted TJs
+      const freePortsBeforeAuto = Array.from({ length: totalPorts }, (_, i) => i + 1).filter(
+        (p) => !tjSlotMap.has(p) && !portAssignments.has(p)
+      ).length;
+      const preTjLeafSlots = Math.max(0, freePortsBeforeAuto - unslottedTjs.length);
+      let remainingPreTjLeaves = preTjLeafSlots;
+      const deferredLeaves: TopologyOnuPayload[] = [];
+      let nextFreePort = 1;
+
+      for (const leaf of unslottedLeaves) {
+        while (
+          nextFreePort <= totalPorts &&
+          (tjSlotMap.has(nextFreePort) || portAssignments.has(nextFreePort))
+        ) {
+          nextFreePort += 1;
+        }
+        if (remainingPreTjLeaves > 0 && nextFreePort <= totalPorts) {
+          portAssignments.set(nextFreePort, [leaf]);
+          nextFreePort += 1;
+          remainingPreTjLeaves -= 1;
+        } else {
+          deferredLeaves.push(leaf);
+        }
+      }
+
+      // 2. Auto-assign unslotted downstream TJs onto the next free splitter cores.
+      for (const childTj of unslottedTjs) {
+        let assignedPort: number | null = null;
+        for (let p = 1; p <= totalPorts; p += 1) {
+          if (!tjSlotMap.has(p) && !portAssignments.has(p)) {
+            assignedPort = p;
+            break;
+          }
+        }
+        if (assignedPort === null) {
+          for (let p = 1; p <= totalPorts; p += 1) {
+            if (!tjSlotMap.has(p)) {
+              assignedPort = p;
+              break;
+            }
+          }
+        }
+        if (assignedPort !== null) {
+          tjSlotMap.set(assignedPort, childTj);
+        } else {
+          overflowTjs.push(childTj);
+        }
+      }
+
+      // 3. Place any leftover unslotted customer ONUs into remaining cores or overflow.
+      const overflowLeaves: TopologyOnuPayload[] = [];
+      for (const leaf of deferredLeaves) {
+        while (
+          nextFreePort <= totalPorts &&
+          (tjSlotMap.has(nextFreePort) || portAssignments.has(nextFreePort))
+        ) {
+          nextFreePort += 1;
+        }
+        if (nextFreePort <= totalPorts) {
+          portAssignments.set(nextFreePort, [leaf]);
+          nextFreePort += 1;
+        } else {
+          overflowLeaves.push(leaf);
+        }
+      }
+
+      const outNodes: InternalTreeNode[] = [];
+      const showIdlePorts = statusFilter === 'all' && !qLower;
+
+      for (let portNum = 1; portNum <= totalPorts; portNum += 1) {
+        const slottedTj = tjSlotMap.get(portNum);
+        if (slottedTj && buildChildTjNode) {
+          const builtTj = buildChildTjNode(slottedTj, parentId, ancestors, portNum);
+          if (builtTj) {
+            outNodes.push(builtTj);
+          }
+          continue;
+        }
+
+        const portKey = `${ownerKey}::port::${portNum}`;
+        const portAncestors = [...ancestors, portKey];
+        const attachedLeaves = portAssignments.get(portNum) || [];
+
+        const visibleAttachedLeaves = attachedLeaves.filter(
+          (leaf) => matchesAreaValue(leaf.area || area) && matchesLeafStatus(leaf)
+        );
+        const portTitle = `Port ${portNum}`;
+        const portTextMatches = buildTextMatchesQuery(
+          [portTitle, `P${portNum}`, splitterRatio, tjName, ponName, area],
+          qLower
+        );
+
+        if (attachedLeaves.length === 0) {
+          if (!showIdlePorts && !(statusFilter === 'all' && qLower && portTextMatches)) {
+            continue;
+          }
+          visiblePortCount += 1;
+          visibleIdlePortCount += 1;
+          const portCore = resolveCoreColorInfo(defaultCoreColor);
+          outNodes.push({
+            id: portKey,
+            kind: 'port',
+            parentId,
+            ancestorIds: ancestors,
+            ...NODE_DIMENSIONS.port,
+            title: portTitle,
+            subtitle: 'Idle · ফাঁকা',
+            meta: tjName ? `${tjName} · Ready` : `${ponName} · Ready`,
+            badge: 'IDLE',
+            status: 'neutral',
+            hasCollapsibleChildren: false,
+            matchesSearch: portTextMatches,
+            edgeLabel: `P${portNum}`,
+            edgeStatus: 'neutral',
+            edgeCoreColor: portCore?.hex,
+            edgeCoreLabel: portCore?.shortLabel,
+            portData: {
+              portKey,
+              portNumber: portNum,
+              totalPorts,
+              splitterRatio,
+              ownerKind,
+              ponId,
+              ponName,
+              ponPort,
+              tjBoxId,
+              tjName,
+              area,
+              assigned: false,
+              statusLabel: 'Idle',
+              coreColor: defaultCoreColor,
+            },
+            children: [],
+            subtreeHeight: 0,
+            x: 0,
+            y: 0,
+          });
+          continue;
+        }
+
+        if (visibleAttachedLeaves.length === 0 && !(qLower && portTextMatches)) {
+          continue;
+        }
+
+        const leafChildren = visibleAttachedLeaves.map((leaf) =>
+          createOnuTreeNode(
+            leaf,
+            portKey,
+            portAncestors,
+            leaf.tjDistanceMeters ?? leaf.totalOltToUserMeters
+          )
+        );
+        const primaryLeaf = visibleAttachedLeaves[0] || attachedLeaves[0];
+        const portStatus = summarizeBranchStatus(
+          leafChildren.map((c) => c.status),
+          'neutral'
+        );
+        const isOnline = portStatus === 'online' || portStatus === 'warning';
+        const effectiveCoreColor = primaryLeaf?.fiberCoreColor || defaultCoreColor;
+        const portCore = resolveCoreColorInfo(effectiveCoreColor);
+        const assignedName =
+          primaryLeaf?.customer?.name ||
+          primaryLeaf?.pppoeUsername ||
+          `ONU #${primaryLeaf?.onuId || portNum}`;
+
+        visiblePortCount += 1;
+        outNodes.push({
+          id: portKey,
+          kind: 'port',
+          parentId,
+          ancestorIds: ancestors,
+          ...NODE_DIMENSIONS.port,
+          title: portTitle,
+          subtitle: assignedName,
+          meta: isOnline ? 'Online · Connected' : 'Offline',
+          badge: isOnline ? 'ON' : 'OFF',
+          status: portStatus,
+          hasCollapsibleChildren: false,
+          matchesSearch: portTextMatches || leafChildren.some((c) => c.matchesSearch),
+          edgeLabel: `P${portNum}`,
+          edgeStatus: portStatus,
+          edgeCoreColor: portCore?.hex,
+          edgeCoreLabel: portCore?.shortLabel,
+          portData: {
+            portKey,
+            portNumber: portNum,
+            totalPorts,
+            splitterRatio,
+            ownerKind,
+            ponId,
+            ponName,
+            ponPort,
+            tjBoxId,
+            tjName,
+            area: primaryLeaf?.area || area,
+            assigned: true,
+            customer: primaryLeaf?.customer,
+            statusLabel: isOnline ? 'Online' : 'Offline',
+            coreColor: effectiveCoreColor,
+          },
+          children: leafChildren,
+          subtreeHeight: 0,
+          x: 0,
+          y: 0,
+        });
+      }
+
+      if (buildChildTjNode) {
+        for (const extraTj of overflowTjs) {
+          const builtTj = buildChildTjNode(extraTj, parentId, ancestors);
+          if (builtTj) outNodes.push(builtTj);
+        }
+      }
+
+      for (const leaf of overflowLeaves) {
+        if (!matchesAreaValue(leaf.area || area) || !matchesLeafStatus(leaf)) continue;
+        outNodes.push(
+          createOnuTreeNode(
+            leaf,
+            parentId,
+            ancestors,
+            leaf.tjDistanceMeters ?? leaf.totalOltToUserMeters
+          )
+        );
+      }
+
+      return outNodes;
+    }
+
     function buildTjSubtree(
       grp: TjGroupBucket,
       parentId: string,
-      ancestors: string[]
+      ancestors: string[],
+      assignedParentPort?: number
     ): InternalTreeNode | null {
       const tjNodeId = grp.tjKey;
       const nextAncestors = [...ancestors, tjNodeId];
 
-      // Build child TJs recursively
-      const childTjNodes: InternalTreeNode[] = [];
-      for (const childGrp of grp.childTjs) {
-        const built = buildTjSubtree(childGrp, tjNodeId, nextAncestors);
-        if (built) childTjNodes.push(built);
-      }
-
-      // Filter direct ONUs in this TJ by area & status
-      const filteredDirectLeaves = grp.directLeaves.filter((leaf) => {
+      const splitterPorts = parseSplitterPortCount(grp.splitterRatio);
+      const areaScopedDirectLeaves = grp.directLeaves.filter((leaf) => {
         const effectiveLeafArea = leaf.area || grp.area;
-        return matchesAreaValue(effectiveLeafArea) && matchesLeafStatus(leaf);
+        return matchesAreaValue(effectiveLeafArea);
       });
 
+      // Filter direct ONUs in this TJ by area & status
+      const filteredDirectLeaves = areaScopedDirectLeaves.filter((leaf) => matchesLeafStatus(leaf));
+
+      // Collapse / overflow guard
+      const isBranchCollapsed = collapsedSet.has(tjNodeId);
+      const isOverflowExpanded = showAllOnus || expandedOverflowSet.has(tjNodeId) || Boolean(qLower);
+
+      const childTjNodes: InternalTreeNode[] = [];
+      const childLeafNodes: InternalTreeNode[] = [];
+
+      if (splitterPorts && grp.splitterRatio) {
+        // When TJ itself is a splitter (e.g. 1:4), child TJs occupy ports of this splitter
+        // leaving only remaining direct ports on the TJ.
+        const builtSlots = buildSplitterPortNodes({
+          ownerKey: tjNodeId,
+          ownerKind: 'tj',
+          parentId: tjNodeId,
+          ancestors: nextAncestors,
+          splitterRatio: grp.splitterRatio,
+          totalPorts: splitterPorts,
+          ponId: bucket.portalPonId,
+          ponName: bucket.ponName,
+          ponPort: bucket.ponPort,
+          tjBoxId: grp.tjBox?.id,
+          tjName: grp.name,
+          area: grp.area,
+          childTjs: grp.childTjs,
+          buildChildTjNode: buildTjSubtree,
+          leaves: areaScopedDirectLeaves,
+          defaultCoreColor: grp.tjBox?.coreColor,
+        });
+        if (!isBranchCollapsed) {
+          childLeafNodes.push(...builtSlots);
+        }
+      } else {
+        for (const childGrp of grp.childTjs) {
+          const built = buildTjSubtree(childGrp, tjNodeId, nextAncestors);
+          if (built) childTjNodes.push(built);
+        }
+      }
+
+      const hasVisibleChildSlots =
+        childTjNodes.length > 0 ||
+        childLeafNodes.some(
+          (n) => n.kind === 'tj' || n.kind === 'onu' || (n.kind === 'port' && n.portData?.assigned)
+        );
       const tjAreaMatches = matchesAreaValue(grp.area);
+      const keepSplitterTj =
+        Boolean(splitterPorts) &&
+        tjAreaMatches &&
+        (statusFilter === 'all' || filteredDirectLeaves.length > 0 || hasVisibleChildSlots);
       const keepEmptyTj =
         Boolean(grp.tjBox) &&
         tjAreaMatches &&
@@ -1220,18 +1617,14 @@ export function buildNetworkTopologyGraph(
 
       if (
         filteredDirectLeaves.length === 0 &&
-        childTjNodes.length === 0 &&
-        !keepEmptyTj
+        !hasVisibleChildSlots &&
+        !keepEmptyTj &&
+        !keepSplitterTj
       ) {
         return null;
       }
 
-      // Collapse / overflow guard
-      const isBranchCollapsed = collapsedSet.has(tjNodeId);
-      const isOverflowExpanded = showAllOnus || expandedOverflowSet.has(tjNodeId) || Boolean(qLower);
-
-      const childLeafNodes: InternalTreeNode[] = [];
-      if (!isBranchCollapsed) {
+      if (!isBranchCollapsed && !splitterPorts) {
         const limit = isOverflowExpanded ? filteredDirectLeaves.length : maxOnusPerBranch;
         const visibleLeaves = filteredDirectLeaves.slice(0, limit);
         for (const leaf of visibleLeaves) {
@@ -1301,7 +1694,9 @@ export function buildNetworkTopologyGraph(
 
       const allChildStatuses = [
         ...childTjNodes.map((n) => n.status),
-        ...childLeafNodes.filter((n) => n.kind === 'onu').map((n) => n.status),
+        ...childLeafNodes
+          .filter((n) => n.kind === 'tj' || n.kind === 'onu' || (n.kind === 'port' && n.portData?.assigned))
+          .map((n) => n.status),
       ];
 
       const bestDbm =
@@ -1346,6 +1741,7 @@ export function buildNetworkTopologyGraph(
       ).length;
       const tjOfflineCount = grp.directLeaves.length - tjOnlineCount;
       const metaParts = [
+        assignedParentPort ? `Core P${assignedParentPort}` : '',
         grp.directLeaves.length > 0 ? `${tjOnlineCount} Online · ${tjOfflineCount} Offline` : '',
         coreInfo ? `${coreInfo.shortLabel} ${coreInfo.name}` : '',
       ].filter(Boolean);
@@ -1359,6 +1755,7 @@ export function buildNetworkTopologyGraph(
         name: grp.name,
         area: grp.area,
         parentTjId: grp.tjBox?.parentTjId,
+        parentPortNumber: assignedParentPort,
         splitterRatio: grp.splitterRatio,
         coreColor: grp.tjBox?.coreColor,
         oltToTjMeters: grp.oltToTjMeters,
@@ -1377,12 +1774,23 @@ export function buildNetworkTopologyGraph(
         tjBox: grp.tjBox,
       };
 
-      const totalBranchDescendants = filteredDirectLeaves.length + grp.childTjs.length;
+      const totalBranchDescendants =
+        filteredDirectLeaves.length + grp.childTjs.length + (splitterPorts || 0);
       const matchedSearch = buildTextMatchesQuery(
-        [grp.name, grp.area, grp.splitterRatio, coreInfo?.name, bucket.ponName, bucket.ponPort],
+        [
+          grp.name,
+          grp.area,
+          grp.splitterRatio,
+          assignedParentPort ? `P${assignedParentPort}` : '',
+          coreInfo?.name,
+          bucket.ponName,
+          bucket.ponPort,
+        ],
         qLower
       );
-      const tjEdgeLabel = coreInfo?.shortLabel || undefined;
+      const tjEdgeLabel = assignedParentPort
+        ? `P${assignedParentPort}`
+        : coreInfo?.shortLabel || undefined;
 
       return {
         id: tjNodeId,
@@ -1403,7 +1811,7 @@ export function buildNetworkTopologyGraph(
         edgeCoreColor: coreInfo?.hex,
         edgeCoreLabel: coreInfo?.shortLabel,
         tjData: tjPayload,
-        children: [...childTjNodes, ...childLeafNodes],
+        children: isBranchCollapsed ? [] : [...childTjNodes, ...childLeafNodes],
         subtreeHeight: 0,
         x: 0,
         y: 0,
@@ -1413,25 +1821,46 @@ export function buildNetworkTopologyGraph(
     const ponChildNodes: InternalTreeNode[] = [];
     const directParentId = showPonLayer ? bucket.branchId : oltRootId;
     const isPonCollapsed = showPonLayer && collapsedSet.has(bucket.branchId);
+    const ponSplitterPorts = parseSplitterPortCount(bucket.splitterRatio);
 
     if (!isPonCollapsed) {
-      for (const topTj of topLevelTjs) {
-        const built = buildTjSubtree(topTj, directParentId, ponAncestors);
-        if (built) ponChildNodes.push(built);
-      }
-
-      const filteredPonDirectLeaves = directPonLeaves.filter(
-        (leaf) => matchesAreaValue(leaf.area) && matchesLeafStatus(leaf)
-      );
-      for (const leaf of filteredPonDirectLeaves) {
+      const areaScopedPonDirectLeaves = directPonLeaves.filter((leaf) => matchesAreaValue(leaf.area));
+      if (ponSplitterPorts && bucket.splitterRatio) {
         ponChildNodes.push(
-          createOnuTreeNode(
-            leaf,
-            directParentId,
-            ponAncestors,
-            leaf.totalOltToUserMeters
-          )
+          ...buildSplitterPortNodes({
+            ownerKey: bucket.branchId,
+            ownerKind: 'pon',
+            parentId: directParentId,
+            ancestors: ponAncestors,
+            splitterRatio: bucket.splitterRatio,
+            totalPorts: ponSplitterPorts,
+            ponId: bucket.portalPonId,
+            ponName: bucket.ponName,
+            ponPort: bucket.ponPort,
+            childTjs: topLevelTjs,
+            buildChildTjNode: buildTjSubtree,
+            leaves: areaScopedPonDirectLeaves,
+            defaultCoreColor: bucket.coreColor,
+          })
         );
+      } else {
+        for (const topTj of topLevelTjs) {
+          const built = buildTjSubtree(topTj, directParentId, ponAncestors);
+          if (built) ponChildNodes.push(built);
+        }
+        const filteredPonDirectLeaves = areaScopedPonDirectLeaves.filter((leaf) =>
+          matchesLeafStatus(leaf)
+        );
+        for (const leaf of filteredPonDirectLeaves) {
+          ponChildNodes.push(
+            createOnuTreeNode(
+              leaf,
+              directParentId,
+              ponAncestors,
+              leaf.totalOltToUserMeters
+            )
+          );
+        }
       }
     }
 
@@ -1494,10 +1923,13 @@ export function buildNetworkTopologyGraph(
           ponManualStatusFallback
         );
 
-    const ponDisplayTitle =
+    const ponDisplayBase =
       bucket.ponPort && bucket.portalPonId && bucket.ponPort !== bucket.ponName
         ? `${bucket.ponPort} · ${bucket.ponName}`
         : bucket.ponName;
+    const ponDisplayTitle = bucket.splitterRatio
+      ? `${ponDisplayBase} (${bucket.splitterRatio})`
+      : ponDisplayBase;
     const areaList = Array.from(ponAreaSet).sort((a, b) => a.localeCompare(b));
     const useOnuLabel = oltOnus.length > 0 || Boolean(networkSummary?.oltConfigured);
     const connectedLabel =
@@ -1507,7 +1939,9 @@ export function buildNetworkTopologyGraph(
           : `${totalInBucket} User${totalInBucket === 1 ? '' : 's'} (${onlineInBucket} Online)`
         : useOnuLabel
           ? '0 ONUs Connected'
-          : `${tjGroupsByKey.size} TJs · 0 Users`;
+          : bucket.splitterRatio
+            ? `Splitter ${bucket.splitterRatio} · Ready`
+            : `${tjGroupsByKey.size} TJs · 0 Users`;
 
     const ponCoreInfo = resolveCoreColorInfo(bucket.coreColor);
     const leafDbmValues = bucket.leafItems
@@ -1547,6 +1981,7 @@ export function buildNetworkTopologyGraph(
       ponPort: bucket.ponPort,
       ponName: bucket.ponName,
       description: bucket.description,
+      splitterRatio: bucket.splitterRatio,
       measuredPowerDbm: bucket.measuredPowerDbm,
       coreColor: bucket.coreColor,
       areas: areaList,
@@ -1575,7 +2010,7 @@ export function buildNetworkTopologyGraph(
       hasCollapsibleChildren: ponChildNodes.length > 0 || isPonCollapsed || bucket.leafItems.length > 0 || topLevelTjs.length > 0,
       isCollapsed: isPonCollapsed,
       matchesSearch: buildTextMatchesQuery(
-        [bucket.ponName, bucket.ponPort, bucket.description, ponCoreInfo?.name, ...areaList],
+        [bucket.ponName, bucket.ponPort, bucket.description, bucket.splitterRatio, ponCoreInfo?.name, ...areaList],
         qLower
       ),
       edgeLabel: ponCoreInfo?.shortLabel,
@@ -1681,6 +2116,8 @@ export function buildNetworkTopologyGraph(
       oltCount: 1,
       ponCount: visiblePonCount,
       tjCount: visibleTjCount,
+      portCount: visiblePortCount,
+      idlePortCount: visibleIdlePortCount,
       onuCount: visibleOnuCount,
       onlineCount: visibleOnlineCount,
       offlineCount: visibleOfflineCount,

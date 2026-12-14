@@ -52,10 +52,16 @@ import {
   getDaysUntilExpiry,
   sanitizePhoneForTel,
 } from '../utils/billing';
-import { formatBytesCompact, formatDbm } from '../utils/network';
+import {
+  createMikrotikSessionIndex,
+  findMatchingSessionForCustomer,
+  formatBytesCompact,
+  formatDbm,
+} from '../utils/network';
 import {
   buildNetworkTopologyGraph,
   FIBER_CORE_COLORS,
+  parseSplitterPortCount,
   resolveCoreColorInfo,
   type TopologyNode,
   type TopologyStatusFilter,
@@ -73,6 +79,7 @@ interface NetworkDiagramViewProps {
   oltOnus?: VsolOnuRecord[];
   networkDiagram?: NetworkDiagramConfig;
   networkSummary?: NetworkConnectionSummary;
+  liveStreamConnected?: boolean;
   referenceDate: string;
   onSyncNow?: () => Promise<void>;
   onSaveDiagramConfig?: (
@@ -82,6 +89,7 @@ interface NetworkDiagramViewProps {
   onCreatePon?: (payload: {
     name: string;
     description?: string;
+    splitterRatio?: string;
     measuredPowerDbm?: number;
     coreColor?: string;
   }) => Promise<void>;
@@ -90,6 +98,7 @@ interface NetworkDiagramViewProps {
     payload: {
       name: string;
       description?: string;
+      splitterRatio?: string | null;
       measuredPowerDbm?: number | null;
       coreColor?: string | null;
     }
@@ -99,6 +108,7 @@ interface NetworkDiagramViewProps {
     name: string;
     area?: string;
     parentTjId?: string;
+    parentSplitterPort?: number;
     splitterRatio?: string;
     oltToTjMeters?: number;
     measuredPowerDbm?: number;
@@ -111,6 +121,7 @@ interface NetworkDiagramViewProps {
       name: string;
       area?: string;
       parentTjId?: string | null;
+      parentSplitterPort?: number | null;
       splitterRatio?: string | null;
       oltToTjMeters?: number | null;
       measuredPowerDbm?: number | null;
@@ -132,6 +143,7 @@ interface NetworkDiagramViewProps {
       ponId?: string;
       area?: string;
       tjNumber?: string;
+      splitterPort?: number | null;
       oltToTjMeters?: number | null;
       tjDistanceMeters?: number | null;
       pppoeUsername?: string;
@@ -148,6 +160,7 @@ interface NetworkDiagramViewProps {
     ponId: string;
     area?: string;
     tjNumber?: string;
+    splitterPort?: number | null;
     oltToTjMeters?: number;
     tjDistanceMeters?: number;
     manualPowerDbm?: number | null;
@@ -157,7 +170,7 @@ interface NetworkDiagramViewProps {
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
 }
 
-const SPLITTER_RATIOS = ['', '1:2', '1:4', '1:8', '1:16', '1:32'];
+const SPLITTER_RATIOS = ['', '1:2', '1:4', '1:8', '1:16', '1:32', '1:64'];
 
 function getStatusDotClass(status: TopologyVisualStatus): string {
   switch (status) {
@@ -212,6 +225,7 @@ export function NetworkDiagramView({
   oltOnus = [],
   networkDiagram,
   networkSummary,
+  liveStreamConnected = false,
   referenceDate,
   onSyncNow,
   onSaveDiagramConfig,
@@ -273,11 +287,15 @@ export function NetworkDiagramView({
   const [tjName, setTjName] = useState('');
   const [tjArea, setTjArea] = useState('');
   const [tjParentId, setTjParentId] = useState('');
+  const [tjParentPort, setTjParentPort] = useState('');
   const [tjRatio, setTjRatio] = useState('1:8');
   const [tjMeasuredPower, setTjMeasuredPower] = useState('');
   const [tjCoreColor, setTjCoreColor] = useState('');
   const [tjSaving, setTjSaving] = useState(false);
   const [tjError, setTjError] = useState<string | null>(null);
+  const [confirmDeleteTjId, setConfirmDeleteTjId] = useState<string | null>(null);
+  const [deletingTj, setDeletingTj] = useState(false);
+  const [deleteTjError, setDeleteTjError] = useState<string | null>(null);
 
   // OLT Root manual power & label edit state
   const [oltEditOpen, setOltEditOpen] = useState(false);
@@ -289,10 +307,11 @@ export function NetworkDiagramView({
   );
   const [oltEditSaving, setOltEditSaving] = useState(false);
 
-  // PON manual power & core color edit state
+  // PON manual power, splitter ratio & core color edit state
   const [ponEditOpen, setPonEditOpen] = useState(false);
   const [ponNameEdit, setPonNameEdit] = useState('');
   const [ponDescEdit, setPonDescEdit] = useState('');
+  const [ponSplitterEdit, setPonSplitterEdit] = useState('');
   const [ponPowerInput, setPonPowerInput] = useState('');
   const [ponCoreColorInput, setPonCoreColorInput] = useState('');
   const [ponEditSaving, setPonEditSaving] = useState(false);
@@ -302,6 +321,7 @@ export function NetworkDiagramView({
   const [editPonId, setEditPonId] = useState('');
   const [editArea, setEditArea] = useState('');
   const [editTjNumber, setEditTjNumber] = useState('');
+  const [editSplitterPort, setEditSplitterPort] = useState('');
   const [editManualPowerDbm, setEditManualPowerDbm] = useState('');
   const [editFiberCoreColor, setEditFiberCoreColor] = useState('');
   const [editLinkDownSms, setEditLinkDownSms] = useState(false);
@@ -312,6 +332,7 @@ export function NetworkDiagramView({
   const [ponModalOpen, setPonModalOpen] = useState(false);
   const [ponNameInput, setPonNameInput] = useState('');
   const [ponDescInput, setPonDescInput] = useState('');
+  const [ponSplitterInput, setPonSplitterInput] = useState('');
   const [ponSaving, setPonSaving] = useState(false);
   const [ponError, setPonError] = useState<string | null>(null);
 
@@ -319,6 +340,7 @@ export function NetworkDiagramView({
   const [assignModalOpen, setAssignModalOpen] = useState(false);
   const [assignPonId, setAssignPonId] = useState('');
   const [assignTjName, setAssignTjName] = useState('');
+  const [assignSplitterPort, setAssignSplitterPort] = useState('');
   const [assignCustomTjMode, setAssignCustomTjMode] = useState(false);
   const [assignAreaName, setAssignAreaName] = useState('');
   const [assignPowerDbm, setAssignPowerDbm] = useState('');
@@ -329,6 +351,11 @@ export function NetworkDiagramView({
   const [assignError, setAssignError] = useState<string | null>(null);
   const [tjUserSearch, setTjUserSearch] = useState('');
   const [ponUserSearch, setPonUserSearch] = useState('');
+
+  const sessionIndex = useMemo(
+    () => createMikrotikSessionIndex(mikrotikSessions),
+    [mikrotikSessions]
+  );
 
   const effectivePositions = useMemo(
     () => ({
@@ -701,7 +728,7 @@ export function NetworkDiagramView({
     e.stopPropagation();
     const rawDx = e.clientX - nodeDragRef.current.startX;
     const rawDy = e.clientY - nodeDragRef.current.startY;
-    if (!nodeDragRef.current.moved && Math.hypot(rawDx, rawDy) >= 4) {
+    if (!nodeDragRef.current.moved && Math.hypot(rawDx, rawDy) >= 7) {
       nodeDragRef.current.moved = true;
     }
     if (!nodeDragRef.current.moved) return;
@@ -789,6 +816,8 @@ export function NetworkDiagramView({
       return;
     }
     setSelectedNodeId(node.id);
+    setConfirmDeleteTjId(null);
+    setDeleteTjError(null);
     setOnuEditOpen(false);
     setOltEditOpen(false);
     setPonEditOpen(false);
@@ -806,6 +835,7 @@ export function NetworkDiagramView({
     if (node.kind === 'pon' && node.ponData) {
       setPonNameEdit(node.ponData.ponName || '');
       setPonDescEdit(node.ponData.description || '');
+      setPonSplitterEdit(node.ponData.splitterRatio || '');
       setPonPowerInput(
         node.ponData.measuredPowerDbm !== null && node.ponData.measuredPowerDbm !== undefined
           ? String(node.ponData.measuredPowerDbm)
@@ -818,6 +848,13 @@ export function NetworkDiagramView({
       setEditPonId(o.ponId || pons[0]?.id || '');
       setEditArea(o.area || '');
       setEditTjNumber(o.tjLabel || '');
+      setEditSplitterPort(
+        o.customer?.splitterPort !== undefined &&
+          o.customer?.splitterPort !== null &&
+          Number.isInteger(o.customer.splitterPort)
+          ? String(o.customer.splitterPort)
+          : ''
+      );
       setEditManualPowerDbm(
         o.manualPowerDbm !== null && o.manualPowerDbm !== undefined
           ? String(o.manualPowerDbm)
@@ -830,8 +867,17 @@ export function NetworkDiagramView({
     }
   }
 
-  function openAddTjModal(presetPonId?: string, presetParentTjId?: string, presetArea?: string) {
+  function openAddTjModal(
+    presetPonId?: string,
+    presetParentTjId?: string,
+    presetArea?: string,
+    presetParentPort?: number,
+    presetRatio?: string,
+    presetName?: string
+  ) {
     setEditingTjBox(null);
+    setConfirmDeleteTjId(null);
+    setDeleteTjError(null);
     const chosenPonId =
       presetPonId ||
       (ponFilter !== 'all'
@@ -840,10 +886,18 @@ export function NetworkDiagramView({
           ''
         : pons[0]?.id || '');
     setTjPonId(chosenPonId);
-    setTjName('');
+    setTjName(presetName || '');
     setTjArea(presetArea || (areaFilter !== 'all' && areaFilter !== '__none__' ? areaFilter : ''));
     setTjParentId(presetParentTjId || '');
-    setTjRatio('1:8');
+    setTjParentPort(
+      presetParentPort !== undefined &&
+        Number.isInteger(presetParentPort) &&
+        presetParentPort >= 1 &&
+        presetParentPort <= 32
+        ? String(presetParentPort)
+        : ''
+    );
+    setTjRatio(presetRatio !== undefined ? presetRatio : '1:8');
     setTjMeasuredPower('');
     setTjCoreColor('');
     setTjError(null);
@@ -852,10 +906,19 @@ export function NetworkDiagramView({
 
   function openEditTjModal(tj: PonTjBox) {
     setEditingTjBox(tj);
+    setConfirmDeleteTjId(null);
+    setDeleteTjError(null);
     setTjPonId(tj.ponId);
     setTjName(tj.name);
     setTjArea(tj.area || '');
     setTjParentId(tj.parentTjId || '');
+    setTjParentPort(
+      tj.parentSplitterPort !== undefined &&
+        tj.parentSplitterPort !== null &&
+        Number.isInteger(tj.parentSplitterPort)
+        ? String(tj.parentSplitterPort)
+        : ''
+    );
     setTjRatio(tj.splitterRatio || '');
     setTjMeasuredPower(
       tj.measuredPowerDbm !== undefined && tj.measuredPowerDbm !== null
@@ -865,6 +928,25 @@ export function NetworkDiagramView({
     setTjCoreColor(tj.coreColor || '');
     setTjError(null);
     setTjModalOpen(true);
+  }
+
+  async function handleConfirmDeleteTj(tjBoxId: string) {
+    if (!onDeleteTjBox) return;
+    setDeletingTj(true);
+    setDeleteTjError(null);
+    try {
+      await onDeleteTjBox(tjBoxId);
+      setConfirmDeleteTjId(null);
+      if (editingTjBox?.id === tjBoxId) {
+        setTjModalOpen(false);
+        setEditingTjBox(null);
+      }
+      setSelectedNodeId(null);
+    } catch (err) {
+      setDeleteTjError(err instanceof Error ? err.message : 'Failed to delete TJ Box.');
+    } finally {
+      setDeletingTj(false);
+    }
   }
 
   async function handleSaveTjModal(e: React.FormEvent) {
@@ -884,6 +966,11 @@ export function NetworkDiagramView({
       Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 15
         ? Number(parsedPower.toFixed(2))
         : undefined;
+    const parsedParentPort = tjParentPort.trim() ? Number(tjParentPort.trim()) : Number.NaN;
+    const validParentPort =
+      Number.isInteger(parsedParentPort) && parsedParentPort >= 1 && parsedParentPort <= 32
+        ? parsedParentPort
+        : undefined;
 
     setTjSaving(true);
     try {
@@ -893,6 +980,7 @@ export function NetworkDiagramView({
           name: formatted,
           area: tjArea.trim() || '',
           parentTjId: tjParentId.trim() || null,
+          parentSplitterPort: validParentPort !== undefined ? validParentPort : null,
           splitterRatio: tjRatio.trim() || null,
           measuredPowerDbm: validPower !== undefined ? validPower : null,
           coreColor: tjCoreColor.trim() || null,
@@ -903,6 +991,7 @@ export function NetworkDiagramView({
           name: formatted,
           ...(tjArea.trim() ? { area: tjArea.trim() } : {}),
           ...(tjParentId.trim() ? { parentTjId: tjParentId.trim() } : {}),
+          ...(validParentPort !== undefined ? { parentSplitterPort: validParentPort } : {}),
           ...(tjRatio.trim() ? { splitterRatio: tjRatio.trim() } : {}),
           ...(validPower !== undefined ? { measuredPowerDbm: validPower } : {}),
           ...(tjCoreColor.trim() ? { coreColor: tjCoreColor.trim() } : {}),
@@ -952,6 +1041,7 @@ export function NetworkDiagramView({
       await onUpdatePon(selectedNode.ponData.portalPonId, {
         name: ponNameEdit.trim() || selectedNode.ponData.ponName,
         description: ponDescEdit.trim(),
+        splitterRatio: ponSplitterEdit.trim() || null,
         measuredPowerDbm: validPower,
         coreColor: ponCoreColorInput.trim() || null,
       });
@@ -972,6 +1062,11 @@ export function NetworkDiagramView({
       parsedPower !== null && Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 20
         ? Number(parsedPower.toFixed(2))
         : null;
+    const parsedPort = editSplitterPort.trim() ? Number(editSplitterPort.trim()) : null;
+    const validPort =
+      parsedPort !== null && Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 32
+        ? parsedPort
+        : null;
 
     setEditSaving(true);
     setEditError(null);
@@ -988,6 +1083,7 @@ export function NetworkDiagramView({
         ponId: editPonId || '',
         area: editArea.trim() || '',
         tjNumber: formatTjLabel(editTjNumber) || '',
+        splitterPort: validPort,
         pppoeUsername: c.pppoeUsername,
         onuMac: c.onuMac,
         manualPowerDbm: validPower,
@@ -1006,6 +1102,7 @@ export function NetworkDiagramView({
     const nextNum = pons.length + 1;
     setPonNameInput(`PON-${nextNum}`);
     setPonDescInput(`OLT Port ${nextNum}`);
+    setPonSplitterInput('');
     setPonError(null);
     setPonModalOpen(true);
   }
@@ -1024,6 +1121,7 @@ export function NetworkDiagramView({
       await onCreatePon({
         name: trimmed,
         ...(ponDescInput.trim() ? { description: ponDescInput.trim() } : {}),
+        ...(ponSplitterInput.trim() ? { splitterRatio: ponSplitterInput.trim() } : {}),
       });
       setPonModalOpen(false);
     } catch (err) {
@@ -1037,6 +1135,7 @@ export function NetworkDiagramView({
     ponId?: string | null;
     tjName?: string;
     area?: string;
+    splitterPort?: number | null;
   }) {
     const resolvedPon =
       (params?.ponId && pons.some((p) => p.id === params.ponId) ? params.ponId : '') ||
@@ -1053,6 +1152,13 @@ export function NetworkDiagramView({
       : undefined;
     setAssignPonId(resolvedPon);
     setAssignTjName(matchedSavedTj ? matchedSavedTj.name : presetTj);
+    setAssignSplitterPort(
+      params?.splitterPort !== undefined &&
+        params?.splitterPort !== null &&
+        Number.isInteger(params.splitterPort)
+        ? String(params.splitterPort)
+        : ''
+    );
     setAssignCustomTjMode(Boolean(presetTj) && ponTjs.length > 0 && !matchedSavedTj);
     setAssignAreaName(params?.area || matchedSavedTj?.area || '');
     setAssignPowerDbm('');
@@ -1079,6 +1185,14 @@ export function NetworkDiagramView({
       Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 20
         ? Number(parsedPower.toFixed(2))
         : undefined;
+    const parsedAssignPort = assignSplitterPort.trim() ? Number(assignSplitterPort.trim()) : null;
+    const validAssignPort =
+      parsedAssignPort !== null &&
+      Number.isInteger(parsedAssignPort) &&
+      parsedAssignPort >= 1 &&
+      parsedAssignPort <= 32
+        ? parsedAssignPort
+        : undefined;
     setAssignSaving(true);
     setAssignError(null);
     try {
@@ -1087,6 +1201,7 @@ export function NetworkDiagramView({
         ponId: assignPonId,
         ...(assignAreaName.trim() ? { area: assignAreaName.trim() } : {}),
         tjNumber: assignTjName.trim() ? formatTjLabel(assignTjName) || assignTjName.trim() : '',
+        ...(validAssignPort !== undefined ? { splitterPort: validAssignPort } : {}),
         ...(validPower !== undefined ? { manualPowerDbm: validPower } : {}),
         ...(assignCoreColor.trim() ? { fiberCoreColor: assignCoreColor.trim() } : {}),
       });
@@ -1143,6 +1258,55 @@ export function NetworkDiagramView({
     return getTjsForPon(tjBoxes, tjPonId).filter((t) => t.id !== editingTjBox?.id);
   }, [editingTjBox?.id, tjBoxes, tjPonId]);
 
+  const upstreamSplitterInfo = useMemo(() => {
+    if (!tjPonId) {
+      return { label: '', ratio: '', portCount: 0, usedByPort: new Map<number, string>() };
+    }
+    const parentTj = tjParentId
+      ? parentTjChoices.find((t) => t.id === tjParentId)
+      : undefined;
+    const selectedPon = pons.find((p) => p.id === tjPonId);
+    const ratio = parentTj ? parentTj.splitterRatio || '' : selectedPon?.splitterRatio || '';
+    const portCount = parseSplitterPortCount(ratio) || 0;
+    const label = parentTj ? parentTj.name : selectedPon?.name || 'PON';
+    const usedByPort = new Map<number, string>();
+
+    if (portCount > 0) {
+      for (const sibling of tjBoxes) {
+        if (sibling.ponId !== tjPonId || sibling.id === editingTjBox?.id) continue;
+        const siblingParent = sibling.parentTjId || '';
+        if (siblingParent !== (tjParentId || '')) continue;
+        const graphTjNode = graph.nodes.find(
+          (n) => n.kind === 'tj' && n.tjData?.tjBoxId === sibling.id
+        );
+        const port = sibling.parentSplitterPort ?? graphTjNode?.tjData?.parentPortNumber;
+        if (port && port >= 1 && port <= portCount) {
+          usedByPort.set(port, `${sibling.name}${sibling.splitterRatio ? ` (${sibling.splitterRatio})` : ''}`);
+        }
+      }
+      for (const cust of customers) {
+        if (cust.ponId !== tjPonId) continue;
+        const custTj = formatTjLabel(cust.tjNumber);
+        if (parentTj) {
+          if (!custTj || custTj.toLowerCase() !== parentTj.name.toLowerCase()) continue;
+        } else if (custTj) {
+          continue;
+        }
+        if (
+          typeof cust.splitterPort === 'number' &&
+          Number.isInteger(cust.splitterPort) &&
+          cust.splitterPort >= 1 &&
+          cust.splitterPort <= portCount &&
+          !usedByPort.has(cust.splitterPort)
+        ) {
+          usedByPort.set(cust.splitterPort, cust.name);
+        }
+      }
+    }
+
+    return { label, ratio, portCount, usedByPort };
+  }, [customers, editingTjBox?.id, graph.nodes, parentTjChoices, pons, tjBoxes, tjParentId, tjPonId]);
+
   const onuEditTjs = useMemo(() => (editPonId ? getTjsForPon(tjBoxes, editPonId) : []), [
     editPonId,
     tjBoxes,
@@ -1157,6 +1321,30 @@ export function NetworkDiagramView({
             <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-slate-900 dark:text-white">
               Diagram
             </h2>
+            <span
+              title={
+                liveStreamConnected
+                  ? '0s Real-Time SSE Streaming Active'
+                  : 'Reconnecting live monitoring stream...'
+              }
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-extrabold whitespace-nowrap ${
+                liveStreamConnected
+                  ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                  : 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+              }`}
+            >
+              <span className="relative flex h-2 w-2 shrink-0">
+                {liveStreamConnected && (
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                )}
+                <span
+                  className={`relative inline-flex h-2 w-2 rounded-full ${
+                    liveStreamConnected ? 'bg-emerald-500' : 'bg-amber-500'
+                  }`}
+                />
+              </span>
+              {liveStreamConnected ? '0s Live' : 'Connecting...'}
+            </span>
             <span className="font-mono-num rounded-full bg-blue-500/12 border border-blue-500/25 px-2.5 py-0.5 text-xs font-bold text-blue-700 dark:text-blue-300">
               {graph.stats.totalNodes} nodes
             </span>
@@ -1166,8 +1354,11 @@ export function NetworkDiagramView({
                   (n) => n.kind === 'pon' && ((n.ponData?.onlineOnus ?? 0) > 0 || (n.ponData?.totalOnus ?? 0) > 0)
                 ).length
               }
-              /{graph.stats.ponCount} PON · {graph.stats.tjCount} TJ/Splitters ·{' '}
-              {graph.stats.onuCount} Users
+              /{graph.stats.ponCount} PON · {graph.stats.tjCount} TJ/Splitters
+              {graph.stats.portCount > 0
+                ? ` · ${graph.stats.portCount} Ports (${graph.stats.idlePortCount} Idle)`
+                : ''}{' '}
+              · {graph.stats.onuCount} Users
             </span>
           </div>
 
@@ -1583,8 +1774,23 @@ export function NetworkDiagramView({
                   highlightedNodeIdSet.has(edge.fromId) && highlightedNodeIdSet.has(edge.toId);
                 const strokeColor =
                   edge.coreColor || getEdgeStrokeColor(edge.status, isEdgeHighlighted);
-                const midX = (edge.x1 + edge.x2) / 2;
-                const midY = (edge.y1 + edge.y2) / 2;
+                const isPortTargetEdge =
+                  /::port::\d+$/.test(edge.toId) || /^P\d+$/.test(edge.label || '');
+                const t = isPortTargetEdge ? 0.72 : 0.5;
+                const mt = 1 - t;
+                const deltaX = Math.max(28, (edge.x2 - edge.x1) * 0.52);
+                const cx1 = edge.x1 + deltaX;
+                const cx2 = edge.x2 - deltaX;
+                const midX =
+                  mt * mt * mt * edge.x1 +
+                  3 * mt * mt * t * cx1 +
+                  3 * mt * t * t * cx2 +
+                  t * t * t * edge.x2;
+                const midY =
+                  mt * mt * mt * edge.y1 +
+                  3 * mt * mt * t * edge.y1 +
+                  3 * mt * t * t * edge.y2 +
+                  t * t * t * edge.y2;
                 const edgeBadgeText =
                   edge.label && edge.coreLabel && edge.label.startsWith(edge.coreLabel)
                     ? edge.label
@@ -1664,6 +1870,9 @@ export function NetworkDiagramView({
                 );
               }
 
+              const isIdlePort = node.kind === 'port' && !node.portData?.assigned;
+              const isAssignedPort = node.kind === 'port' && Boolean(node.portData?.assigned);
+
               const cardBorderClass = isSelected
                 ? 'border-blue-600 ring-2 ring-blue-500/35 shadow-lg'
                 : node.matchesSearch
@@ -1674,14 +1883,23 @@ export function NetworkDiagramView({
                       ? 'border-indigo-300 dark:border-indigo-500/50 shadow-sm'
                       : node.kind === 'tj'
                         ? 'border-violet-300 dark:border-violet-500/50 shadow-sm'
-                        : node.status === 'critical'
-                          ? 'border-rose-300 dark:border-rose-600/70 shadow-sm'
-                          : node.status === 'warning'
-                            ? 'border-amber-300 dark:border-amber-600/70 shadow-sm'
-                            : 'border-slate-200 dark:border-slate-700 shadow-xs';
+                        : isIdlePort
+                          ? 'border-dashed border-slate-300 dark:border-slate-600 shadow-xs'
+                          : isAssignedPort
+                            ? node.status === 'online'
+                              ? 'border-emerald-300 dark:border-emerald-600/60 shadow-xs'
+                              : 'border-rose-300 dark:border-rose-600/60 shadow-xs'
+                            : node.status === 'critical'
+                              ? 'border-rose-300 dark:border-rose-600/70 shadow-sm'
+                              : node.status === 'warning'
+                                ? 'border-amber-300 dark:border-amber-600/70 shadow-sm'
+                                : 'border-slate-200 dark:border-slate-700 shadow-xs';
 
               const nodeCoreColor = resolveCoreColorInfo(
-                node.ponData?.coreColor || node.tjData?.coreColor || node.onuData?.fiberCoreColor
+                node.ponData?.coreColor ||
+                  node.tjData?.coreColor ||
+                  node.portData?.coreColor ||
+                  node.onuData?.fiberCoreColor
               );
 
               return (
@@ -1703,6 +1921,17 @@ export function NetworkDiagramView({
                       handleSelectNode(node);
                     }
                   }}
+                  onDoubleClick={(e) => {
+                    if (node.kind === 'port' && node.portData && onAssignCustomers) {
+                      e.stopPropagation();
+                      openAssignToPonOrTjModal({
+                        ponId: node.portData.ponId || pons[0]?.id || '',
+                        tjName: node.portData.tjName || '',
+                        area: node.portData.area || '',
+                        splitterPort: node.portData.portNumber,
+                      });
+                    }
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
@@ -1715,7 +1944,11 @@ export function NetworkDiagramView({
                     width: node.width,
                     height: node.height,
                   }}
-                  className={`absolute flex items-center gap-2.5 rounded-2xl border bg-white/95 dark:bg-slate-900/95 px-2.5 py-2 text-left transition-shadow ${
+                  className={`absolute flex items-center gap-2 rounded-2xl border ${
+                    isIdlePort
+                      ? 'bg-slate-50/90 dark:bg-slate-900/75'
+                      : 'bg-white/95 dark:bg-slate-900/95'
+                  } ${node.kind === 'port' ? 'px-2 py-1.5' : 'px-2.5 py-2'} text-left transition-shadow ${
                     arrangeMode ? 'cursor-move' : 'cursor-pointer'
                   } hover:border-blue-500 ${cardBorderClass} ${
                     isDimmed ? 'opacity-40' : 'opacity-100'
@@ -1723,21 +1956,28 @@ export function NetworkDiagramView({
                 >
                   {/* Node Left Icon Pill */}
                   <div
-                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                    className={`flex ${
+                      node.kind === 'port' ? 'h-7 w-7 rounded-lg' : 'h-9 w-9 rounded-xl'
+                    } shrink-0 items-center justify-center font-mono-num text-[11px] font-extrabold ${
                       node.kind === 'olt'
                         ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300'
                         : node.kind === 'pon'
                           ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
                           : node.kind === 'tj'
                             ? 'bg-violet-500/15 text-violet-600 dark:text-violet-300'
-                            : node.status === 'online'
-                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
-                              : 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                            : isIdlePort
+                              ? 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                              : node.status === 'online'
+                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                                : 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
                     }`}
                   >
                     {node.kind === 'olt' && <Server className="h-4.5 w-4.5" />}
                     {node.kind === 'pon' && <Network className="h-4.5 w-4.5" />}
                     {node.kind === 'tj' && <GitBranch className="h-4.5 w-4.5" />}
+                    {node.kind === 'port' && node.portData && (
+                      <span>P{node.portData.portNumber}</span>
+                    )}
                     {node.kind === 'onu' && <Router className="h-4 w-4" />}
                   </div>
 
@@ -1759,17 +1999,19 @@ export function NetworkDiagramView({
                           className={`inline-flex items-center gap-1 shrink-0 rounded px-1.5 py-0.5 text-[9px] font-extrabold ${
                             node.kind === 'pon' && node.badge.startsWith('ACTIVE')
                               ? 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
-                              : node.kind === 'pon' && node.badge === 'IDLE'
+                              : (node.kind === 'pon' || node.kind === 'port') && node.badge === 'IDLE'
                                 ? 'bg-slate-500/10 border border-slate-300/60 dark:border-slate-700 text-slate-500 dark:text-slate-400'
                                 : node.kind === 'pon' && node.badge.includes('DOWN')
                                   ? 'bg-rose-500/15 border border-rose-500/35 text-rose-700 dark:text-rose-300'
-                                  : node.kind === 'onu' && node.badge === 'Online'
+                                  : (node.kind === 'onu' && node.badge === 'Online') ||
+                                      (node.kind === 'port' && node.badge === 'ON')
                                     ? 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
                                     : 'bg-rose-500/15 border border-rose-500/35 text-rose-600 dark:text-rose-300'
                           }`}
                         >
                           {(node.kind === 'pon' && node.badge.startsWith('ACTIVE')) ||
-                          (node.kind === 'onu' && node.badge === 'Online') ? (
+                          (node.kind === 'onu' && node.badge === 'Online') ||
+                          (node.kind === 'port' && node.badge === 'ON') ? (
                             <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                           ) : null}
                           {node.badge}
@@ -1778,7 +2020,7 @@ export function NetworkDiagramView({
                     </div>
                     <p
                       className={`font-mono-num text-[10.5px] truncate mt-0.5 leading-tight ${
-                        node.kind === 'onu'
+                        node.kind === 'onu' || isAssignedPort
                           ? node.status === 'online'
                             ? 'font-bold text-emerald-700 dark:text-emerald-400'
                             : 'font-bold text-rose-600 dark:text-rose-400'
@@ -1796,9 +2038,28 @@ export function NetworkDiagramView({
                     )}
                   </div>
 
-                  {/* Right Status Dot + Optional Branch Collapse Toggle */}
+                  {/* Right Status Dot + Optional Port Quick-Assign or Branch Collapse Toggle */}
                   <div className="flex flex-col items-end justify-center gap-1 shrink-0">
-                    {node.kind === 'pon' && (node.ponData?.onlineOnus ?? 0) > 0 ? (
+                    {isIdlePort && onAssignCustomers && node.portData ? (
+                      <button
+                        type="button"
+                        data-diagram-control="true"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openAssignToPonOrTjModal({
+                            ponId: node.portData!.ponId || pons[0]?.id || '',
+                            tjName: node.portData!.tjName || '',
+                            area: node.portData!.area || '',
+                            splitterPort: node.portData!.portNumber,
+                          });
+                        }}
+                        title={`Assign customer to Port ${node.portData.portNumber}`}
+                        aria-label={`Assign customer to Port ${node.portData.portNumber}`}
+                        className="flex h-6 w-6 items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-600 hover:text-white transition-colors"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                    ) : node.kind === 'pon' && (node.ponData?.onlineOnus ?? 0) > 0 ? (
                       <span
                         className="relative flex h-2.5 w-2.5"
                         title={`Active PON: ${node.ponData?.totalOnus ?? 0} ONUs connected (${node.ponData?.onlineOnus ?? 0} Online)`}
@@ -1906,9 +2167,11 @@ export function NetworkDiagramView({
                           ? '#4f46e5'
                           : node.kind === 'tj'
                             ? '#7c3aed'
-                            : node.status === 'online'
-                              ? '#10b981'
-                              : '#e11d48'
+                            : node.kind === 'port' && !node.portData?.assigned
+                              ? '#94a3b8'
+                              : node.status === 'online'
+                                ? '#10b981'
+                                : '#e11d48'
                     }
                   />
                 ))}
@@ -1982,7 +2245,9 @@ export function NetworkDiagramView({
                       ? 'PON Port'
                       : selectedNode.kind === 'tj'
                         ? 'TJ / Optical Splitter'
-                        : 'ONU / Subscriber'}
+                        : selectedNode.kind === 'port'
+                          ? 'Splitter Output Port'
+                          : 'ONU / Subscriber'}
                 </span>
                 <h3 className="text-base font-extrabold text-slate-900 dark:text-white mt-1 truncate">
                   {selectedNode.title}
@@ -2363,6 +2628,24 @@ export function NetworkDiagramView({
                     onSubmit={handleSavePonManual}
                     className="rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 p-3 space-y-2.5 text-xs"
                   >
+                    <div className="grid grid-cols-1 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                          Splitter Ratio on {selectedNode.ponData.ponName} (Creates Port Nodes)
+                        </label>
+                        <select
+                          value={ponSplitterEdit}
+                          onChange={(e) => setPonSplitterEdit(e.target.value)}
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-bold"
+                        >
+                          {SPLITTER_RATIOS.map((r) => (
+                            <option key={r || 'none'} value={r}>
+                              {r ? `Splitter ${r} (${r.split(':')[1]} Ports)` : 'No Splitter on PON'}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
                     <div className="grid grid-cols-2 gap-2">
                       <div>
                         <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
@@ -2476,6 +2759,9 @@ export function NetworkDiagramView({
                         )}
                         <span>
                           {selectedNode.tjData.splitterRatio || 'Standard'}
+                          {selectedNode.tjData.parentPortNumber
+                            ? ` · Core P${selectedNode.tjData.parentPortNumber}`
+                            : ''}
                           {resolveCoreColorInfo(selectedNode.tjData.coreColor)
                             ? ` · ${resolveCoreColorInfo(selectedNode.tjData.coreColor)!.name}`
                             : ''}
@@ -2486,15 +2772,37 @@ export function NetworkDiagramView({
                 </div>
 
                 <div className="flex flex-wrap gap-2">
-                  {selectedNode.tjData.tjBox && onUpdateTjBox && (
+                  {selectedNode.tjData.tjBox && onUpdateTjBox ? (
                     <button
                       type="button"
                       onClick={() => openEditTjModal(selectedNode.tjData!.tjBox!)}
                       className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-3 py-2 text-xs font-bold"
                     >
                       <Edit3 className="h-3.5 w-3.5" />
-                      Edit TJ / Power
+                      Edit TJ / Splitter
                     </button>
+                  ) : (
+                    !selectedNode.tjData.tjBox &&
+                    onCreateTjBox &&
+                    selectedNode.tjData.ponId && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openAddTjModal(
+                            selectedNode.tjData!.ponId || '',
+                            undefined,
+                            selectedNode.tjData!.area,
+                            undefined,
+                            '1:4',
+                            selectedNode.tjData!.name
+                          )
+                        }
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-3 py-2 text-xs font-bold"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                        Set TJ / Splitter
+                      </button>
+                    )
                   )}
                   {selectedNode.tjData.tjBox && onCreateTjBox && (
                     <button
@@ -2515,22 +2823,57 @@ export function NetworkDiagramView({
                   {selectedNode.tjData.tjBox && onDeleteTjBox && (
                     <button
                       type="button"
-                      onClick={async () => {
-                        if (
-                          window.confirm(
-                            `Delete ${selectedNode.tjData!.name} from ${selectedNode.tjData!.ponName}?`
-                          )
-                        ) {
-                          await onDeleteTjBox(selectedNode.tjData!.tjBox!.id);
-                          setSelectedNodeId(null);
-                        }
+                      onClick={() => {
+                        const targetId = selectedNode.tjData!.tjBox!.id;
+                        setDeleteTjError(null);
+                        setConfirmDeleteTjId((prev) => (prev === targetId ? null : targetId));
                       }}
+                      aria-label={`Delete ${selectedNode.tjData.name}`}
+                      title={`Delete ${selectedNode.tjData.name}`}
                       className="inline-flex items-center justify-center rounded-xl border border-rose-300 dark:border-rose-700 px-2.5 py-2 text-xs font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   )}
                 </div>
+
+                {selectedNode.tjData.tjBox &&
+                  confirmDeleteTjId === selectedNode.tjData.tjBox.id &&
+                  onDeleteTjBox && (
+                    <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 space-y-2 text-xs">
+                      <p className="font-bold text-rose-700 dark:text-rose-300">
+                        Delete {selectedNode.tjData.name} from {selectedNode.tjData.ponName}?
+                      </p>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                        এর অধীনে থাকা সাব-স্প্লিটার ও কাস্টমাররা PON-এ অক্ষত থাকবে।
+                      </p>
+                      {deleteTjError && (
+                        <p className="text-[11px] font-bold text-rose-600 dark:text-rose-400">
+                          {deleteTjError}
+                        </p>
+                      )}
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          disabled={deletingTj}
+                          onClick={() => setConfirmDeleteTjId(null)}
+                          className="flex-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 py-1.5 text-xs font-bold text-slate-700 dark:text-slate-200"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingTj}
+                          onClick={() =>
+                            void handleConfirmDeleteTj(selectedNode.tjData!.tjBox!.id)
+                          }
+                          className="flex-1 rounded-lg bg-rose-600 hover:bg-rose-700 py-1.5 text-xs font-bold text-white disabled:opacity-60"
+                        >
+                          {deletingTj ? 'Deleting...' : 'Confirm Delete'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                 {/* Full Clickable User List Inside This TJ */}
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50 p-3 space-y-2">
@@ -2653,6 +2996,159 @@ export function NetworkDiagramView({
                 )}
               </div>
             )}
+
+            {/* Splitter Output Port Inspector */}
+            {selectedNode.kind === 'port' && selectedNode.portData && (() => {
+              const pd = selectedNode.portData;
+              return (
+                <div className="space-y-3 text-xs">
+                  <div
+                    className={`rounded-2xl border p-3 space-y-2 ${
+                      !pd.assigned
+                        ? 'border-dashed border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800/60'
+                        : selectedNode.status === 'online'
+                          ? 'border-emerald-500/35 bg-emerald-500/10'
+                          : 'border-rose-500/35 bg-rose-500/10'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-extrabold text-slate-900 dark:text-white font-mono-num">
+                        Port {pd.portNumber} of {pd.totalPorts} ({pd.splitterRatio})
+                      </span>
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold ${
+                          !pd.assigned
+                            ? 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
+                            : selectedNode.status === 'online'
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-rose-600 text-white'
+                        }`}
+                      >
+                        {pd.assigned ? pd.statusLabel : 'Idle · ফাঁকা'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      {pd.ponName}
+                      {pd.tjName ? ` → ${pd.tjName}` : ''}
+                      {pd.area ? ` · ${pd.area}` : ''}
+                    </p>
+                  </div>
+
+                  {pd.assigned && pd.customer ? (
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/50 p-3 space-y-2">
+                      <p className="text-[10.5px] font-bold uppercase tracking-wider text-slate-500">
+                        Connected User
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetCust = nodeMap.get(`cust::${pd.customer!.id}`);
+                          if (targetCust) {
+                            handleSelectNode(targetCust);
+                            centerOnNode(targetCust, 0.92);
+                          }
+                        }}
+                        className="w-full flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-left hover:border-blue-500"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-extrabold text-slate-900 dark:text-white truncate">
+                            {pd.customer.name}
+                          </p>
+                          <p className="font-mono-num text-[10.5px] text-emerald-700 dark:text-emerald-400 truncate">
+                            {pd.customer.pppoeUsername || pd.customer.custId}
+                          </p>
+                        </div>
+                        <span className="text-[11px] font-bold text-blue-600 dark:text-blue-400 shrink-0">
+                          Open →
+                        </span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3 text-[11px] text-slate-600 dark:text-slate-300">
+                      এই পোর্টটি বর্তমানে ফাঁকা আছে — ভবিষ্যতের নতুন বা বর্তমান যেকোনো ইউজারকে এই পোর্টে সরাসরি কানেক্ট করতে পারবেন।
+                    </div>
+                  )}
+
+                  {onAssignCustomers && (pd.ponId || pons.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openAssignToPonOrTjModal({
+                          ponId: pd.ponId || pons[0]?.id || '',
+                          tjName: pd.tjName || '',
+                          area: pd.area || '',
+                          splitterPort: pd.portNumber,
+                        })
+                      }
+                      className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3 py-2.5 text-xs font-bold text-white shadow-sm"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      {pd.assigned
+                        ? `Reassign User to Port ${pd.portNumber}`
+                        : `Assign User to Port ${pd.portNumber}`}
+                    </button>
+                  )}
+
+                  {!pd.assigned && onCreateTjBox && (pd.ponId || pons.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openAddTjModal(
+                          pd.ponId || pons[0]?.id || '',
+                          pd.ownerKind === 'tj' ? pd.tjBoxId : undefined,
+                          pd.area || '',
+                          pd.portNumber,
+                          '1:2'
+                        )
+                      }
+                      className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 px-3 py-2.5 text-xs font-bold text-white shadow-sm"
+                    >
+                      <GitBranch className="h-3.5 w-3.5" />
+                      Add TJ / Splitter on Core P{pd.portNumber}
+                    </button>
+                  )}
+
+                  {pd.ownerKind === 'tj' &&
+                    pd.tjBoxId &&
+                    onUpdateTjBox &&
+                    (() => {
+                      const parentTjBox = tjBoxes.find((t) => t.id === pd.tjBoxId);
+                      if (!parentTjBox) return null;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => openEditTjModal(parentTjBox)}
+                          className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-bold text-slate-800 dark:text-slate-100 hover:border-blue-500"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                          Edit {parentTjBox.name} Splitter ({parentTjBox.splitterRatio || 'Standard'})
+                        </button>
+                      );
+                    })()}
+
+                  {pd.ownerKind === 'pon' &&
+                    pd.ponId &&
+                    onUpdatePon &&
+                    (() => {
+                      const ponNode = nodeMap.get(`pon::${pd.ponId}`);
+                      if (!ponNode) return null;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleSelectNode(ponNode);
+                            setPonEditOpen(true);
+                          }}
+                          className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-bold text-slate-800 dark:text-slate-100 hover:border-blue-500"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                          Edit {pd.ponName} Splitter ({pd.splitterRatio})
+                        </button>
+                      );
+                    })()}
+                </div>
+              );
+            })()}
 
             {/* ONU / Subscriber Inspector */}
             {selectedNode.kind === 'onu' && selectedNode.onuData && (
@@ -2937,6 +3433,38 @@ export function NetworkDiagramView({
                             className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-semibold"
                           />
                         </div>
+                        {(() => {
+                          const matchedTj = onuEditTjs.find(
+                            (t) =>
+                              t.name.toLowerCase() ===
+                              (formatTjLabel(editTjNumber) || editTjNumber).trim().toLowerCase()
+                          );
+                          const matchedPon = pons.find((p) => p.id === editPonId);
+                          const ratio =
+                            matchedTj?.splitterRatio ||
+                            (!editTjNumber.trim() ? matchedPon?.splitterRatio : undefined);
+                          const portCount = parseSplitterPortCount(ratio);
+                          if (!portCount) return null;
+                          return (
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                                Splitter Port ({ratio})
+                              </label>
+                              <select
+                                value={editSplitterPort}
+                                onChange={(e) => setEditSplitterPort(e.target.value)}
+                                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-mono-num font-bold"
+                              >
+                                <option value="">Auto Next Free Port</option>
+                                {Array.from({ length: portCount }, (_, idx) => idx + 1).map((pNum) => (
+                                  <option key={pNum} value={String(pNum)}>
+                                    Port {pNum}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          );
+                        })()}
                         <div className="grid grid-cols-2 gap-2">
                           <div>
                             <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
@@ -3018,7 +3546,7 @@ export function NetworkDiagramView({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-5 sm:p-6 shadow-2xl space-y-4"
+            className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-5 sm:p-6 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800">
               <div className="flex items-center gap-2">
@@ -3054,6 +3582,7 @@ export function NetworkDiagramView({
                     onChange={(e) => {
                       setTjPonId(e.target.value);
                       setTjParentId('');
+                      setTjParentPort('');
                     }}
                     className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-bold"
                   >
@@ -3077,7 +3606,7 @@ export function NetworkDiagramView({
                   >
                     {SPLITTER_RATIOS.map((r) => (
                       <option key={r || 'none'} value={r}>
-                        {r ? `Splitter ${r}` : 'No Ratio Label'}
+                        {r ? `Splitter ${r}` : 'No Splitter (Plain TJ)'}
                       </option>
                     ))}
                   </select>
@@ -3112,25 +3641,65 @@ export function NetworkDiagramView({
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
-                  Parent TJ / Upstream Splitter (Optional)
-                </label>
-                <select
-                  value={tjParentId}
-                  onChange={(e) => setTjParentId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-semibold"
-                >
-                  <option value="">Direct under PON port</option>
-                  {parentTjChoices.map((pt) => (
-                    <option key={pt.id} value={pt.id}>
-                      Under {pt.name}
-                      {pt.splitterRatio ? ` (${pt.splitterRatio})` : ''}
-                      {pt.area ? ` · ${pt.area}` : ''}
-                    </option>
-                  ))}
-                </select>
+              <div className={upstreamSplitterInfo.portCount > 0 ? 'grid grid-cols-1 sm:grid-cols-2 gap-3' : ''}>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                    Parent TJ / Upstream Splitter (Optional)
+                  </label>
+                  <select
+                    value={tjParentId}
+                    onChange={(e) => {
+                      setTjParentId(e.target.value);
+                      setTjParentPort('');
+                    }}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-semibold"
+                  >
+                    <option value="">Direct under PON port</option>
+                    {parentTjChoices.map((pt) => (
+                      <option key={pt.id} value={pt.id}>
+                        Under {pt.name}
+                        {pt.splitterRatio ? ` (${pt.splitterRatio})` : ''}
+                        {pt.area ? ` · ${pt.area}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {upstreamSplitterInfo.portCount > 0 && (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      Parent Core / Port ({upstreamSplitterInfo.ratio})
+                    </label>
+                    <select
+                      value={tjParentPort}
+                      onChange={(e) => setTjParentPort(e.target.value)}
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-mono-num font-bold"
+                    >
+                      <option value="">Auto (Next Free Core)</option>
+                      {Array.from(
+                        { length: Math.max(upstreamSplitterInfo.portCount, Number(tjParentPort) || 0) },
+                        (_, idx) => idx + 1
+                      ).map((pNum) => {
+                        const usedBy = upstreamSplitterInfo.usedByPort.get(pNum);
+                        return (
+                          <option key={pNum} value={String(pNum)}>
+                            Core P{pNum}
+                            {usedBy ? ` · Used by ${usedBy}` : ' · Free'}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                )}
               </div>
+
+              {upstreamSplitterInfo.portCount > 0 && (
+                <p className="rounded-xl bg-violet-500/10 border border-violet-500/25 px-3 py-2 text-[11px] font-semibold text-violet-700 dark:text-violet-300">
+                  1 core of {upstreamSplitterInfo.label} ({upstreamSplitterInfo.ratio}) feeds this splitter —{' '}
+                  {Math.max(0, upstreamSplitterInfo.portCount - 1)} direct cores stay on{' '}
+                  {upstreamSplitterInfo.label}.
+                </p>
+              )}
 
               <div>
                 <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
@@ -3189,13 +3758,53 @@ export function NetworkDiagramView({
                 </div>
               </div>
 
-              {tjError && (
+              {(tjError || deleteTjError) && (
                 <p className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs font-bold text-rose-600 dark:text-rose-400">
-                  {tjError}
+                  {tjError || deleteTjError}
                 </p>
               )}
 
+              {editingTjBox && onDeleteTjBox && confirmDeleteTjId === editingTjBox.id && (
+                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-rose-700 dark:text-rose-300">
+                    Confirm delete {editingTjBox.name}?
+                  </span>
+                  <div className="flex gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={deletingTj}
+                      onClick={() => setConfirmDeleteTjId(null)}
+                      className="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-bold"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingTj}
+                      onClick={() => void handleConfirmDeleteTj(editingTjBox.id)}
+                      className="rounded-lg bg-rose-600 hover:bg-rose-700 px-2.5 py-1 text-[11px] font-bold text-white"
+                    >
+                      {deletingTj ? 'Deleting...' : 'Delete'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="flex gap-2.5 pt-2">
+                {editingTjBox && onDeleteTjBox && confirmDeleteTjId !== editingTjBox.id && (
+                  <button
+                    type="button"
+                    disabled={tjSaving || deletingTj}
+                    onClick={() => {
+                      setDeleteTjError(null);
+                      setConfirmDeleteTjId(editingTjBox.id);
+                    }}
+                    aria-label={`Delete ${editingTjBox.name} inside modal`}
+                    className="inline-flex items-center justify-center rounded-xl border border-rose-300 dark:border-rose-700 px-3 py-2.5 text-xs font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setTjModalOpen(false)}
@@ -3205,7 +3814,7 @@ export function NetworkDiagramView({
                 </button>
                 <button
                   type="submit"
-                  disabled={tjSaving}
+                  disabled={tjSaving || deletingTj}
                   className="flex-1 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 py-2.5 text-xs font-bold text-white shadow-md shadow-indigo-600/25 disabled:opacity-60"
                 >
                   {tjSaving ? 'Saving...' : editingTjBox ? 'Save Changes' : 'Create TJ / Splitter'}
@@ -3273,6 +3882,22 @@ export function NetworkDiagramView({
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-semibold"
                 />
               </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                  Splitter Ratio (Optional)
+                </label>
+                <select
+                  value={ponSplitterInput}
+                  onChange={(e) => setPonSplitterInput(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-bold"
+                >
+                  {SPLITTER_RATIOS.map((r) => (
+                    <option key={r || 'none'} value={r}>
+                      {r ? `Splitter ${r} (${r.split(':')[1]} Ports)` : 'No Splitter on PON'}
+                    </option>
+                  ))}
+                </select>
+              </div>
               {ponError && (
                 <p className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs font-bold text-rose-600">
                   {ponError}
@@ -3314,6 +3939,7 @@ export function NetworkDiagramView({
                 <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
                   Assign Users to {pons.find((p) => p.id === assignPonId)?.name || 'PON'}
                   {assignTjName ? ` · ${assignTjName}` : ''}
+                  {assignSplitterPort ? ` · Port ${assignSplitterPort}` : ''}
                 </h3>
                 <p className="text-[11px] text-slate-500">
                   Selected users are automatically added to this PON and appear on the diagram.
@@ -3414,7 +4040,7 @@ export function NetworkDiagramView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <div>
                   <label className="block text-[10.5px] font-bold text-slate-600 dark:text-slate-300 mb-1">
                     Area (Optional)
@@ -3426,6 +4052,68 @@ export function NetworkDiagramView({
                     placeholder="e.g. Bazar Road"
                     className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold"
                   />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                    Splitter Port
+                  </label>
+                  {(() => {
+                    const ponTjs = assignPonId ? getTjsForPon(tjBoxes, assignPonId) : [];
+                    const matchedTj = ponTjs.find(
+                      (t) =>
+                        t.name.toLowerCase() ===
+                        (formatTjLabel(assignTjName) || assignTjName).trim().toLowerCase()
+                    );
+                    const matchedPon = pons.find((p) => p.id === assignPonId);
+                    const ratio =
+                      matchedTj?.splitterRatio ||
+                      (!assignTjName.trim() ? matchedPon?.splitterRatio : undefined);
+                    const portCount = parseSplitterPortCount(ratio) || 0;
+                    if (portCount <= 0 && !assignSplitterPort) {
+                      return (
+                        <input
+                          type="number"
+                          min={1}
+                          max={32}
+                          value={assignSplitterPort}
+                          onChange={(e) => setAssignSplitterPort(e.target.value)}
+                          placeholder="Auto"
+                          className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1.5 text-xs font-mono-num"
+                        />
+                      );
+                    }
+                    const maxPorts = Math.max(portCount, Number(assignSplitterPort) || 0);
+                    const tjPortFeeders = new Map<number, string>();
+                    for (const gNode of graph.nodes) {
+                      if (gNode.kind !== 'tj' || !gNode.tjData?.parentPortNumber) continue;
+                      if (gNode.tjData.ponId !== assignPonId) continue;
+                      if (matchedTj) {
+                        if (gNode.tjData.tjBox?.parentTjId === matchedTj.id) {
+                          tjPortFeeders.set(gNode.tjData.parentPortNumber, gNode.tjData.name);
+                        }
+                      } else if (!assignTjName.trim() && !gNode.tjData.tjBox?.parentTjId) {
+                        tjPortFeeders.set(gNode.tjData.parentPortNumber, gNode.tjData.name);
+                      }
+                    }
+                    return (
+                      <select
+                        value={assignSplitterPort}
+                        onChange={(e) => setAssignSplitterPort(e.target.value)}
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1.5 text-xs font-mono-num font-bold"
+                      >
+                        <option value="">Auto</option>
+                        {Array.from({ length: maxPorts }, (_, idx) => idx + 1).map((pNum) => {
+                          const childTjName = tjPortFeeders.get(pNum);
+                          return (
+                            <option key={pNum} value={String(pNum)} disabled={Boolean(childTjName)}>
+                              Port {pNum}
+                              {childTjName ? ` (Feeds ${childTjName})` : ''}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    );
+                  })()}
                 </div>
                 <div>
                   <label className="block text-[10.5px] font-bold text-slate-600 dark:text-slate-300 mb-1">
@@ -3486,10 +4174,10 @@ export function NetworkDiagramView({
                   .slice(0, 150)
                   .map((c) => {
                     const checked = assignSelectedIds.has(c.id);
-                    const matchedSession = mikrotikSessions.find(
-                      (s) =>
-                        c.pppoeUsername &&
-                        s.username.toLowerCase() === c.pppoeUsername.trim().toLowerCase()
+                    const matchedSession = findMatchingSessionForCustomer(
+                      c,
+                      mikrotikSessions,
+                      sessionIndex
                     );
                     const isOnline = Boolean(matchedSession?.online);
                     const currentPonName = c.ponId

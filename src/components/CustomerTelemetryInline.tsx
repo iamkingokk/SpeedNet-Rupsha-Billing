@@ -10,6 +10,8 @@ import {
   formatDbm,
   formatDistanceMeters,
   getCustomerNetworkTelemetry,
+  type CustomerNetworkTelemetry,
+  type MikrotikSessionIndex,
 } from '../utils/network';
 import { resolveCoreColorInfo } from '../utils/networkTopology';
 
@@ -17,14 +19,20 @@ interface CustomerTelemetryInlineProps {
   customer: Customer;
   mikrotikSessions: MikrotikSession[];
   oltOnus?: VsolOnuRecord[];
+  precomputedTelemetry?: CustomerNetworkTelemetry;
+  sessionIndex?: MikrotikSessionIndex;
 }
 
 export function CustomerTelemetryInline({
   customer,
   mikrotikSessions,
   oltOnus = [],
+  precomputedTelemetry,
+  sessionIndex,
 }: CustomerTelemetryInlineProps) {
-  const tel = getCustomerNetworkTelemetry(customer, mikrotikSessions, oltOnus);
+  const tel =
+    precomputedTelemetry ??
+    getCustomerNetworkTelemetry(customer, mikrotikSessions, oltOnus, sessionIndex);
   const manualPowerDbm =
     customer.manualPowerDbm !== undefined &&
     customer.manualPowerDbm !== null &&

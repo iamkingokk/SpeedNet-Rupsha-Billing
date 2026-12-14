@@ -175,10 +175,12 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
       return true;
     })
     .map((p) => {
+      const splitterRatio = String(p.splitterRatio || '').trim().slice(0, 16);
       const measuredPowerDbm = cleanOptionalDbm(p.measuredPowerDbm);
       const coreColor = String(p.coreColor || '').trim().slice(0, 32);
       return {
         ...p,
+        ...(splitterRatio ? { splitterRatio } : {}),
         ...(measuredPowerDbm !== undefined ? { measuredPowerDbm } : {}),
         ...(coreColor ? { coreColor } : {}),
       };
@@ -224,12 +226,18 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
     const cleanedRatio = String(rawTj.splitterRatio || '').trim();
     const cleanedParent = String(rawTj.parentTjId || '').trim();
     const cleanedCoreColor = String(rawTj.coreColor || '').trim().slice(0, 32);
+    const rawParentPort = Number(rawTj.parentSplitterPort);
+    const cleanedParentPort =
+      Number.isInteger(rawParentPort) && rawParentPort >= 1 && rawParentPort <= 32
+        ? rawParentPort
+        : undefined;
     prelimTjs.push({
       id: rawTj.id,
       ponId: rawTj.ponId,
       name: formattedName,
       ...(cleanedArea ? { area: cleanedArea } : {}),
       ...(cleanedParent ? { parentTjId: cleanedParent } : {}),
+      ...(cleanedParentPort !== undefined ? { parentSplitterPort: cleanedParentPort } : {}),
       ...(cleanedRatio ? { splitterRatio: cleanedRatio } : {}),
       ...(cleanedOltDist !== undefined ? { oltToTjMeters: cleanedOltDist } : {}),
       ...(cleanedPower !== undefined ? { measuredPowerDbm: cleanedPower } : {}),
@@ -283,6 +291,11 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
       const tjDistanceMeters = cleanOptionalMeters(c.tjDistanceMeters);
       const manualPowerDbm = cleanOptionalDbm(c.manualPowerDbm);
       const fiberCoreColor = String(c.fiberCoreColor || '').trim().slice(0, 32) || undefined;
+      const rawSplitterPort = Number(c.splitterPort);
+      const splitterPort =
+        Number.isInteger(rawSplitterPort) && rawSplitterPort >= 1 && rawSplitterPort <= 32
+          ? rawSplitterPort
+          : undefined;
       const linkDownSmsEnabled =
         typeof c.linkDownSmsEnabled === 'boolean' ? c.linkDownSmsEnabled : undefined;
       const linkDownMuted = c.linkDownMuted === true ? true : undefined;
@@ -300,6 +313,7 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
         tjDistanceMeters,
         ...(manualPowerDbm !== undefined ? { manualPowerDbm } : {}),
         ...(fiberCoreColor ? { fiberCoreColor } : {}),
+        ...(splitterPort !== undefined ? { splitterPort } : {}),
         ...(linkDownSmsEnabled !== undefined ? { linkDownSmsEnabled } : {}),
         ...(linkDownMuted ? { linkDownMuted: true } : {}),
         onuMac,

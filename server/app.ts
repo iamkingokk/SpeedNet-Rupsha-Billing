@@ -461,18 +461,95 @@ function enqueueSheetsOp<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
+let bgSheetsTimer: ReturnType<typeof setTimeout> | null = null;
+const networkStreamClients = new Set<Response>();
+
+export function getNetworkStreamViewerCount(): number {
+  return networkStreamClients.size;
+}
+
+function buildLiveNetworkStreamPayload(reason: string): string {
+  return JSON.stringify({
+    reason,
+    updatedAt: new Date().toISOString(),
+    mikrotikSessions: db.mikrotikSessions || [],
+    networkEvents: recentNetworkEvents.slice(0, 50),
+    networkSummary: buildNetworkConnectionSummary(db.mikrotikConfig, undefined, [], []),
+  });
+}
+
+function broadcastNetworkLiveUpdate(reason: string): void {
+  if (networkStreamClients.size === 0) return;
+  const payload = buildLiveNetworkStreamPayload(reason);
+  const frame = `event: snapshot\ndata: ${payload}\n\n`;
+  for (const client of Array.from(networkStreamClients)) {
+    if (client.writableEnded || client.destroyed) {
+      networkStreamClients.delete(client);
+      continue;
+    }
+    try {
+      client.write(frame);
+    } catch {
+      networkStreamClients.delete(client);
+    }
+  }
+}
+
+function scheduleBackgroundSheetsPush(): void {
+  if (bgSheetsTimer) {
+    clearTimeout(bgSheetsTimer);
+  }
+  bgSheetsTimer = setTimeout(() => {
+    bgSheetsTimer = null;
+    const activeUrl = db.appsScriptUrl;
+    if (!isSheetsDatabaseConfigured(activeUrl)) return;
+    const snapshot: PortalDatabase = JSON.parse(JSON.stringify(db)) as PortalDatabase;
+    void enqueueSheetsOp(() => pushDatabaseToSheets(snapshot, activeUrl))
+      .then((res) => {
+        if (!res.ok) {
+          lastSheetsWriteError = res.error || 'Failed to sync to Google Sheets.';
+          console.warn('[Sheets Sync] Background write warning:', lastSheetsWriteError);
+          return;
+        }
+        lastSheetsWriteError = null;
+        lastHydratedAt = Date.now();
+        lastAppsScriptSchemaVersion = res.schemaVersion || '2.3';
+      })
+      .catch((err) => {
+        lastSheetsWriteError = err instanceof Error ? err.message : String(err);
+        console.warn('[Sheets Sync] Background error:', lastSheetsWriteError);
+      });
+  }, 350);
+}
+
 /**
- * Saves locally (write-through cache) and persists directly to Google Sheets
- * whenever GOOGLE_APPS_SCRIPT_URL is configured.
- * Awaits the Sheets write so serverless invocations (e.g. Vercel) never freeze mid-sync.
+ * Saves locally (write-through cache) and persists to Google Sheets.
+ * On persistent Node servers (!IS_SERVERLESS), mutations return immediately after
+ * atomic local save and coalesce Google Sheets pushes in the background unless
+ * `options.awaitSheets` is explicitly set (e.g. initial setup, upload-sync, config save).
  */
 async function persistDatabase(
-  database: PortalDatabase
+  database: PortalDatabase,
+  options?: { awaitSheets?: boolean }
 ): Promise<{ ok: boolean; error?: string; schemaVersion?: string }> {
   saveDatabase(database);
   const activeUrl = database.appsScriptUrl;
   if (!isSheetsDatabaseConfigured(activeUrl)) {
     return { ok: true };
+  }
+
+  const mustAwait = IS_SERVERLESS || Boolean(options?.awaitSheets);
+  if (!mustAwait) {
+    scheduleBackgroundSheetsPush();
+    return {
+      ok: true,
+      schemaVersion: lastAppsScriptSchemaVersion || '2.3',
+    };
+  }
+
+  if (bgSheetsTimer) {
+    clearTimeout(bgSheetsTimer);
+    bgSheetsTimer = null;
   }
   const snapshot: PortalDatabase = JSON.parse(JSON.stringify(database)) as PortalDatabase;
 
@@ -1008,6 +1085,7 @@ function handleIncomingSyslogPacket(parsed: ReturnType<typeof parseMikrotikSyslo
     recordServerNetworkTransitions({ prevSessions, nextSessions });
     syncCustomerStatusesFromMikrotik(db.customers, nextSessions, getLocalISODate());
     saveDatabase(db);
+    broadcastNetworkLiveUpdate('syslog-pppoe');
   }
 }
 
@@ -1306,7 +1384,11 @@ export async function runScheduledNetworkSync(force = false): Promise<{
   const mkApiUrl = effectiveCfg.apiUrl;
   const mkMode: MikrotikConnectionMode = effectiveCfg.mode;
   const mkSupportsPull = mkMode === 'rest' || mkMode === 'native' || mkMode === 'hybrid';
-  const mkPollMs = Math.max(2_500, ((effectiveCfg.pollingIntervalSec as number | undefined) || 10) * 1000);
+  const configuredIntervalMs = Math.max(2_500, ((effectiveCfg.pollingIntervalSec as number | undefined) || 10) * 1000);
+  const mkPollMs =
+    networkStreamClients.size > 0
+      ? Math.max(1_000, Math.min(configuredIntervalMs, 2_000))
+      : configuredIntervalMs;
   const mkEnabled = Boolean(
     mkApiUrl &&
       mkSupportsPull &&
@@ -1364,6 +1446,9 @@ export async function runScheduledNetworkSync(force = false): Promise<{
       await persistDatabase(db);
     } else if (mikrotikSynced || errors.length > 0) {
       saveDatabase(db);
+    }
+    if (mikrotikSynced) {
+      broadcastNetworkLiveUpdate('scheduled-poll');
     }
   } catch (err) {
     errors.push(err instanceof Error ? err.message : 'Network auto-sync failed.');
@@ -1592,7 +1677,7 @@ export function createApiApp(): express.Express {
 
   // Transparent AES-256-GCM transport decryption & encryption for browser sessions using X-Sec-Session
   app.use('/api', (req, res, next) => {
-    if (req.path === '/sec/handshake' || req.path === '/health') {
+    if (req.path === '/sec/handshake' || req.path === '/health' || req.path === '/network/stream') {
       next();
       return;
     }
@@ -1786,7 +1871,7 @@ export function createApiApp(): express.Express {
       }
 
       db.adminClaimed = true;
-      const syncRes = await persistDatabase(db);
+      const syncRes = await persistDatabase(db, { awaitSheets: true });
       if (sheetsConfigured && !syncRes.ok) {
         res.status(502).json({
           error: `Google Sheet-এ অ্যাডমিন সেভ করা যায়নি: ${syncRes.error || 'Unknown error'}। Apps Script Deployment ("Who has access: Anyone") ও GOOGLE_APPS_SCRIPT_SECRET যাচাই করুন।`,
@@ -1972,6 +2057,56 @@ export function createApiApp(): express.Express {
     });
   });
 
+  // Real-Time 0s Server-Sent Events stream for MikroTik live status & outages
+  app.get('/api/network/stream', requireAuth, (req: AuthedRequest, res) => {
+    const emp = req.employee!;
+    const canSeeTelemetry =
+      emp.permissions.dashboard ||
+      emp.permissions.customers ||
+      emp.permissions.pon ||
+      emp.permissions.networkDiagram ||
+      emp.permissions.mikrotik;
+    if (!canSeeTelemetry) {
+      res.status(403).json({ error: 'Permission denied for live network stream.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof (res as unknown as { flushHeaders?: () => void }).flushHeaders === 'function') {
+      (res as unknown as { flushHeaders: () => void }).flushHeaders();
+    }
+
+    networkStreamClients.add(res);
+    try {
+      res.write(`event: snapshot\ndata: ${buildLiveNetworkStreamPayload('init')}\n\n`);
+    } catch {
+      networkStreamClients.delete(res);
+      return;
+    }
+
+    const pingTimer = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(pingTimer);
+        networkStreamClients.delete(res);
+        return;
+      }
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(pingTimer);
+        networkStreamClients.delete(res);
+      }
+    }, 15_000);
+
+    req.on('close', () => {
+      clearInterval(pingTimer);
+      networkStreamClients.delete(res);
+    });
+  });
+
   // Download ready-to-deploy Google Apps Script template (Code.gs)
   app.get('/api/apps-script-template', requireAuth, (req: AuthedRequest, res) => {
     const emp = req.employee!;
@@ -2032,7 +2167,7 @@ export function createApiApp(): express.Express {
 
     res.json({
       ok: true,
-      schemaVersion: '2.0',
+      schemaVersion: '2.3',
       storageMode: IS_SERVERLESS ? 'serverless_sheets' : 'local_json_plus_sheets',
       localFile: {
         exists: dbExists,
@@ -2830,6 +2965,15 @@ export function createApiApp(): express.Express {
           ? Number(parsedManualPower.toFixed(2))
           : undefined;
       const fiberCoreColor = String(req.body?.fiberCoreColor ?? '').trim().slice(0, 32);
+      const rawSplitterPort = req.body?.splitterPort;
+      const parsedSplitterPort =
+        rawSplitterPort !== undefined && rawSplitterPort !== null && rawSplitterPort !== ''
+          ? Number(rawSplitterPort)
+          : Number.NaN;
+      const splitterPort =
+        Number.isInteger(parsedSplitterPort) && parsedSplitterPort >= 1 && parsedSplitterPort <= 32
+          ? parsedSplitterPort
+          : undefined;
       const linkDownSmsEnabled = Boolean(req.body?.linkDownSmsEnabled);
       const linkDownMuted = Boolean(req.body?.linkDownMuted);
 
@@ -2869,6 +3013,7 @@ export function createApiApp(): express.Express {
         ...(tjDistanceMeters !== undefined ? { tjDistanceMeters } : {}),
         ...(manualPowerDbm !== undefined ? { manualPowerDbm } : {}),
         ...(fiberCoreColor ? { fiberCoreColor } : {}),
+        ...(splitterPort !== undefined ? { splitterPort } : {}),
         ...(linkDownSmsEnabled ? { linkDownSmsEnabled: true } : {}),
         ...(linkDownMuted ? { linkDownMuted: true } : {}),
         ...(pppoeUsername ? { pppoeUsername } : {}),
@@ -2958,6 +3103,16 @@ export function createApiApp(): express.Express {
       const fiberCoreColor = hasFiberCoreField
         ? String(req.body.fiberCoreColor ?? '').trim().slice(0, 32)
         : target.fiberCoreColor || '';
+      const hasSplitterPortField = req.body?.splitterPort !== undefined;
+      const parsedSplitterPort =
+        hasSplitterPortField && req.body.splitterPort !== null && req.body.splitterPort !== ''
+          ? Number(req.body.splitterPort)
+          : Number.NaN;
+      const splitterPort = hasSplitterPortField
+        ? Number.isInteger(parsedSplitterPort) && parsedSplitterPort >= 1 && parsedSplitterPort <= 32
+          ? parsedSplitterPort
+          : undefined
+        : target.splitterPort;
       const hasLinkDownSmsField = typeof req.body?.linkDownSmsEnabled === 'boolean';
       const hasLinkDownMutedField = typeof req.body?.linkDownMuted === 'boolean';
 
@@ -3027,6 +3182,11 @@ export function createApiApp(): express.Express {
         target.fiberCoreColor = fiberCoreColor;
       } else if (hasFiberCoreField) {
         delete target.fiberCoreColor;
+      }
+      if (splitterPort !== undefined) {
+        target.splitterPort = splitterPort;
+      } else if (hasSplitterPortField) {
+        delete target.splitterPort;
       }
       if (hasLinkDownSmsField) {
         if (req.body.linkDownSmsEnabled) target.linkDownSmsEnabled = true;
@@ -3167,6 +3327,7 @@ export function createApiApp(): express.Express {
     async (req: AuthedRequest, res) => {
       const name = String(req.body?.name ?? '').trim().slice(0, 60);
       const description = String(req.body?.description ?? '').trim().slice(0, 120);
+      const splitterRatio = String(req.body?.splitterRatio ?? '').trim().slice(0, 16);
       const rawPower = req.body?.measuredPowerDbm;
       const parsedPower =
         rawPower !== undefined && rawPower !== null && rawPower !== ''
@@ -3190,6 +3351,7 @@ export function createApiApp(): express.Express {
         id: `pon-${crypto.randomUUID().slice(0, 8)}`,
         name,
         ...(description ? { description } : {}),
+        ...(splitterRatio ? { splitterRatio } : {}),
         ...(measuredPowerDbm !== undefined ? { measuredPowerDbm } : {}),
         ...(coreColor ? { coreColor } : {}),
         createdAt: new Date().toISOString(),
@@ -3216,6 +3378,10 @@ export function createApiApp(): express.Express {
         req.body?.description !== undefined
           ? String(req.body.description ?? '').trim().slice(0, 120)
           : target.description || '';
+      const hasSplitterRatio = req.body?.splitterRatio !== undefined;
+      const splitterRatio = hasSplitterRatio
+        ? String(req.body.splitterRatio ?? '').trim().slice(0, 16)
+        : target.splitterRatio || '';
       const hasPower = req.body?.measuredPowerDbm !== undefined;
       const parsedPower =
         hasPower && req.body.measuredPowerDbm !== null && req.body.measuredPowerDbm !== ''
@@ -3245,6 +3411,11 @@ export function createApiApp(): express.Express {
         target.description = description;
       } else {
         delete target.description;
+      }
+      if (splitterRatio) {
+        target.splitterRatio = splitterRatio;
+      } else if (hasSplitterRatio) {
+        delete target.splitterRatio;
       }
       if (measuredPowerDbm !== undefined) {
         target.measuredPowerDbm = measuredPowerDbm;
@@ -3416,8 +3587,12 @@ export function createApiApp(): express.Express {
   app.post(
     '/api/tjs',
     requireAuth,
-    requirePermission('pon'),
     async (req: AuthedRequest, res) => {
+      const emp = req.employee!;
+      if (!emp.permissions.pon && !emp.permissions.networkDiagram && emp.role !== 'Admin') {
+        res.status(403).json({ error: 'Permission denied to manage TJ / Splitters.' });
+        return;
+      }
       const ponId = String(req.body?.ponId ?? '').trim();
       const rawName = String(req.body?.name ?? '').trim().slice(0, 40);
       const formattedName = formatTjLabel(rawName);
@@ -3441,6 +3616,11 @@ export function createApiApp(): express.Express {
           ? Number(parsedMeasPower.toFixed(2))
           : undefined;
       const coreColor = String(req.body?.coreColor ?? '').trim().slice(0, 32);
+      const rawParentPort = Number(req.body?.parentSplitterPort);
+      const parentSplitterPort =
+        Number.isInteger(rawParentPort) && rawParentPort >= 1 && rawParentPort <= 32
+          ? rawParentPort
+          : undefined;
 
       if (!ponId || !(db.pons || []).some((p) => p.id === ponId)) {
         res.status(400).json({ error: 'Please select a valid PON first.' });
@@ -3473,6 +3653,7 @@ export function createApiApp(): express.Express {
         name: formattedName,
         ...(area ? { area } : {}),
         ...(validParentTj ? { parentTjId: validParentTj.id } : {}),
+        ...(parentSplitterPort !== undefined ? { parentSplitterPort } : {}),
         ...(splitterRatio ? { splitterRatio } : {}),
         ...(oltToTjMeters !== undefined ? { oltToTjMeters } : {}),
         ...(measuredPowerDbm !== undefined ? { measuredPowerDbm } : {}),
@@ -3481,6 +3662,7 @@ export function createApiApp(): express.Express {
       };
       tjBoxes.push(tjBox);
       await persistDatabase(db);
+      broadcastNetworkLiveUpdate('tj-update');
       res.status(201).json({ tjBox });
     }
   );
@@ -3488,8 +3670,12 @@ export function createApiApp(): express.Express {
   app.put(
     '/api/tjs/:id',
     requireAuth,
-    requirePermission('pon'),
     async (req: AuthedRequest, res) => {
+      const emp = req.employee!;
+      if (!emp.permissions.pon && !emp.permissions.networkDiagram && emp.role !== 'Admin') {
+        res.status(403).json({ error: 'Permission denied to manage TJ / Splitters.' });
+        return;
+      }
       const tjBoxes = db.tjBoxes || (db.tjBoxes = []);
       const target = tjBoxes.find((t) => t.id === req.params.id);
       if (!target) {
@@ -3536,6 +3722,18 @@ export function createApiApp(): express.Express {
       const coreColor = hasCoreColor
         ? String(req.body.coreColor ?? '').trim().slice(0, 32)
         : target.coreColor || '';
+      const hasParentPort = req.body?.parentSplitterPort !== undefined;
+      const parsedParentPort =
+        hasParentPort &&
+        req.body.parentSplitterPort !== null &&
+        req.body.parentSplitterPort !== ''
+          ? Number(req.body.parentSplitterPort)
+          : Number.NaN;
+      const parentSplitterPort = hasParentPort
+        ? Number.isInteger(parsedParentPort) && parsedParentPort >= 1 && parsedParentPort <= 32
+          ? parsedParentPort
+          : undefined
+        : target.parentSplitterPort;
 
       if (!ponId || !(db.pons || []).some((p) => p.id === ponId)) {
         res.status(400).json({ error: 'Please select a valid PON.' });
@@ -3589,6 +3787,8 @@ export function createApiApp(): express.Express {
       else delete target.area;
       if (requestedParentTjId) target.parentTjId = requestedParentTjId;
       else delete target.parentTjId;
+      if (parentSplitterPort !== undefined) target.parentSplitterPort = parentSplitterPort;
+      else if (hasParentPort) delete target.parentSplitterPort;
       if (splitterRatio) target.splitterRatio = splitterRatio;
       else delete target.splitterRatio;
       if (oltToTjMeters !== undefined) target.oltToTjMeters = oltToTjMeters;
@@ -3613,6 +3813,7 @@ export function createApiApp(): express.Express {
       }
 
       await persistDatabase(db);
+      broadcastNetworkLiveUpdate('tj-update');
       res.json({ tjBox: target, ...(customersUpdated ? { customers: db.customers } : {}) });
     }
   );
@@ -3620,8 +3821,12 @@ export function createApiApp(): express.Express {
   app.delete(
     '/api/tjs/:id',
     requireAuth,
-    requirePermission('pon'),
     async (req: AuthedRequest, res) => {
+      const emp = req.employee!;
+      if (!emp.permissions.pon && !emp.permissions.networkDiagram && emp.role !== 'Admin') {
+        res.status(403).json({ error: 'Permission denied to delete TJ / Splitters.' });
+        return;
+      }
       const tjBoxes = db.tjBoxes || (db.tjBoxes = []);
       const idx = tjBoxes.findIndex((t) => t.id === req.params.id);
       if (idx === -1) {
@@ -3632,8 +3837,17 @@ export function createApiApp(): express.Express {
       tjBoxes.splice(idx, 1);
       for (const child of tjBoxes) {
         if (child.parentTjId === removed.id) {
-          if (removed.parentTjId) child.parentTjId = removed.parentTjId;
-          else delete child.parentTjId;
+          if (removed.parentTjId) {
+            child.parentTjId = removed.parentTjId;
+            if (removed.parentSplitterPort !== undefined) {
+              child.parentSplitterPort = removed.parentSplitterPort;
+            } else {
+              delete child.parentSplitterPort;
+            }
+          } else {
+            delete child.parentTjId;
+            delete child.parentSplitterPort;
+          }
         }
       }
 
@@ -3642,11 +3856,13 @@ export function createApiApp(): express.Express {
         const custTj = formatTjLabel(c.tjNumber)?.toLowerCase() || '';
         if (c.ponId === removed.ponId && custTj === removedLower) {
           delete c.tjNumber;
+          delete c.splitterPort;
         }
       }
 
       await persistDatabase(db);
-      res.json({ ok: true, customers: db.customers });
+      broadcastNetworkLiveUpdate('tj-delete');
+      res.json({ ok: true, tjBoxes: db.tjBoxes, customers: db.customers });
     }
   );
 
@@ -3703,6 +3919,18 @@ export function createApiApp(): express.Express {
       const fiberCoreColor = hasFiberCore
         ? String(req.body.fiberCoreColor ?? '').trim().slice(0, 32)
         : undefined;
+      const hasSplitterPort = req.body?.splitterPort !== undefined;
+      const parsedSplitterPort =
+        hasSplitterPort && req.body.splitterPort !== null && req.body.splitterPort !== ''
+          ? Number(req.body.splitterPort)
+          : Number.NaN;
+      const splitterPort =
+        hasSplitterPort &&
+        Number.isInteger(parsedSplitterPort) &&
+        parsedSplitterPort >= 1 &&
+        parsedSplitterPort <= 32
+          ? parsedSplitterPort
+          : undefined;
 
       if (customerIds.length === 0) {
         res.status(400).json({ error: 'Please select at least one customer to assign.' });
@@ -3772,6 +4000,13 @@ export function createApiApp(): express.Express {
             c.fiberCoreColor = fiberCoreColor;
           } else {
             delete c.fiberCoreColor;
+          }
+        }
+        if (hasSplitterPort) {
+          if (splitterPort !== undefined) {
+            c.splitterPort = splitterPort;
+          } else {
+            delete c.splitterPort;
           }
         }
         c.updatedAt = nowIso;
@@ -3972,7 +4207,7 @@ export function createApiApp(): express.Express {
       let sheetsSaved = true;
       let sheetsWarning: string | undefined;
       if (added > 0 || updated > 0 || corrChanged) {
-        const persistRes = await persistDatabase(db);
+        const persistRes = await persistDatabase(db, { awaitSheets: true });
         if (!persistRes.ok) {
           sheetsSaved = false;
           sheetsWarning = `Google Sheet-এ সেভ করতে সমস্যা হয়েছে: ${persistRes.error || 'Unknown error'}`;
@@ -4263,7 +4498,7 @@ export function createApiApp(): express.Express {
         isDemoPreview: prev?.isDemoPreview,
       };
       initMikrotikRealtimeRuntime();
-      const persistRes = await persistDatabase(db);
+      const persistRes = await persistDatabase(db, { awaitSheets: true });
       const sheetsConfigured = isSheetsDatabaseConfigured(db.appsScriptUrl);
       const message = sheetsConfigured
         ? persistRes.ok
@@ -4485,6 +4720,7 @@ export function createApiApp(): express.Express {
       message: `Synced ${nextSessions.length} PPPoE sessions${result.latencyMs !== undefined ? ` (${result.latencyMs}ms)` : ''}.`,
     });
     await persistDatabase(db);
+    broadcastNetworkLiveUpdate('manual-sync');
 
     res.json({
       ok: true,
@@ -4548,6 +4784,7 @@ export function createApiApp(): express.Express {
         message: `Demo Real-Time Stream ready (${sessions.length} active PPPoE sessions loaded).`,
       });
       await persistDatabase(db);
+      broadcastNetworkLiveUpdate('demo-preview');
       res.json({
         ok: true,
         message: `${sessions.length} জন কাস্টমারের জন্য MikroTik স্যাম্পল প্রিভিউ লোড হয়েছে।`,
@@ -4568,6 +4805,7 @@ export function createApiApp(): express.Express {
         db.mikrotikConfig.lastError = undefined;
       }
       await persistDatabase(db);
+      broadcastNetworkLiveUpdate('sessions-cleared');
       res.json({
         ok: true,
         snapshot: getCurrentMikrotikSnapshot(),
@@ -4700,6 +4938,7 @@ export function createApiApp(): express.Express {
           void dispatchAutoNetworkPushEvents([netEv]).catch(() => {});
         }
         saveDatabase(db);
+        broadcastNetworkLiveUpdate('webhook-netwatch');
         res.json({ ok: true, event: isDown ? 'netwatch-down' : 'netwatch-up', snapshot: getCurrentMikrotikSnapshot() });
         return;
       }
@@ -4740,6 +4979,7 @@ export function createApiApp(): express.Express {
           });
         }
         saveDatabase(db);
+        broadcastNetworkLiveUpdate('webhook-telemetry');
         res.json({ ok: true, event: 'telemetry', snapshot: getCurrentMikrotikSnapshot() });
         return;
       }
@@ -4802,6 +5042,7 @@ export function createApiApp(): express.Express {
       } else {
         saveDatabase(db);
       }
+      broadcastNetworkLiveUpdate('webhook-pppoe');
 
       res.json({
         ok: true,
@@ -4873,6 +5114,7 @@ export function createApiApp(): express.Express {
         message: `Batch ingest synced ${nextSessions.length} PPPoE sessions.`,
       });
       await persistDatabase(db);
+      broadcastNetworkLiveUpdate('ingest');
 
       res.json({
         ok: true,
@@ -4940,6 +5182,7 @@ export function createApiApp(): express.Express {
     };
 
     await persistDatabase(db);
+    broadcastNetworkLiveUpdate('demo-preview');
     res.json({
       ok: true,
       message: `${sessions.length}টি MikroTik PPPoE সেশনের স্যাম্পল প্রিভিউ লোড হয়েছে।`,

@@ -26,9 +26,9 @@ interface AppsScriptViewProps {
 const SHEET_TABS = [
   {
     name: 'Customers',
-    bengali: 'সকল গ্রাহক তালিকা (২০ কলাম)',
+    bengali: 'সকল গ্রাহক তালিকা (২৫ কলাম)',
     columns:
-      'id, custId, name, mobile, packageName, netBill, balance, expDate, status, area, lastPaymentDate, lastInvoiceNo, updatedAt, newConnectionUntil, ponId, tjNumber, pppoeUsername, onuMac, tjDistanceMeters, lastLogout',
+      'id, custId, name, mobile, packageName, netBill, balance, expDate, status, area, lastPaymentDate, lastInvoiceNo, updatedAt, newConnectionUntil, ponId, tjNumber, pppoeUsername, onuMac, tjDistanceMeters, lastLogout, manualPowerDbm, fiberCoreColor, splitterPort, linkDownSmsEnabled, linkDownMuted',
   },
   {
     name: 'Payments_Invoices',
@@ -43,8 +43,8 @@ const SHEET_TABS = [
   },
   {
     name: 'PON_Groups',
-    bengali: 'PON গ্রুপ তালিকা',
-    columns: 'id, name, description, createdAt',
+    bengali: 'PON ও স্প্লিটার গ্রুপ',
+    columns: 'id, name, description, createdAt, splitterRatio, measuredPowerDbm, coreColor',
   },
   {
     name: 'PON_Areas',
@@ -55,13 +55,13 @@ const SHEET_TABS = [
     name: 'TJ_Splitters',
     bengali: 'TJ বক্স ও স্প্লিটার (1:4 / 1:8)',
     columns:
-      'id, ponId, name, area, parentTjId, splitterRatio, measuredPowerDbm, coreColor, createdAt',
+      'id, ponId, name, area, parentTjId, splitterRatio, measuredPowerDbm, coreColor, parentSplitterPort, createdAt',
   },
   {
     name: 'Portal_Meta',
     bengali: 'সিস্টেম কনফিগারেশন',
     columns:
-      'schemaVersion (2.2), adminClaimed, lastSyncedAt, networkDiagramJson, mikrotikConfigJson, mikrotikSessionsJson',
+      'schemaVersion (2.3), adminClaimed, lastSyncedAt, networkDiagramJson, mikrotikConfigJson, mikrotikSessionsJson, customerNetworkNotificationsJson',
   },
 ];
 
@@ -482,7 +482,7 @@ export function AppsScriptView({
           <div className="flex items-center gap-2">
             <Database className="h-4.5 w-4.5 text-emerald-600 dark:text-emerald-400" />
             <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
-              Database Health &amp; Storage Status (Schema v{dbStatus?.schemaVersion || '2.2'})
+              Database Health &amp; Storage Status (Schema v{dbStatus?.schemaVersion || '2.3'})
             </h3>
           </div>
           {dbStatus && (
@@ -577,7 +577,7 @@ export function AppsScriptView({
               <span className="hidden sm:inline">Auto-Created Google Sheet Tabs (স্বয়ংক্রিয় শিট স্ট্রাকচার)</span>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              Code.gs v2.2 creates/repairs these 7 structured tabs when setup() runs or data syncs.
+              Code.gs v2.3 creates/repairs these 7 structured tabs when setup() runs or data syncs.
             </p>
           </div>
         </div>

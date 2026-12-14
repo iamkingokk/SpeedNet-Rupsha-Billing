@@ -32,7 +32,11 @@ import {
   sanitizePhoneForTel,
 } from '../utils/billing';
 import { formatDbm, formatDistanceMeters } from '../utils/network';
-import { FIBER_CORE_COLORS, resolveCoreColorInfo } from '../utils/networkTopology';
+import {
+  FIBER_CORE_COLORS,
+  parseSplitterPortCount,
+  resolveCoreColorInfo,
+} from '../utils/networkTopology';
 import {
   collectUniqueAreaOptions,
   collectUniqueTjOptions,
@@ -59,6 +63,7 @@ interface PonViewProps {
   onCreatePon: (payload: {
     name: string;
     description?: string;
+    splitterRatio?: string;
     measuredPowerDbm?: number;
     coreColor?: string;
   }) => Promise<void>;
@@ -67,6 +72,7 @@ interface PonViewProps {
     payload: {
       name: string;
       description?: string;
+      splitterRatio?: string | null;
       measuredPowerDbm?: number | null;
       coreColor?: string | null;
     }
@@ -80,6 +86,7 @@ interface PonViewProps {
     name: string;
     area?: string;
     parentTjId?: string;
+    parentSplitterPort?: number;
     splitterRatio?: string;
     oltToTjMeters?: number;
     measuredPowerDbm?: number;
@@ -92,6 +99,7 @@ interface PonViewProps {
       name: string;
       area?: string;
       parentTjId?: string | null;
+      parentSplitterPort?: number | null;
       splitterRatio?: string | null;
       oltToTjMeters?: number | null;
       measuredPowerDbm?: number | null;
@@ -146,6 +154,7 @@ export function PonView({
   const [editingPon, setEditingPon] = useState<PonGroup | null>(null);
   const [ponName, setPonName] = useState('');
   const [ponDesc, setPonDesc] = useState('');
+  const [ponSplitterRatio, setPonSplitterRatio] = useState('');
   const [ponPower, setPonPower] = useState('');
   const [ponCoreColor, setPonCoreColor] = useState('');
   const [ponSaving, setPonSaving] = useState(false);
@@ -157,9 +166,14 @@ export function PonView({
   const [tjPonId, setTjPonId] = useState('');
   const [tjName, setTjName] = useState('');
   const [tjArea, setTjArea] = useState('');
+  const [tjParentId, setTjParentId] = useState('');
+  const [tjParentPort, setTjParentPort] = useState('');
+  const [tjSplitterRatio, setTjSplitterRatio] = useState('');
   const [tjMeasuredPower, setTjMeasuredPower] = useState('');
   const [tjCoreColor, setTjCoreColor] = useState('');
   const [tjSaving, setTjSaving] = useState(false);
+  const [tjDeleting, setTjDeleting] = useState(false);
+  const [tjModalConfirmDelete, setTjModalConfirmDelete] = useState(false);
   const [tjError, setTjError] = useState<string | null>(null);
 
   // Create/Edit Area Modal
@@ -357,6 +371,7 @@ export function PonView({
 
   function openCreateTjModal(presetPonId?: string, presetTjName?: string) {
     setEditingTj(null);
+    setTjModalConfirmDelete(false);
     const defaultPon =
       presetPonId ||
       (effectivePonId !== 'all' && effectivePonId !== 'unassigned'
@@ -365,6 +380,9 @@ export function PonView({
     setTjPonId(defaultPon);
     setTjName(presetTjName || '');
     setTjArea(selectedAreaName !== 'all' ? selectedAreaName : '');
+    setTjParentId('');
+    setTjParentPort('');
+    setTjSplitterRatio('');
     setTjMeasuredPower('');
     setTjCoreColor('');
     setTjError(null);
@@ -373,9 +391,19 @@ export function PonView({
 
   function openEditTjModal(tj: PonTjBox) {
     setEditingTj(tj);
+    setTjModalConfirmDelete(false);
     setTjPonId(tj.ponId);
     setTjName(tj.name);
     setTjArea(tj.area || '');
+    setTjParentId(tj.parentTjId || '');
+    setTjParentPort(
+      tj.parentSplitterPort !== undefined &&
+        tj.parentSplitterPort !== null &&
+        Number.isInteger(tj.parentSplitterPort)
+        ? String(tj.parentSplitterPort)
+        : ''
+    );
+    setTjSplitterRatio(tj.splitterRatio || '');
     setTjMeasuredPower(
       tj.measuredPowerDbm !== undefined && tj.measuredPowerDbm !== null
         ? String(tj.measuredPowerDbm)
@@ -403,6 +431,11 @@ export function PonView({
       Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 15
         ? Number(parsedPower.toFixed(2))
         : null;
+    const parsedParentPort = tjParentPort.trim() ? Number(tjParentPort.trim()) : Number.NaN;
+    const validParentPort =
+      Number.isInteger(parsedParentPort) && parsedParentPort >= 1 && parsedParentPort <= 32
+        ? parsedParentPort
+        : null;
 
     setTjSaving(true);
     try {
@@ -411,6 +444,9 @@ export function PonView({
           ponId: tjPonId,
           name: formatted,
           area: tjArea.trim(),
+          parentTjId: tjParentId.trim() || null,
+          parentSplitterPort: validParentPort,
+          splitterRatio: tjSplitterRatio.trim() || null,
           measuredPowerDbm: validPower,
           coreColor: tjCoreColor.trim() || null,
         });
@@ -419,6 +455,9 @@ export function PonView({
           ponId: tjPonId,
           name: formatted,
           area: tjArea.trim(),
+          ...(tjParentId.trim() ? { parentTjId: tjParentId.trim() } : {}),
+          ...(validParentPort !== null ? { parentSplitterPort: validParentPort } : {}),
+          ...(tjSplitterRatio.trim() ? { splitterRatio: tjSplitterRatio.trim() } : {}),
           ...(validPower !== null ? { measuredPowerDbm: validPower } : {}),
           ...(tjCoreColor.trim() ? { coreColor: tjCoreColor.trim() } : {}),
         });
@@ -436,6 +475,7 @@ export function PonView({
     const nextNum = pons.length + 1;
     setPonName(`PON-${nextNum}`);
     setPonDesc('');
+    setPonSplitterRatio('');
     setPonPower('');
     setPonCoreColor('');
     setPonError(null);
@@ -446,6 +486,7 @@ export function PonView({
     setEditingPon(pon);
     setPonName(pon.name);
     setPonDesc(pon.description || '');
+    setPonSplitterRatio(pon.splitterRatio || '');
     setPonPower(
       pon.measuredPowerDbm !== undefined && pon.measuredPowerDbm !== null
         ? String(pon.measuredPowerDbm)
@@ -475,6 +516,7 @@ export function PonView({
         await onUpdatePon(editingPon.id, {
           name: trimmed,
           description: ponDesc.trim(),
+          splitterRatio: ponSplitterRatio.trim() || null,
           measuredPowerDbm: validPower,
           coreColor: ponCoreColor.trim() || null,
         });
@@ -482,6 +524,7 @@ export function PonView({
         await onCreatePon({
           name: trimmed,
           description: ponDesc.trim(),
+          ...(ponSplitterRatio.trim() ? { splitterRatio: ponSplitterRatio.trim() } : {}),
           ...(validPower !== null ? { measuredPowerDbm: validPower } : {}),
           ...(ponCoreColor.trim() ? { coreColor: ponCoreColor.trim() } : {}),
         });
@@ -802,6 +845,7 @@ export function PonView({
                 >
                   <p className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white truncate">
                     {pon.name}
+                    {pon.splitterRatio ? ` (${pon.splitterRatio})` : ''}
                   </p>
                   <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
                     {pon.description || `${ponTjList.length} TJs`}
@@ -1069,6 +1113,9 @@ export function PonView({
                               >
                                 <span className="font-mono-num font-extrabold text-sky-800 dark:text-sky-200">
                                   {t.name}
+                                  {t.savedRecord?.splitterRatio
+                                    ? ` (${t.savedRecord.splitterRatio})`
+                                    : ''}
                                 </span>
                                 {t.area && (
                                   <span className="text-[11px] text-slate-600 dark:text-slate-300">
@@ -1102,6 +1149,30 @@ export function PonView({
                                   <Edit3 className="h-3 w-3" />
                                 </button>
                               )}
+                              {t.savedRecord &&
+                                onDeleteTjBox &&
+                                (confirmDeleteTjId === t.id ? (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await onDeleteTjBox(t.savedRecord!.id);
+                                      setConfirmDeleteTjId(null);
+                                    }}
+                                    aria-label={`Confirm delete ${t.name}`}
+                                    className="mr-1 rounded-md bg-rose-600 hover:bg-rose-700 px-1.5 py-0.5 text-[10px] font-bold text-white"
+                                  >
+                                    Del
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteTjId(t.id)}
+                                    aria-label={`Delete ${t.name}`}
+                                    className="px-1.5 py-1 text-rose-500 hover:text-rose-700 dark:text-rose-400"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                ))}
                             </div>
                           );
                         })}
@@ -1163,6 +1234,9 @@ export function PonView({
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <p className="font-mono-num text-sm font-extrabold text-sky-800 dark:text-sky-200">
                               {item.name}
+                              {item.savedRecord?.splitterRatio
+                                ? ` (${item.savedRecord.splitterRatio})`
+                                : ''}
                             </p>
                             {pStat && pStat.dbm !== null && (
                               <span
@@ -1790,6 +1864,28 @@ export function PonView({
                 />
               </div>
 
+              <div>
+                <label
+                  htmlFor="pon-splitter-ratio-select"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Splitter Ratio (Optional — creates output port nodes on diagram)
+                </label>
+                <select
+                  id="pon-splitter-ratio-select"
+                  value={ponSplitterRatio}
+                  onChange={(e) => setPonSplitterRatio(e.target.value)}
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-semibold"
+                >
+                  <option value="">No Splitter on PON</option>
+                  {['1:2', '1:4', '1:8', '1:16', '1:32'].map((ratio) => (
+                    <option key={ratio} value={ratio}>
+                      Splitter {ratio} ({ratio.split(':')[1]} Ports)
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label
@@ -1879,7 +1975,7 @@ export function PonView({
           onClick={() => setTjModalOpen(false)}
         >
           <div
-            className="glass-panel w-full max-w-md rounded-2xl overflow-hidden shadow-2xl"
+            className="glass-panel w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200/80 dark:border-slate-800">
@@ -1907,7 +2003,11 @@ export function PonView({
                 <select
                   id="tj-pon-select"
                   value={tjPonId}
-                  onChange={(e) => setTjPonId(e.target.value)}
+                  onChange={(e) => {
+                    setTjPonId(e.target.value);
+                    setTjParentId('');
+                    setTjParentPort('');
+                  }}
                   required
                   className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm"
                 >
@@ -1943,22 +2043,114 @@ export function PonView({
                 )}
               </div>
 
-              <div>
-                <label
-                  htmlFor="tj-area-input"
-                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                >
-                  Area / Location Name (Optional)
-                </label>
-                <input
-                  id="tj-area-input"
-                  type="text"
-                  value={tjArea}
-                  onChange={(e) => setTjArea(e.target.value)}
-                  placeholder="e.g. Rupsha East, Bazar More"
-                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="tj-area-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Area / Location Name (Optional)
+                  </label>
+                  <input
+                    id="tj-area-input"
+                    type="text"
+                    value={tjArea}
+                    onChange={(e) => setTjArea(e.target.value)}
+                    placeholder="e.g. Rupsha East, Bazar More"
+                    className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="tj-splitter-ratio-select"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Splitter Ratio (Optional)
+                  </label>
+                  <select
+                    id="tj-splitter-ratio-select"
+                    value={tjSplitterRatio}
+                    onChange={(e) => setTjSplitterRatio(e.target.value)}
+                    className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-semibold"
+                  >
+                    <option value="">Plain TJ Box (No Splitter)</option>
+                    {['1:2', '1:4', '1:8', '1:16', '1:32', '1:64'].map((ratio) => (
+                      <option key={ratio} value={ratio}>
+                        Splitter {ratio} ({ratio.split(':')[1]} Ports)
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
+
+              {(() => {
+                const parentTjs = tjPonId
+                  ? getTjsForPon(tjBoxes, tjPonId).filter((t) => t.id !== editingTj?.id)
+                  : [];
+                const parentTj = tjParentId
+                  ? parentTjs.find((t) => t.id === tjParentId)
+                  : undefined;
+                const selectedPon = pons.find((p) => p.id === tjPonId);
+                const upstreamRatio = parentTj
+                  ? parentTj.splitterRatio || ''
+                  : selectedPon?.splitterRatio || '';
+                const upstreamPorts = parseSplitterPortCount(upstreamRatio) || 0;
+                return (
+                  <div className={upstreamPorts > 0 ? 'grid grid-cols-1 sm:grid-cols-2 gap-3' : ''}>
+                    <div>
+                      <label
+                        htmlFor="tj-parent-select"
+                        className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        Parent TJ / Upstream (Optional)
+                      </label>
+                      <select
+                        id="tj-parent-select"
+                        value={tjParentId}
+                        onChange={(e) => {
+                          setTjParentId(e.target.value);
+                          setTjParentPort('');
+                        }}
+                        className="glass-input w-full rounded-xl px-3.5 py-2.5 text-xs sm:text-sm"
+                      >
+                        <option value="">Direct under PON</option>
+                        {parentTjs.map((pt) => (
+                          <option key={pt.id} value={pt.id}>
+                            Under {pt.name}
+                            {pt.splitterRatio ? ` (${pt.splitterRatio})` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {upstreamPorts > 0 && (
+                      <div>
+                        <label
+                          htmlFor="tj-parent-port-select"
+                          className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                        >
+                          Parent Core / Port ({upstreamRatio})
+                        </label>
+                        <select
+                          id="tj-parent-port-select"
+                          value={tjParentPort}
+                          onChange={(e) => setTjParentPort(e.target.value)}
+                          className="glass-input w-full rounded-xl px-3.5 py-2.5 text-xs sm:text-sm font-mono-num font-bold"
+                        >
+                          <option value="">Auto (Next Free Core)</option>
+                          {Array.from(
+                            { length: Math.max(upstreamPorts, Number(tjParentPort) || 0) },
+                            (_, idx) => idx + 1
+                          ).map((pNum) => (
+                            <option key={pNum} value={String(pNum)}>
+                              Core P{pNum}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -2021,21 +2213,78 @@ export function PonView({
                 </p>
               )}
 
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setTjModalOpen(false)}
-                  className="rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-300"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={tjSaving}
-                  className="rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 px-5 py-2 text-sm font-bold text-white"
-                >
-                  {tjSaving ? 'Saving...' : editingTj ? 'Save TJ Box' : 'Add TJ Box'}
-                </button>
+              {editingTj && onDeleteTjBox && tjModalConfirmDelete && (
+                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-rose-700 dark:text-rose-300">
+                    Confirm delete {editingTj.name}?
+                  </span>
+                  <div className="flex gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={tjDeleting}
+                      onClick={() => setTjModalConfirmDelete(false)}
+                      className="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-bold"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={tjDeleting}
+                      onClick={async () => {
+                        setTjDeleting(true);
+                        setTjError(null);
+                        try {
+                          await onDeleteTjBox(editingTj.id);
+                          setTjModalOpen(false);
+                          setEditingTj(null);
+                          setTjModalConfirmDelete(false);
+                        } catch (err) {
+                          setTjError(
+                            err instanceof Error ? err.message : 'Failed to delete TJ Box.'
+                          );
+                        } finally {
+                          setTjDeleting(false);
+                        }
+                      }}
+                      className="rounded-lg bg-rose-600 hover:bg-rose-700 px-2.5 py-1 text-[11px] font-bold text-white"
+                    >
+                      {tjDeleting ? 'Deleting...' : 'Delete'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                {editingTj && onDeleteTjBox && !tjModalConfirmDelete ? (
+                  <button
+                    type="button"
+                    disabled={tjSaving || tjDeleting}
+                    onClick={() => setTjModalConfirmDelete(true)}
+                    aria-label={`Delete ${editingTj.name}`}
+                    className="inline-flex items-center gap-1 rounded-xl border border-rose-300 dark:border-rose-700 px-3 py-2 text-xs font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTjModalOpen(false)}
+                    className="rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-300"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={tjSaving || tjDeleting}
+                    className="rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 px-5 py-2 text-sm font-bold text-white"
+                  >
+                    {tjSaving ? 'Saving...' : editingTj ? 'Save TJ Box' : 'Add TJ Box'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

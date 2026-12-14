@@ -42,9 +42,12 @@ import {
   toBengaliDigits,
 } from '../utils/billing';
 import {
+  createMikrotikSessionIndex,
   getCustomerLiveAccountStatus,
   getCustomerLiveLinkState,
+  getCustomerNetworkTelemetry,
   summarizeCustomerOnlineStats,
+  type CustomerNetworkTelemetry,
 } from '../utils/network';
 import {
   clampOfflineNotifyDelaySec,
@@ -52,7 +55,11 @@ import {
   isCustomerNotificationEnabled,
   type NetworkNotificationPrefs,
 } from '../utils/networkNotifications';
-import { FIBER_CORE_COLORS, resolveCoreColorInfo } from '../utils/networkTopology';
+import {
+  FIBER_CORE_COLORS,
+  parseSplitterPortCount,
+  resolveCoreColorInfo,
+} from '../utils/networkTopology';
 import {
   collectUniqueAreaOptions,
   collectUniqueTjOptions,
@@ -91,6 +98,7 @@ interface CustomersViewProps {
     ponId?: string;
     area?: string;
     tjNumber?: string;
+    splitterPort?: number | null;
     oltToTjMeters?: number;
     tjDistanceMeters?: number;
     manualPowerDbm?: number | null;
@@ -116,6 +124,7 @@ interface CustomersViewProps {
       ponId?: string;
       area?: string;
       tjNumber?: string;
+      splitterPort?: number | null;
       oltToTjMeters?: number;
       tjDistanceMeters?: number;
       manualPowerDbm?: number | null;
@@ -212,13 +221,13 @@ export function CustomersView({
   const [ponId, setPonId] = useState('');
   const [area, setArea] = useState('');
   const [tjNumber, setTjNumber] = useState('');
+  const [splitterPort, setSplitterPort] = useState('');
   const [pppoeUsername, setPppoeUsername] = useState('');
   const [onuMac, setOnuMac] = useState('');
   const [manualPowerDbm, setManualPowerDbm] = useState('');
   const [fiberCoreColor, setFiberCoreColor] = useState('');
   const [linkDownSmsEnabled, setLinkDownSmsEnabled] = useState(false);
   const [linkDownMuted, setLinkDownMuted] = useState(false);
-  const [togglingAlertId, setTogglingAlertId] = useState<string | null>(null);
   const [isNewConnection, setIsNewConnection] = useState(true);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -288,10 +297,70 @@ export function CustomersView({
     [areas, customers, ponFilter, pons, tjBoxes]
   );
 
-  const onlineStats = useMemo(
-    () => summarizeCustomerOnlineStats(customers, mikrotikSessions),
-    [customers, mikrotikSessions]
+  const sessionIndex = useMemo(
+    () => createMikrotikSessionIndex(mikrotikSessions),
+    [mikrotikSessions]
   );
+
+  const onlineStats = useMemo(
+    () => summarizeCustomerOnlineStats(customers, mikrotikSessions, sessionIndex),
+    [customers, mikrotikSessions, sessionIndex]
+  );
+
+  const customerRowMetaMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        effective: CustomerStatus | 'Expiring Soon';
+        live: ReturnType<typeof getCustomerLiveLinkState>;
+        telemetry: CustomerNetworkTelemetry;
+        resolvedPonId: string | null;
+        ponName: string | null;
+        areaName: string | null;
+        tjLabel: string | null;
+        paid: boolean;
+        paymentAgo: ReturnType<typeof getCustomerPaymentAgoLabel>;
+        newConnDays: number | null;
+        newConn: boolean;
+        dueAmount: number;
+      }
+    >();
+    for (const c of customers) {
+      const effective = getCustomerLiveAccountStatus(
+        c,
+        mikrotikSessions,
+        referenceDate,
+        sessionIndex
+      );
+      const live = getCustomerLiveLinkState(c, mikrotikSessions, sessionIndex);
+      const telemetry = getCustomerNetworkTelemetry(
+        c,
+        mikrotikSessions,
+        oltOnus,
+        sessionIndex
+      );
+      const resolvedPonId = resolveCustomerPonId(c, pons, areas, tjBoxes);
+      const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
+      const paid = isCustomerPaid(c, referenceDate);
+      const paymentAgo = paid ? getCustomerPaymentAgoLabel(c, referenceDate) : null;
+      const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
+      map.set(c.id, {
+        effective,
+        live,
+        telemetry,
+        resolvedPonId,
+        ponName,
+        areaName,
+        tjLabel,
+        paid,
+        paymentAgo,
+        newConnDays,
+        newConn: newConnDays !== null,
+        dueAmount: getCustomerDueAmount(c),
+      });
+    }
+    return map;
+  }, [areas, customers, mikrotikSessions, oltOnus, pons, referenceDate, sessionIndex, tjBoxes]);
 
   const newConnectionCount = useMemo(
     () => customers.filter((c) => isNewConnectionCustomer(c, referenceDate)).length,
@@ -330,39 +399,37 @@ export function CustomersView({
     }
   }
 
-  async function handleToggleSingleCustomerNotification(c: Customer) {
+  function handleToggleSingleCustomerNotification(c: Customer) {
     if (!onToggleLinkDownAlert) return;
-    setTogglingAlertId(c.id);
-    try {
-      if (activeScope === 'specific') {
-        await onToggleLinkDownAlert(c.id, {
-          enabled: !Boolean(c.linkDownSmsEnabled),
-        });
-      } else {
-        await onToggleLinkDownAlert(c.id, {
-          muted: !Boolean(c.linkDownMuted),
-        });
-      }
-    } finally {
-      setTogglingAlertId(null);
+    if (activeScope === 'specific') {
+      void onToggleLinkDownAlert(c.id, {
+        enabled: !Boolean(c.linkDownSmsEnabled),
+      });
+    } else {
+      void onToggleLinkDownAlert(c.id, {
+        muted: !Boolean(c.linkDownMuted),
+      });
     }
   }
 
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
+    const areaFilterNorm = areaFilter.trim().toLowerCase();
+    const tjFilterNorm = tjFilter.trim().toLowerCase();
     const matched = customers.filter((c) => {
-      const effective = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
-      const liveLink = getCustomerLiveLinkState(c, mikrotikSessions);
-      if (statusFilter === 'Online' && liveLink.state !== 'online') return false;
-      if (statusFilter === 'Offline' && liveLink.state === 'online') return false;
-      if (statusFilter === 'Due' && getCustomerDueAmount(c) <= 0) return false;
+      const meta = customerRowMetaMap.get(c.id);
+      if (!meta) return false;
+      const { effective, live, resolvedPonId, ponName, tjLabel, newConn, dueAmount } = meta;
+      if (statusFilter === 'Online' && live.state !== 'online') return false;
+      if (statusFilter === 'Offline' && live.state === 'online') return false;
+      if (statusFilter === 'Due' && dueAmount <= 0) return false;
       if (
         statusFilter === 'LinkDownAlert' &&
         !isCustomerNotificationEnabled(activeScope, c)
       ) {
         return false;
       }
-      if (statusFilter === 'New Connection' && !isNewConnectionCustomer(c, referenceDate)) {
+      if (statusFilter === 'New Connection' && !newConn) {
         return false;
       }
       if (
@@ -377,10 +444,9 @@ export function CustomersView({
         return false;
       }
       if (ponFilter !== 'all') {
-        const resolvedPon = resolveCustomerPonId(c, pons, areas, tjBoxes);
         if (ponFilter === 'unassigned') {
-          if (resolvedPon !== null) return false;
-        } else if (resolvedPon !== ponFilter) {
+          if (resolvedPonId !== null) return false;
+        } else if (resolvedPonId !== ponFilter) {
           return false;
         }
       }
@@ -388,20 +454,19 @@ export function CustomersView({
         const custAreaNorm = String(c.area || '').trim().toLowerCase();
         if (areaFilter === '__none__') {
           if (custAreaNorm) return false;
-        } else if (custAreaNorm !== areaFilter.trim().toLowerCase()) {
+        } else if (custAreaNorm !== areaFilterNorm) {
           return false;
         }
       }
       if (tjFilter !== 'all') {
-        const custTjNorm = (formatTjLabel(c.tjNumber) || '').toLowerCase();
+        const custTjNorm = (tjLabel || formatTjLabel(c.tjNumber) || '').toLowerCase();
         if (tjFilter === '__none__') {
           if (custTjNorm) return false;
-        } else if (custTjNorm !== tjFilter.trim().toLowerCase()) {
+        } else if (custTjNorm !== tjFilterNorm) {
           return false;
         }
       }
       if (!q) return true;
-      const { ponName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
       return (
         c.custId.toLowerCase().includes(q) ||
         (c.pppoeUsername || '').toLowerCase().includes(q) ||
@@ -419,15 +484,11 @@ export function CustomersView({
   }, [
     activeScope,
     areaFilter,
-    areas,
+    customerRowMetaMap,
     customers,
-    mikrotikSessions,
     ponFilter,
-    pons,
-    referenceDate,
     search,
     statusFilter,
-    tjBoxes,
     tjFilter,
   ]);
 
@@ -444,6 +505,7 @@ export function CustomersView({
     setPonId('');
     setArea('');
     setTjNumber('');
+    setSplitterPort('');
     setPppoeUsername('');
     setOnuMac('');
     setManualPowerDbm('');
@@ -472,6 +534,11 @@ export function CustomersView({
     setPonId(resolvedPon);
     setArea(curArea);
     setTjNumber(curTj);
+    setSplitterPort(
+      c.splitterPort !== undefined && c.splitterPort !== null && Number.isInteger(c.splitterPort)
+        ? String(c.splitterPort)
+        : ''
+    );
     setPppoeUsername(c.pppoeUsername || '');
     setOnuMac(c.onuMac || '');
     setManualPowerDbm(
@@ -501,6 +568,11 @@ export function CustomersView({
       const parsedPower = trimmedPower !== '' ? Number(trimmedPower) : null;
       const validPower = parsedPower !== null && Number.isFinite(parsedPower) ? parsedPower : null;
       const cleanCoreColor = fiberCoreColor.trim() || null;
+      const parsedPort = splitterPort.trim() ? Number(splitterPort.trim()) : null;
+      const validSplitterPort =
+        parsedPort !== null && Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 32
+          ? parsedPort
+          : null;
 
       if (editing) {
         const editPayload = {
@@ -515,6 +587,7 @@ export function CustomersView({
           ponId: ponId.trim(),
           area: area.trim(),
           tjNumber: tjNumber.trim(),
+          splitterPort: validSplitterPort,
           ...(matchedTjOltDist !== undefined ? { oltToTjMeters: matchedTjOltDist } : {}),
           manualPowerDbm: validPower,
           fiberCoreColor: cleanCoreColor,
@@ -538,6 +611,7 @@ export function CustomersView({
           ponId: ponId.trim(),
           area: area.trim(),
           tjNumber: tjNumber.trim(),
+          ...(validSplitterPort !== null ? { splitterPort: validSplitterPort } : {}),
           ...(matchedTjOltDist !== undefined ? { oltToTjMeters: matchedTjOltDist } : {}),
           ...(validPower !== null ? { manualPowerDbm: validPower } : {}),
           ...(cleanCoreColor ? { fiberCoreColor: cleanCoreColor } : {}),
@@ -870,15 +944,21 @@ export function CustomersView({
             </p>
           ) : (
             filteredCustomers.map((c) => {
-              const effective = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
-              const live = getCustomerLiveLinkState(c, mikrotikSessions);
+              const meta = customerRowMetaMap.get(c.id)!;
+              const {
+                effective,
+                live,
+                telemetry,
+                ponName,
+                areaName,
+                tjLabel,
+                paid,
+                paymentAgo,
+                newConnDays,
+              } = meta;
               const alertActive = isCustomerNotificationEnabled(activeScope, c);
               const isExpired = effective === 'Expired';
               const isExpiringSoon = effective === 'Expiring Soon';
-              const paid = isCustomerPaid(c, referenceDate);
-              const paymentAgo = paid ? getCustomerPaymentAgoLabel(c, referenceDate) : null;
-              const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
-              const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
               return (
                 <div key={c.id} className="p-4 space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
@@ -942,6 +1022,8 @@ export function CustomersView({
                         customer={c}
                         mikrotikSessions={mikrotikSessions}
                         oltOnus={oltOnus}
+                        sessionIndex={sessionIndex}
+                        precomputedTelemetry={telemetry}
                       />
                     </div>
                     <div className="text-right shrink-0">
@@ -994,8 +1076,7 @@ export function CustomersView({
                     {onToggleLinkDownAlert && (
                       <button
                         type="button"
-                        disabled={togglingAlertId === c.id}
-                        onClick={() => void handleToggleSingleCustomerNotification(c)}
+                        onClick={() => handleToggleSingleCustomerNotification(c)}
                         aria-label={`Notification Alert ${c.name}`}
                         title={
                           activeScope === 'off'
@@ -1099,17 +1180,21 @@ export function CustomersView({
                 </tr>
               ) : (
                 filteredCustomers.map((c) => {
-                  const effective = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
-                  const live = getCustomerLiveLinkState(c, mikrotikSessions);
+                  const meta = customerRowMetaMap.get(c.id)!;
+                  const {
+                    effective,
+                    live,
+                    telemetry,
+                    ponName,
+                    areaName,
+                    tjLabel,
+                    paid,
+                    paymentAgo,
+                    newConnDays,
+                  } = meta;
                   const alertActive = isCustomerNotificationEnabled(activeScope, c);
                   const isExpired = effective === 'Expired';
                   const isExpiringSoon = effective === 'Expiring Soon';
-                  const paid = isCustomerPaid(c, referenceDate);
-                  const paymentAgo = paid
-                    ? getCustomerPaymentAgoLabel(c, referenceDate)
-                    : null;
-                  const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
-                  const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
                   return (
                     <tr
                       key={c.id}
@@ -1186,6 +1271,8 @@ export function CustomersView({
                           customer={c}
                           mikrotikSessions={mikrotikSessions}
                           oltOnus={oltOnus}
+                          sessionIndex={sessionIndex}
+                          precomputedTelemetry={telemetry}
                         />
                       </td>
                       <td className="py-3 px-2 font-mono-num text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
@@ -1245,8 +1332,7 @@ export function CustomersView({
                           {onToggleLinkDownAlert && (
                             <button
                               type="button"
-                              disabled={togglingAlertId === c.id}
-                              onClick={() => void handleToggleSingleCustomerNotification(c)}
+                              onClick={() => handleToggleSingleCustomerNotification(c)}
                               aria-label={`Notification Alert ${c.name}`}
                               title={
                                 activeScope === 'off'
@@ -1832,6 +1918,37 @@ export function CustomersView({
                       )}
                     </select>
                   </div>
+
+                  {(() => {
+                    const modalRatio =
+                      selectedModalTjObj?.splitterRatio ||
+                      (!tjNumber.trim() ? selectedModalPon?.splitterRatio : undefined);
+                    const modalPorts = parseSplitterPortCount(modalRatio);
+                    if (!modalPorts) return null;
+                    return (
+                      <div className="sm:col-span-2">
+                        <label
+                          htmlFor="cust-splitter-port-select"
+                          className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                        >
+                          Splitter Output Port ({modalRatio})
+                        </label>
+                        <select
+                          id="cust-splitter-port-select"
+                          value={splitterPort}
+                          onChange={(e) => setSplitterPort(e.target.value)}
+                          className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                        >
+                          <option value="">Auto Next Free Port</option>
+                          {Array.from({ length: modalPorts }, (_, idx) => idx + 1).map((pNum) => (
+                            <option key={pNum} value={String(pNum)}>
+                              Port {pNum}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
