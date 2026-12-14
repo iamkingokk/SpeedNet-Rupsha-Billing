@@ -12,7 +12,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   AutoPushConfig,
   Customer,
@@ -165,6 +165,521 @@ const DELAY_PRESET_SECONDS: Array<{ sec: number; label: string }> = [
   { sec: 900, label: '15m' },
 ];
 
+interface CustomerRowMeta {
+  effective: CustomerStatus | 'Expiring Soon';
+  live: ReturnType<typeof getCustomerLiveLinkState>;
+  telemetry: CustomerNetworkTelemetry;
+  resolvedPonId: string | null;
+  ponName: string | null;
+  areaName: string | null;
+  tjLabel: string | null;
+  paid: boolean;
+  paymentAgo: ReturnType<typeof getCustomerPaymentAgoLabel>;
+  newConnDays: number | null;
+  newConn: boolean;
+  dueAmount: number;
+  expDateFormatted: string;
+  netBillFormatted: string;
+  balanceAbsFormatted: string;
+  balanceFormatted: string;
+  newConnUntilFormatted: string;
+}
+
+function useIsDesktopViewport(): boolean {
+  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 768px)').matches
+      : true
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(min-width: 768px)');
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mql.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
+  return isDesktop;
+}
+
+function getBellTitle(activeScope: LinkDownAlertScope, alertActive: boolean): string {
+  if (activeScope === 'off') return 'গ্লোবাল অ্যালার্ট বন্ধ (উপর থেকে চালু করুন)';
+  if (activeScope === 'specific') {
+    return alertActive
+      ? 'Link-Down Alert ON (ক্লিক করে বন্ধ করুন)'
+      : 'Link-Down Alert OFF (ক্লিক করে চালু করুন)';
+  }
+  return alertActive
+    ? 'নোটিফিকেশন ON (ক্লিক করে Mute করুন)'
+    : 'নোটিফিকেশন Muted (ক্লিক করে চালু করুন)';
+}
+
+interface CustomerRowItemProps {
+  customer: Customer;
+  meta: CustomerRowMeta;
+  activeScope: LinkDownAlertScope;
+  alertActive: boolean;
+  isConfirmDelete: boolean;
+  hasToggleAlert: boolean;
+  mikrotikSessions: MikrotikSession[];
+  oltOnus: VsolOnuRecord[];
+  sessionIndex: ReturnType<typeof createMikrotikSessionIndex>;
+  onToggleAlert: (c: Customer) => void;
+  onWhatsApp: (c: Customer) => void;
+  onEdit: (c: Customer) => void;
+  onRequestDelete: (id: string) => void;
+  onConfirmDelete: (id: string) => Promise<void>;
+}
+
+const CustomerMobileCard = memo(function CustomerMobileCard({
+  customer: c,
+  meta,
+  activeScope,
+  alertActive,
+  isConfirmDelete,
+  hasToggleAlert,
+  mikrotikSessions,
+  oltOnus,
+  sessionIndex,
+  onToggleAlert,
+  onWhatsApp,
+  onEdit,
+  onRequestDelete,
+  onConfirmDelete,
+}: CustomerRowItemProps) {
+  const {
+    effective,
+    live,
+    telemetry,
+    ponName,
+    areaName,
+    tjLabel,
+    paid,
+    paymentAgo,
+    newConnDays,
+    expDateFormatted,
+    netBillFormatted,
+    balanceAbsFormatted,
+    newConnUntilFormatted,
+  } = meta;
+  const isExpired = effective === 'Expired';
+  const isExpiringSoon = effective === 'Expiring Soon';
+
+  return (
+    <div className="p-4 space-y-2.5">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <span
+              aria-label={live.state === 'online' ? 'Online' : 'Offline'}
+              className={`inline-flex items-center gap-1 text-[11px] font-extrabold shrink-0 ${
+                live.state === 'online'
+                  ? 'text-emerald-700 dark:text-emerald-300'
+                  : live.state === 'offline'
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {live.state === 'online' ? (
+                <Wifi className="h-3.5 w-3.5" />
+              ) : (
+                <WifiOff className="h-3.5 w-3.5" />
+              )}
+              {live.state === 'online' ? 'Online' : 'Offline'}
+            </span>
+            <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
+              {c.name}
+            </p>
+            {newConnDays !== null && (
+              <span
+                title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন (${newConnUntilFormatted} পর্যন্ত)`}
+                className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 shrink-0 whitespace-nowrap"
+              >
+                {NEW_CONNECTION_TAG_LABEL}
+              </span>
+            )}
+          </div>
+          {c.pppoeUsername && (
+            <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 truncate mt-0.5">
+              {c.pppoeUsername}
+            </p>
+          )}
+          <p className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400 truncate">
+            ID: {c.custId} · {c.mobile} · {c.packageName}
+          </p>
+          {(ponName || areaName || tjLabel) && (
+            <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate mt-0.5">
+              {ponName && (
+                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                  {ponName}
+                </span>
+              )}
+              {ponName && areaName ? ' · ' : ''}
+              {areaName}
+              {(ponName || areaName) && tjLabel ? ' · ' : ''}
+              {tjLabel && (
+                <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                  {tjLabel}
+                </span>
+              )}
+            </p>
+          )}
+          <CustomerTelemetryInline
+            customer={c}
+            mikrotikSessions={mikrotikSessions}
+            oltOnus={oltOnus}
+            sessionIndex={sessionIndex}
+            precomputedTelemetry={telemetry}
+          />
+        </div>
+        <div className="text-right shrink-0">
+          <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white whitespace-nowrap">
+            {netBillFormatted}
+          </p>
+          <p
+            className={`font-mono-num text-[11px] font-bold whitespace-nowrap ${
+              c.balance < 0
+                ? 'text-rose-600 dark:text-rose-400'
+                : paid
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+            }`}
+          >
+            {c.balance < 0
+              ? `Due ${balanceAbsFormatted}`
+              : paid
+                ? 'Paid'
+                : 'Expired'}
+          </p>
+        </div>
+      </div>
+      <div className="flex items-center justify-between text-[11px] sm:text-xs gap-2">
+        <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">
+          Exp: {expDateFormatted}
+        </span>
+        <div className="text-right min-w-0">
+          <span
+            className={`font-bold whitespace-nowrap ${
+              isExpired
+                ? 'text-rose-600 dark:text-rose-400'
+                : isExpiringSoon
+                  ? 'text-amber-700 dark:text-amber-400'
+                  : effective === 'Disabled'
+                    ? 'text-slate-500'
+                    : 'text-emerald-700 dark:text-emerald-400'
+            }`}
+          >
+            {effective}
+          </span>
+          {paymentAgo && (
+            <p className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 truncate">
+              {paymentAgo.bengali}
+            </p>
+          )}
+        </div>
+      </div>
+      <div className="flex items-center gap-2 pt-0.5">
+        {hasToggleAlert && (
+          <button
+            type="button"
+            onClick={() => onToggleAlert(c)}
+            aria-label={`Notification Alert ${c.name}`}
+            title={getBellTitle(activeScope, alertActive)}
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
+              alertActive
+                ? 'border-amber-400 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                : 'border-slate-300/80 dark:border-slate-700 text-slate-400'
+            }`}
+          >
+            {alertActive ? (
+              <Bell className="h-3.5 w-3.5" />
+            ) : (
+              <BellOff className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+        <a
+          href={`tel:${sanitizePhoneForTel(c.mobile)}`}
+          aria-label={`Call ${c.name}`}
+          className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/85 dark:bg-slate-800/85 py-2 text-xs font-bold text-slate-700 dark:text-slate-200"
+        >
+          <Phone className="h-3.5 w-3.5" />
+          Call
+        </a>
+        <button
+          type="button"
+          onClick={() => onWhatsApp(c)}
+          aria-label={`WhatsApp ${c.name}`}
+          className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600/15 py-2 text-xs font-bold text-emerald-800 dark:text-emerald-300"
+        >
+          <MessageCircle className="h-3.5 w-3.5" />
+          WhatsApp
+        </button>
+        <button
+          type="button"
+          onClick={() => onEdit(c)}
+          aria-label={`Edit ${c.name}`}
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-300/80 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+        >
+          <Edit3 className="h-3.5 w-3.5" />
+        </button>
+        {isConfirmDelete ? (
+          <button
+            type="button"
+            onClick={() => void onConfirmDelete(c.id)}
+            className="rounded-xl bg-rose-600 hover:bg-rose-700 px-2.5 py-2 text-xs font-bold text-white shrink-0"
+          >
+            Confirm
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onRequestDelete(c.id)}
+            aria-label={`Delete ${c.name}`}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+});
+
+const CustomerDesktopRow = memo(function CustomerDesktopRow({
+  customer: c,
+  meta,
+  activeScope,
+  alertActive,
+  isConfirmDelete,
+  hasToggleAlert,
+  mikrotikSessions,
+  oltOnus,
+  sessionIndex,
+  onToggleAlert,
+  onWhatsApp,
+  onEdit,
+  onRequestDelete,
+  onConfirmDelete,
+}: CustomerRowItemProps) {
+  const {
+    effective,
+    live,
+    telemetry,
+    ponName,
+    areaName,
+    tjLabel,
+    paid,
+    paymentAgo,
+    newConnDays,
+    expDateFormatted,
+    netBillFormatted,
+    balanceAbsFormatted,
+    balanceFormatted,
+    newConnUntilFormatted,
+  } = meta;
+  const isExpired = effective === 'Expired';
+  const isExpiringSoon = effective === 'Expiring Soon';
+
+  return (
+    <tr className="hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]">
+      <td className="py-3 px-2.5 font-mono-num text-xs font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap">
+        {c.custId}
+      </td>
+      <td className="py-3 px-2 whitespace-nowrap">
+        {live.state === 'online' ? (
+          <span
+            aria-label="Online"
+            title="Online on MikroTik"
+            className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+          >
+            <Wifi className="h-3.5 w-3.5 shrink-0" />
+            Online
+          </span>
+        ) : live.state === 'offline' ? (
+          <span
+            aria-label="Offline"
+            title="Offline on MikroTik"
+            className="inline-flex items-center gap-1 text-xs font-bold text-rose-600 dark:text-rose-400"
+          >
+            <WifiOff className="h-3.5 w-3.5 shrink-0" />
+            Offline
+          </span>
+        ) : (
+          <span
+            aria-label="Offline"
+            title="MikroTik সিঙ্ক অপেক্ষমান"
+            className="inline-flex items-center gap-1 text-xs font-semibold text-slate-500 dark:text-slate-400"
+          >
+            <WifiOff className="h-3.5 w-3.5 shrink-0 opacity-70" />
+            Offline
+          </span>
+        )}
+      </td>
+      <td className="py-3 px-2.5 max-w-[215px]">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <p className="font-bold text-[13px] text-slate-900 dark:text-white leading-snug">
+            {c.name}
+          </p>
+          {newConnDays !== null && (
+            <span
+              title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন (${newConnUntilFormatted} পর্যন্ত)`}
+              className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 whitespace-nowrap"
+            >
+              {NEW_CONNECTION_TAG_LABEL}
+            </span>
+          )}
+        </div>
+        {c.pppoeUsername && (
+          <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5 truncate">
+            {c.pppoeUsername}
+          </p>
+        )}
+        {(ponName || areaName || tjLabel) && (
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+            {ponName && (
+              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                {ponName}
+              </span>
+            )}
+            {ponName && areaName ? ' · ' : ''}
+            {areaName}
+            {(ponName || areaName) && tjLabel ? ' · ' : ''}
+            {tjLabel && (
+              <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                {tjLabel}
+              </span>
+            )}
+          </p>
+        )}
+        <CustomerTelemetryInline
+          customer={c}
+          mikrotikSessions={mikrotikSessions}
+          oltOnus={oltOnus}
+          sessionIndex={sessionIndex}
+          precomputedTelemetry={telemetry}
+        />
+      </td>
+      <td className="py-3 px-2 font-mono-num text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
+        {c.mobile}
+      </td>
+      <td className="py-3 px-2 text-xs text-slate-700 dark:text-slate-300 max-w-[115px] leading-snug">
+        {c.packageName}
+      </td>
+      <td className="py-3 px-2 text-right font-mono-num text-xs font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+        {netBillFormatted}
+      </td>
+      <td
+        className={`py-3 px-2 text-right font-mono-num text-xs font-bold whitespace-nowrap ${
+          c.balance < 0
+            ? 'text-rose-600 dark:text-rose-400'
+            : paid
+              ? 'text-emerald-700 dark:text-emerald-400'
+              : 'text-slate-500 dark:text-slate-400'
+        }`}
+      >
+        {c.balance < 0 ? (
+          <span>Due -{balanceAbsFormatted}</span>
+        ) : paid ? (
+          <span>{balanceFormatted} · Paid</span>
+        ) : (
+          <span>{balanceFormatted}</span>
+        )}
+      </td>
+      <td className="py-3 px-2 text-xs text-slate-800 dark:text-slate-200 whitespace-nowrap">
+        {expDateFormatted}
+      </td>
+      <td className="py-3 px-2 whitespace-nowrap">
+        <span
+          className={`text-xs font-bold ${
+            isExpired
+              ? 'text-rose-600 dark:text-rose-400'
+              : isExpiringSoon
+                ? 'text-amber-700 dark:text-amber-400'
+                : effective === 'Disabled'
+                  ? 'text-slate-500'
+                  : 'text-emerald-700 dark:text-emerald-400'
+          }`}
+        >
+          {effective}
+        </span>
+        {paymentAgo && (
+          <p
+            title={`Payment Date: ${paymentAgo.dateFormatted}`}
+            className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 mt-0.5"
+          >
+            {paymentAgo.bengali}
+          </p>
+        )}
+      </td>
+      <td className="py-3 px-2.5 whitespace-nowrap">
+        <div className="flex items-center justify-end gap-1">
+          {hasToggleAlert && (
+            <button
+              type="button"
+              onClick={() => onToggleAlert(c)}
+              aria-label={`Notification Alert ${c.name}`}
+              title={getBellTitle(activeScope, alertActive)}
+              className={`flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
+                alertActive
+                  ? 'border-amber-400 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              {alertActive ? (
+                <Bell className="h-3.5 w-3.5" />
+              ) : (
+                <BellOff className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+          <a
+            href={`tel:${sanitizePhoneForTel(c.mobile)}`}
+            aria-label={`Call ${c.name}`}
+            className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <Phone className="h-3.5 w-3.5" />
+          </a>
+          <button
+            type="button"
+            onClick={() => onWhatsApp(c)}
+            aria-label={`WhatsApp ${c.name}`}
+            className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25"
+          >
+            <MessageCircle className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onEdit(c)}
+            aria-label={`Edit ${c.name}`}
+            className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <Edit3 className="h-3.5 w-3.5" />
+          </button>
+          {isConfirmDelete ? (
+            <button
+              type="button"
+              onClick={() => void onConfirmDelete(c.id)}
+              className="rounded-lg bg-rose-600 hover:bg-rose-700 px-2 py-1 text-[11px] font-bold text-white"
+            >
+              Confirm
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onRequestDelete(c.id)}
+              aria-label={`Delete ${c.name}`}
+              className="flex h-7 w-7 items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 export function CustomersView({
   customers,
   pons = [],
@@ -200,10 +715,10 @@ export function CustomersView({
   const activeDelaySec = clampOfflineNotifyDelaySec(
     autoPushConfig?.offlineNotifyDelaySec ?? notifPrefs?.offlineNotifyDelaySec ?? 0
   );
+  const isDesktop = useIsDesktopViewport();
   const [customDelayMin, setCustomDelayMin] = useState(() =>
     String(Math.round(activeDelaySec / 60))
   );
-  const [savingNotifBar, setSavingNotifBar] = useState(false);
 
   useEffect(() => {
     setCustomDelayMin(String(Math.round(activeDelaySec / 60)));
@@ -308,23 +823,7 @@ export function CustomersView({
   );
 
   const customerRowMetaMap = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        effective: CustomerStatus | 'Expiring Soon';
-        live: ReturnType<typeof getCustomerLiveLinkState>;
-        telemetry: CustomerNetworkTelemetry;
-        resolvedPonId: string | null;
-        ponName: string | null;
-        areaName: string | null;
-        tjLabel: string | null;
-        paid: boolean;
-        paymentAgo: ReturnType<typeof getCustomerPaymentAgoLabel>;
-        newConnDays: number | null;
-        newConn: boolean;
-        dueAmount: number;
-      }
-    >();
+    const map = new Map<string, CustomerRowMeta>();
     for (const c of customers) {
       const effective = getCustomerLiveAccountStatus(
         c,
@@ -357,6 +856,12 @@ export function CustomersView({
         newConnDays,
         newConn: newConnDays !== null,
         dueAmount: getCustomerDueAmount(c),
+        expDateFormatted: formatLongDate(c.expDate),
+        netBillFormatted: formatTaka(c.netBill),
+        balanceAbsFormatted: formatTaka(Math.abs(c.balance)),
+        balanceFormatted: formatTaka(c.balance),
+        newConnUntilFormatted:
+          newConnDays !== null ? formatLongDate(c.newConnectionUntil || '') : '',
       });
     }
     return map;
@@ -372,45 +877,40 @@ export function CustomersView({
     [activeScope, customers]
   );
 
-  async function applyOfflineDelayChange(delaySec: number) {
+  function applyOfflineDelayChange(delaySec: number) {
     const clean = clampOfflineNotifyDelaySec(delaySec);
     if (isAdmin && onUpdateAutoPushConfig) {
-      setSavingNotifBar(true);
-      try {
-        await onUpdateAutoPushConfig({ offlineNotifyDelaySec: clean });
-      } finally {
-        setSavingNotifBar(false);
-      }
+      void onUpdateAutoPushConfig({ offlineNotifyDelaySec: clean }).catch(() => {});
     } else if (onUpdateNotifPrefs && notifPrefs) {
       onUpdateNotifPrefs({ ...notifPrefs, offlineNotifyDelaySec: clean });
     }
   }
 
-  async function applyScopeChange(scope: LinkDownAlertScope) {
+  function applyScopeChange(scope: LinkDownAlertScope) {
     if (!isAdmin || !onUpdateAutoPushConfig) return;
-    setSavingNotifBar(true);
-    try {
-      await onUpdateAutoPushConfig({
-        linkDownScope: scope,
-        notifyConnectionDown: scope !== 'off',
-      });
-    } finally {
-      setSavingNotifBar(false);
-    }
+    void onUpdateAutoPushConfig({
+      linkDownScope: scope,
+      notifyConnectionDown: scope !== 'off',
+    }).catch(() => {});
   }
 
-  function handleToggleSingleCustomerNotification(c: Customer) {
-    if (!onToggleLinkDownAlert) return;
-    if (activeScope === 'specific') {
-      void onToggleLinkDownAlert(c.id, {
-        enabled: !Boolean(c.linkDownSmsEnabled),
-      });
-    } else {
-      void onToggleLinkDownAlert(c.id, {
-        muted: !Boolean(c.linkDownMuted),
-      });
-    }
-  }
+  const handleToggleSingleCustomerNotification = useCallback(
+    (c: Customer) => {
+      if (!onToggleLinkDownAlert) return;
+      if (activeScope === 'specific') {
+        void onToggleLinkDownAlert(c.id, {
+          enabled: !Boolean(c.linkDownSmsEnabled),
+        });
+      } else {
+        void onToggleLinkDownAlert(c.id, {
+          muted: !Boolean(c.linkDownMuted),
+        });
+      }
+    },
+    [activeScope, onToggleLinkDownAlert]
+  );
+
+  const linkDownScopeForFilter = statusFilter === 'LinkDownAlert' ? activeScope : 'all';
 
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -425,7 +925,7 @@ export function CustomersView({
       if (statusFilter === 'Due' && dueAmount <= 0) return false;
       if (
         statusFilter === 'LinkDownAlert' &&
-        !isCustomerNotificationEnabled(activeScope, c)
+        !isCustomerNotificationEnabled(linkDownScopeForFilter, c)
       ) {
         return false;
       }
@@ -482,10 +982,10 @@ export function CustomersView({
     });
     return sortCustomersByExpiryAsc(matched);
   }, [
-    activeScope,
     areaFilter,
     customerRowMetaMap,
     customers,
+    linkDownScopeForFilter,
     ponFilter,
     search,
     statusFilter,
@@ -517,42 +1017,45 @@ export function CustomersView({
     setModalOpen(true);
   }
 
-  function openEditModal(c: Customer) {
-    const resolvedPon = resolveCustomerPonId(c, pons, areas, tjBoxes) || '';
-    const curArea = c.area || '';
-    const curTj = formatTjLabel(c.tjNumber) || c.tjNumber || '';
+  const openEditModal = useCallback(
+    (c: Customer) => {
+      const resolvedPon = resolveCustomerPonId(c, pons, areas, tjBoxes) || '';
+      const curArea = c.area || '';
+      const curTj = formatTjLabel(c.tjNumber) || c.tjNumber || '';
 
-    setEditing(c);
-    setCustId(c.custId);
-    setName(c.name);
-    setMobile(c.mobile);
-    setPackageName(c.packageName);
-    setNetBill(String(c.netBill));
-    setBalance(String(c.balance));
-    setExpDate(c.expDate);
-    setStatus(c.status);
-    setPonId(resolvedPon);
-    setArea(curArea);
-    setTjNumber(curTj);
-    setSplitterPort(
-      c.splitterPort !== undefined && c.splitterPort !== null && Number.isInteger(c.splitterPort)
-        ? String(c.splitterPort)
-        : ''
-    );
-    setPppoeUsername(c.pppoeUsername || '');
-    setOnuMac(c.onuMac || '');
-    setManualPowerDbm(
-      c.manualPowerDbm !== undefined && c.manualPowerDbm !== null && Number.isFinite(c.manualPowerDbm)
-        ? String(c.manualPowerDbm)
-        : ''
-    );
-    setFiberCoreColor(c.fiberCoreColor || '');
-    setLinkDownSmsEnabled(Boolean(c.linkDownSmsEnabled));
-    setLinkDownMuted(Boolean(c.linkDownMuted));
-    setIsNewConnection(isNewConnectionCustomer(c, referenceDate));
-    setFormError(null);
-    setModalOpen(true);
-  }
+      setEditing(c);
+      setCustId(c.custId);
+      setName(c.name);
+      setMobile(c.mobile);
+      setPackageName(c.packageName);
+      setNetBill(String(c.netBill));
+      setBalance(String(c.balance));
+      setExpDate(c.expDate);
+      setStatus(c.status);
+      setPonId(resolvedPon);
+      setArea(curArea);
+      setTjNumber(curTj);
+      setSplitterPort(
+        c.splitterPort !== undefined && c.splitterPort !== null && Number.isInteger(c.splitterPort)
+          ? String(c.splitterPort)
+          : ''
+      );
+      setPppoeUsername(c.pppoeUsername || '');
+      setOnuMac(c.onuMac || '');
+      setManualPowerDbm(
+        c.manualPowerDbm !== undefined && c.manualPowerDbm !== null && Number.isFinite(c.manualPowerDbm)
+          ? String(c.manualPowerDbm)
+          : ''
+      );
+      setFiberCoreColor(c.fiberCoreColor || '');
+      setLinkDownSmsEnabled(Boolean(c.linkDownSmsEnabled));
+      setLinkDownMuted(Boolean(c.linkDownMuted));
+      setIsNewConnection(isNewConnectionCustomer(c, referenceDate));
+      setFormError(null);
+      setModalOpen(true);
+    },
+    [areas, pons, referenceDate, tjBoxes]
+  );
 
   async function handleSaveCustomer(e: React.FormEvent) {
     e.preventDefault();
@@ -631,15 +1134,32 @@ export function CustomersView({
     }
   }
 
-  function handleWhatsApp(c: Customer) {
-    const isExpired = getDaysUntilExpiry(c.expDate, referenceDate) < 0;
-    onOpenWhatsApp({
-      title: isExpired ? `Expired Notice — ${c.name}` : `Due Reminder — ${c.name}`,
-      subtitle: `ID: ${c.custId} · Mobile: ${c.mobile}`,
-      recipientMobile: c.mobile,
-      message: buildCustomerReminderMessage(c, referenceDate),
-    });
-  }
+  const handleWhatsApp = useCallback(
+    (c: Customer) => {
+      const isExpired = getDaysUntilExpiry(c.expDate, referenceDate) < 0;
+      onOpenWhatsApp({
+        title: isExpired ? `Expired Notice — ${c.name}` : `Due Reminder — ${c.name}`,
+        subtitle: `ID: ${c.custId} · Mobile: ${c.mobile}`,
+        recipientMobile: c.mobile,
+        message: buildCustomerReminderMessage(c, referenceDate),
+      });
+    },
+    [onOpenWhatsApp, referenceDate]
+  );
+
+  const handleRequestDelete = useCallback((id: string) => {
+    setConfirmDeleteId(id);
+  }, []);
+
+  const handleConfirmDelete = useCallback(
+    async (id: string) => {
+      await onDeleteCustomer(id);
+      setConfirmDeleteId(null);
+    },
+    [onDeleteCustomer]
+  );
+
+  const hasToggleAlert = Boolean(onToggleLinkDownAlert);
 
   return (
     <div className="space-y-5">
@@ -709,8 +1229,7 @@ export function CustomersView({
                     <button
                       key={opt.id}
                       type="button"
-                      disabled={savingNotifBar}
-                      onClick={() => void applyScopeChange(opt.id)}
+                      onClick={() => applyScopeChange(opt.id)}
                       className={`rounded-lg px-2.5 py-1 text-[11px] font-extrabold transition-colors ${
                         activeScope === opt.id
                           ? opt.id === 'off'
@@ -760,8 +1279,7 @@ export function CustomersView({
                   <button
                     key={opt.sec}
                     type="button"
-                    disabled={savingNotifBar}
-                    onClick={() => void applyOfflineDelayChange(opt.sec)}
+                    onClick={() => applyOfflineDelayChange(opt.sec)}
                     className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors ${
                       isSelected
                         ? 'bg-emerald-600 text-white'
@@ -785,10 +1303,9 @@ export function CustomersView({
                 />
                 <button
                   type="button"
-                  disabled={savingNotifBar}
                   onClick={() => {
                     const mins = Math.max(0, Math.min(1440, Math.round(Number(customDelayMin) || 0)));
-                    void applyOfflineDelayChange(mins * 60);
+                    applyOfflineDelayChange(mins * 60);
                   }}
                   className="rounded-lg border border-emerald-500/40 bg-emerald-500/12 hover:bg-emerald-500/20 px-2.5 py-1 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 whitespace-nowrap"
                 >
@@ -937,480 +1454,89 @@ export function CustomersView({
 
       {/* Customer Directory Cards (Mobile) & Table (Desktop) */}
       <section className="glass-panel rounded-2xl overflow-hidden">
-        <div className="md:hidden divide-y divide-slate-200/70 dark:divide-slate-800/80">
-          {filteredCustomers.length === 0 ? (
-            <p className="py-10 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
-              No customers match your current filter.
-            </p>
-          ) : (
-            filteredCustomers.map((c) => {
-              const meta = customerRowMetaMap.get(c.id)!;
-              const {
-                effective,
-                live,
-                telemetry,
-                ponName,
-                areaName,
-                tjLabel,
-                paid,
-                paymentAgo,
-                newConnDays,
-              } = meta;
-              const alertActive = isCustomerNotificationEnabled(activeScope, c);
-              const isExpired = effective === 'Expired';
-              const isExpiringSoon = effective === 'Expiring Soon';
-              return (
-                <div key={c.id} className="p-4 space-y-2.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                        <span
-                          aria-label={live.state === 'online' ? 'Online' : 'Offline'}
-                          className={`inline-flex items-center gap-1 text-[11px] font-extrabold shrink-0 ${
-                            live.state === 'online'
-                              ? 'text-emerald-700 dark:text-emerald-300'
-                              : live.state === 'offline'
-                                ? 'text-rose-600 dark:text-rose-400'
-                                : 'text-slate-500 dark:text-slate-400'
-                          }`}
-                        >
-                          {live.state === 'online' ? (
-                            <Wifi className="h-3.5 w-3.5" />
-                          ) : (
-                            <WifiOff className="h-3.5 w-3.5" />
-                          )}
-                          {live.state === 'online' ? 'Online' : 'Offline'}
-                        </span>
-                        <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
-                          {c.name}
-                        </p>
-                        {newConnDays !== null && (
-                          <span
-                            title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন (${formatLongDate(c.newConnectionUntil || '')} পর্যন্ত)`}
-                            className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 shrink-0 whitespace-nowrap"
-                          >
-                            {NEW_CONNECTION_TAG_LABEL}
-                          </span>
-                        )}
-                      </div>
-                      {c.pppoeUsername && (
-                        <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 truncate mt-0.5">
-                          {c.pppoeUsername}
-                        </p>
-                      )}
-                      <p className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        ID: {c.custId} · {c.mobile} · {c.packageName}
-                      </p>
-                      {(ponName || areaName || tjLabel) && (
-                        <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate mt-0.5">
-                          {ponName && (
-                            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                              {ponName}
-                            </span>
-                          )}
-                          {ponName && areaName ? ' · ' : ''}
-                          {areaName}
-                          {(ponName || areaName) && tjLabel ? ' · ' : ''}
-                          {tjLabel && (
-                            <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
-                              {tjLabel}
-                            </span>
-                          )}
-                        </p>
-                      )}
-                      <CustomerTelemetryInline
+        {!isDesktop ? (
+          <div className="divide-y divide-slate-200/70 dark:divide-slate-800/80">
+            {filteredCustomers.length === 0 ? (
+              <p className="py-10 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
+                No customers match your current filter.
+              </p>
+            ) : (
+              filteredCustomers.map((c) => {
+                const meta = customerRowMetaMap.get(c.id)!;
+                return (
+                  <CustomerMobileCard
+                    key={c.id}
+                    customer={c}
+                    meta={meta}
+                    activeScope={activeScope}
+                    alertActive={isCustomerNotificationEnabled(activeScope, c)}
+                    isConfirmDelete={confirmDeleteId === c.id}
+                    hasToggleAlert={hasToggleAlert}
+                    mikrotikSessions={mikrotikSessions}
+                    oltOnus={oltOnus}
+                    sessionIndex={sessionIndex}
+                    onToggleAlert={handleToggleSingleCustomerNotification}
+                    onWhatsApp={handleWhatsApp}
+                    onEdit={openEditModal}
+                    onRequestDelete={handleRequestDelete}
+                    onConfirmDelete={handleConfirmDelete}
+                  />
+                );
+              })
+            )}
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200/70 dark:border-slate-800 text-[11px] font-bold text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">
+                  <th className="py-3 px-2.5">Cust ID</th>
+                  <th className="py-3 px-2">Live</th>
+                  <th className="py-3 px-2.5">Customer · PPPoE ID</th>
+                  <th className="py-3 px-2">Mobile</th>
+                  <th className="py-3 px-2">Package</th>
+                  <th className="py-3 px-2 text-right">Net Bill</th>
+                  <th className="py-3 px-2 text-right">Balance</th>
+                  <th className="py-3 px-2">Exp Date</th>
+                  <th className="py-3 px-2">Status</th>
+                  <th className="py-3 px-2.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80 text-sm">
+                {filteredCustomers.length === 0 ? (
+                  <tr>
+                    <td colSpan={10} className="py-12 text-center text-slate-500 dark:text-slate-400">
+                      No customers match your current filter.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredCustomers.map((c) => {
+                    const meta = customerRowMetaMap.get(c.id)!;
+                    return (
+                      <CustomerDesktopRow
+                        key={c.id}
                         customer={c}
+                        meta={meta}
+                        activeScope={activeScope}
+                        alertActive={isCustomerNotificationEnabled(activeScope, c)}
+                        isConfirmDelete={confirmDeleteId === c.id}
+                        hasToggleAlert={hasToggleAlert}
                         mikrotikSessions={mikrotikSessions}
                         oltOnus={oltOnus}
                         sessionIndex={sessionIndex}
-                        precomputedTelemetry={telemetry}
+                        onToggleAlert={handleToggleSingleCustomerNotification}
+                        onWhatsApp={handleWhatsApp}
+                        onEdit={openEditModal}
+                        onRequestDelete={handleRequestDelete}
+                        onConfirmDelete={handleConfirmDelete}
                       />
-                    </div>
-                    <div className="text-right shrink-0">
-                      <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white whitespace-nowrap">
-                        {formatTaka(c.netBill)}
-                      </p>
-                      <p
-                        className={`font-mono-num text-[11px] font-bold whitespace-nowrap ${
-                          c.balance < 0
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : paid
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-rose-600 dark:text-rose-400'
-                        }`}
-                      >
-                        {c.balance < 0
-                          ? `Due ${formatTaka(Math.abs(c.balance))}`
-                          : paid
-                            ? 'Paid'
-                            : 'Expired'}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center justify-between text-[11px] sm:text-xs gap-2">
-                    <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">
-                      Exp: {formatLongDate(c.expDate)}
-                    </span>
-                    <div className="text-right min-w-0">
-                      <span
-                        className={`font-bold whitespace-nowrap ${
-                          isExpired
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : isExpiringSoon
-                              ? 'text-amber-700 dark:text-amber-400'
-                              : effective === 'Disabled'
-                                ? 'text-slate-500'
-                                : 'text-emerald-700 dark:text-emerald-400'
-                        }`}
-                      >
-                        {effective}
-                      </span>
-                      {paymentAgo && (
-                        <p className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 truncate">
-                          {paymentAgo.bengali}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 pt-0.5">
-                    {onToggleLinkDownAlert && (
-                      <button
-                        type="button"
-                        onClick={() => handleToggleSingleCustomerNotification(c)}
-                        aria-label={`Notification Alert ${c.name}`}
-                        title={
-                          activeScope === 'off'
-                            ? 'গ্লোবাল অ্যালার্ট বন্ধ (উপর থেকে চালু করুন)'
-                            : activeScope === 'specific'
-                              ? alertActive
-                                ? 'Link-Down Alert ON (ক্লিক করে বন্ধ করুন)'
-                                : 'Link-Down Alert OFF (ক্লিক করে চালু করুন)'
-                              : alertActive
-                                ? 'নোটিফিকেশন ON (ক্লিক করে Mute করুন)'
-                                : 'নোটিফিকেশন Muted (ক্লিক করে চালু করুন)'
-                        }
-                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
-                          alertActive
-                            ? 'border-amber-400 bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                            : 'border-slate-300/80 dark:border-slate-700 text-slate-400'
-                        }`}
-                      >
-                        {alertActive ? (
-                          <Bell className="h-3.5 w-3.5" />
-                        ) : (
-                          <BellOff className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                    )}
-                    <a
-                      href={`tel:${sanitizePhoneForTel(c.mobile)}`}
-                      aria-label={`Call ${c.name}`}
-                      className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/85 dark:bg-slate-800/85 py-2 text-xs font-bold text-slate-700 dark:text-slate-200"
-                    >
-                      <Phone className="h-3.5 w-3.5" />
-                      Call
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => handleWhatsApp(c)}
-                      aria-label={`WhatsApp ${c.name}`}
-                      className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600/15 py-2 text-xs font-bold text-emerald-800 dark:text-emerald-300"
-                    >
-                      <MessageCircle className="h-3.5 w-3.5" />
-                      WhatsApp
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openEditModal(c)}
-                      aria-label={`Edit ${c.name}`}
-                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-300/80 dark:border-slate-700 text-slate-600 dark:text-slate-300"
-                    >
-                      <Edit3 className="h-3.5 w-3.5" />
-                    </button>
-                    {confirmDeleteId === c.id ? (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await onDeleteCustomer(c.id);
-                          setConfirmDeleteId(null);
-                        }}
-                        className="rounded-xl bg-rose-600 hover:bg-rose-700 px-2.5 py-2 text-xs font-bold text-white shrink-0"
-                      >
-                        Confirm
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(c.id)}
-                        aria-label={`Delete ${c.name}`}
-                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })
-          )}
-        </div>
-
-        <div className="hidden md:block overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-slate-200/70 dark:border-slate-800 text-[11px] font-bold text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">
-                <th className="py-3 px-2.5">Cust ID</th>
-                <th className="py-3 px-2">Live</th>
-                <th className="py-3 px-2.5">Customer · PPPoE ID</th>
-                <th className="py-3 px-2">Mobile</th>
-                <th className="py-3 px-2">Package</th>
-                <th className="py-3 px-2 text-right">Net Bill</th>
-                <th className="py-3 px-2 text-right">Balance</th>
-                <th className="py-3 px-2">Exp Date</th>
-                <th className="py-3 px-2">Status</th>
-                <th className="py-3 px-2.5 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80 text-sm">
-              {filteredCustomers.length === 0 ? (
-                <tr>
-                  <td colSpan={10} className="py-12 text-center text-slate-500 dark:text-slate-400">
-                    No customers match your current filter.
-                  </td>
-                </tr>
-              ) : (
-                filteredCustomers.map((c) => {
-                  const meta = customerRowMetaMap.get(c.id)!;
-                  const {
-                    effective,
-                    live,
-                    telemetry,
-                    ponName,
-                    areaName,
-                    tjLabel,
-                    paid,
-                    paymentAgo,
-                    newConnDays,
-                  } = meta;
-                  const alertActive = isCustomerNotificationEnabled(activeScope, c);
-                  const isExpired = effective === 'Expired';
-                  const isExpiringSoon = effective === 'Expiring Soon';
-                  return (
-                    <tr
-                      key={c.id}
-                      className="hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]"
-                    >
-                      <td className="py-3 px-2.5 font-mono-num text-xs font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {c.custId}
-                      </td>
-                      <td className="py-3 px-2 whitespace-nowrap">
-                        {live.state === 'online' ? (
-                          <span
-                            aria-label="Online"
-                            title="Online on MikroTik"
-                            className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 dark:text-emerald-300"
-                          >
-                            <Wifi className="h-3.5 w-3.5 shrink-0" />
-                            Online
-                          </span>
-                        ) : live.state === 'offline' ? (
-                          <span
-                            aria-label="Offline"
-                            title="Offline on MikroTik"
-                            className="inline-flex items-center gap-1 text-xs font-bold text-rose-600 dark:text-rose-400"
-                          >
-                            <WifiOff className="h-3.5 w-3.5 shrink-0" />
-                            Offline
-                          </span>
-                        ) : (
-                          <span
-                            aria-label="Offline"
-                            title="MikroTik সিঙ্ক অপেক্ষমান"
-                            className="inline-flex items-center gap-1 text-xs font-semibold text-slate-500 dark:text-slate-400"
-                          >
-                            <WifiOff className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                            Offline
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3 px-2.5 max-w-[215px]">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <p className="font-bold text-[13px] text-slate-900 dark:text-white leading-snug">{c.name}</p>
-                          {newConnDays !== null && (
-                            <span
-                              title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন (${formatLongDate(c.newConnectionUntil || '')} পর্যন্ত)`}
-                              className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 whitespace-nowrap"
-                            >
-                              {NEW_CONNECTION_TAG_LABEL}
-                            </span>
-                          )}
-                        </div>
-                        {c.pppoeUsername && (
-                          <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5 truncate">
-                            {c.pppoeUsername}
-                          </p>
-                        )}
-                        {(ponName || areaName || tjLabel) && (
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                            {ponName && (
-                              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                                {ponName}
-                              </span>
-                            )}
-                            {ponName && areaName ? ' · ' : ''}
-                            {areaName}
-                            {(ponName || areaName) && tjLabel ? ' · ' : ''}
-                            {tjLabel && (
-                              <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
-                                {tjLabel}
-                              </span>
-                            )}
-                          </p>
-                        )}
-                        <CustomerTelemetryInline
-                          customer={c}
-                          mikrotikSessions={mikrotikSessions}
-                          oltOnus={oltOnus}
-                          sessionIndex={sessionIndex}
-                          precomputedTelemetry={telemetry}
-                        />
-                      </td>
-                      <td className="py-3 px-2 font-mono-num text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {c.mobile}
-                      </td>
-                      <td className="py-3 px-2 text-xs text-slate-700 dark:text-slate-300 max-w-[115px] leading-snug">
-                        {c.packageName}
-                      </td>
-                      <td className="py-3 px-2 text-right font-mono-num text-xs font-semibold text-slate-900 dark:text-white whitespace-nowrap">
-                        {formatTaka(c.netBill)}
-                      </td>
-                      <td
-                        className={`py-3 px-2 text-right font-mono-num text-xs font-bold whitespace-nowrap ${
-                          c.balance < 0
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : paid
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-slate-500 dark:text-slate-400'
-                        }`}
-                      >
-                        {c.balance < 0 ? (
-                          <span>Due -{formatTaka(Math.abs(c.balance))}</span>
-                        ) : paid ? (
-                          <span>{formatTaka(c.balance)} · Paid</span>
-                        ) : (
-                          <span>{formatTaka(c.balance)}</span>
-                        )}
-                      </td>
-                      <td className="py-3 px-2 text-xs text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                        {formatLongDate(c.expDate)}
-                      </td>
-                      <td className="py-3 px-2 whitespace-nowrap">
-                        <span
-                          className={`text-xs font-bold ${
-                            isExpired
-                              ? 'text-rose-600 dark:text-rose-400'
-                              : isExpiringSoon
-                                ? 'text-amber-700 dark:text-amber-400'
-                                : effective === 'Disabled'
-                                  ? 'text-slate-500'
-                                  : 'text-emerald-700 dark:text-emerald-400'
-                          }`}
-                        >
-                          {effective}
-                        </span>
-                        {paymentAgo && (
-                          <p
-                            title={`Payment Date: ${paymentAgo.dateFormatted}`}
-                            className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 mt-0.5"
-                          >
-                            {paymentAgo.bengali}
-                          </p>
-                        )}
-                      </td>
-                      <td className="py-3 px-2.5 whitespace-nowrap">
-                        <div className="flex items-center justify-end gap-1">
-                          {onToggleLinkDownAlert && (
-                            <button
-                              type="button"
-                              onClick={() => handleToggleSingleCustomerNotification(c)}
-                              aria-label={`Notification Alert ${c.name}`}
-                              title={
-                                activeScope === 'off'
-                                  ? 'গ্লোবাল অ্যালার্ট বন্ধ (উপর থেকে চালু করুন)'
-                                  : activeScope === 'specific'
-                                    ? alertActive
-                                      ? 'Link-Down Alert ON (ক্লিক করে বন্ধ করুন)'
-                                      : 'Link-Down Alert OFF (ক্লিক করে চালু করুন)'
-                                    : alertActive
-                                      ? 'নোটিফিকেশন ON (ক্লিক করে Mute করুন)'
-                                      : 'নোটিফিকেশন Muted (ক্লিক করে চালু করুন)'
-                              }
-                              className={`flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
-                                alertActive
-                                  ? 'border-amber-400 bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                                  : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                              }`}
-                            >
-                              {alertActive ? (
-                                <Bell className="h-3.5 w-3.5" />
-                              ) : (
-                                <BellOff className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                          )}
-                          <a
-                            href={`tel:${sanitizePhoneForTel(c.mobile)}`}
-                            aria-label={`Call ${c.name}`}
-                            className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          >
-                            <Phone className="h-3.5 w-3.5" />
-                          </a>
-                          <button
-                            type="button"
-                            onClick={() => handleWhatsApp(c)}
-                            aria-label={`WhatsApp ${c.name}`}
-                            className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25"
-                          >
-                            <MessageCircle className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(c)}
-                            aria-label={`Edit ${c.name}`}
-                            className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                          </button>
-                          {confirmDeleteId === c.id ? (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await onDeleteCustomer(c.id);
-                                setConfirmDeleteId(null);
-                              }}
-                              className="rounded-lg bg-rose-600 hover:bg-rose-700 px-2 py-1 text-[11px] font-bold text-white"
-                            >
-                              Confirm
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(c.id)}
-                              aria-label={`Delete ${c.name}`}
-                              className="flex h-7 w-7 items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       {/* Add / Edit Customer Modal */}

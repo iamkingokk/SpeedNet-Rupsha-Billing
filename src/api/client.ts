@@ -629,9 +629,12 @@ export const api = {
     ),
 
   deleteCustomer: (id: string) =>
-    apiFetch<{ ok: boolean }>(`/api/customers/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+    apiFetch<{ ok: boolean; networkDiagram?: NetworkDiagramConfig }>(
+      `/api/customers/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
 
   createPon: (payload: {
     name: string;
@@ -732,6 +735,7 @@ export const api = {
   assignCustomersToPon: (payload: {
     customerIds: string[];
     ponId: string;
+    unassign?: boolean;
     area?: string;
     tjNumber?: string;
     oltToTjMeters?: number;
@@ -740,10 +744,13 @@ export const api = {
     fiberCoreColor?: string | null;
     splitterPort?: number | null;
   }) =>
-    apiFetch<{ updatedCount: number; customers: Customer[] }>('/api/pon/assign-customers', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    apiFetch<{ updatedCount: number; customers: Customer[]; networkDiagram?: NetworkDiagramConfig }>(
+      '/api/pon/assign-customers',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
 
   saveDiagramConfig: (payload: Partial<NetworkDiagramConfig>) =>
     apiFetch<{ ok: boolean; networkDiagram: NetworkDiagramConfig }>('/api/diagram/config', {

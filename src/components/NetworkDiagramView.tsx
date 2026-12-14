@@ -26,6 +26,7 @@ import {
   Search,
   Server,
   Trash2,
+  UserMinus,
   UserPlus,
   Users,
   Wifi,
@@ -155,9 +156,11 @@ interface NetworkDiagramViewProps {
       isNewConnection?: boolean;
     }
   ) => Promise<void>;
+  onDeleteCustomer?: (id: string) => Promise<void>;
   onAssignCustomers?: (payload: {
     customerIds: string[];
     ponId: string;
+    unassign?: boolean;
     area?: string;
     tjNumber?: string;
     splitterPort?: number | null;
@@ -235,6 +238,7 @@ export function NetworkDiagramView({
   onUpdateTjBox,
   onDeleteTjBox,
   onUpdateCustomer,
+  onDeleteCustomer,
   onAssignCustomers,
   onOpenPonView,
   onOpenWhatsApp,
@@ -327,6 +331,10 @@ export function NetworkDiagramView({
   const [editLinkDownSms, setEditLinkDownSms] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  const [removingFromPon, setRemovingFromPon] = useState(false);
+  const [confirmDeleteCustomerId, setConfirmDeleteCustomerId] = useState<string | null>(null);
+  const [deletingCustomer, setDeletingCustomer] = useState(false);
+  const [deleteCustomerError, setDeleteCustomerError] = useState<string | null>(null);
 
   // Add PON modal state
   const [ponModalOpen, setPonModalOpen] = useState(false);
@@ -818,6 +826,8 @@ export function NetworkDiagramView({
     setSelectedNodeId(node.id);
     setConfirmDeleteTjId(null);
     setDeleteTjError(null);
+    setConfirmDeleteCustomerId(null);
+    setDeleteCustomerError(null);
     setOnuEditOpen(false);
     setOltEditOpen(false);
     setPonEditOpen(false);
@@ -845,7 +855,7 @@ export function NetworkDiagramView({
     }
     if (node.kind === 'onu' && node.onuData) {
       const o = node.onuData;
-      setEditPonId(o.ponId || pons[0]?.id || '');
+      setEditPonId(o.ponId || '');
       setEditArea(o.area || '');
       setEditTjNumber(o.tjLabel || '');
       setEditSplitterPort(
@@ -1054,9 +1064,10 @@ export function NetworkDiagramView({
   async function handleSaveCustomerFiber(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedNode || selectedNode.kind !== 'onu' || !selectedNode.onuData?.customer) return;
-    if (!onUpdateCustomer) return;
+    if (!onUpdateCustomer && !onAssignCustomers) return;
 
     const c = selectedNode.onuData.customer;
+    const isUnassigning = !editPonId.trim();
     const parsedPower = editManualPowerDbm.trim() ? Number(editManualPowerDbm.trim()) : null;
     const validPower =
       parsedPower !== null && Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 20
@@ -1071,30 +1082,110 @@ export function NetworkDiagramView({
     setEditSaving(true);
     setEditError(null);
     try {
-      await onUpdateCustomer(c.id, {
-        custId: c.custId,
-        name: c.name,
-        mobile: c.mobile,
-        packageName: c.packageName,
-        netBill: c.netBill,
-        balance: c.balance,
-        expDate: c.expDate,
-        status: c.status,
-        ponId: editPonId || '',
-        area: editArea.trim() || '',
-        tjNumber: formatTjLabel(editTjNumber) || '',
-        splitterPort: validPort,
-        pppoeUsername: c.pppoeUsername,
-        onuMac: c.onuMac,
-        manualPowerDbm: validPower,
-        fiberCoreColor: editFiberCoreColor.trim() || null,
-        linkDownSmsEnabled: editLinkDownSms,
-      });
+      if (onUpdateCustomer) {
+        await onUpdateCustomer(c.id, {
+          custId: c.custId,
+          name: c.name,
+          mobile: c.mobile,
+          packageName: c.packageName,
+          netBill: c.netBill,
+          balance: c.balance,
+          expDate: c.expDate,
+          status: c.status,
+          ponId: isUnassigning ? '' : editPonId.trim(),
+          area: isUnassigning ? '' : editArea.trim() || '',
+          tjNumber: isUnassigning ? '' : formatTjLabel(editTjNumber) || '',
+          splitterPort: isUnassigning ? null : validPort,
+          pppoeUsername: c.pppoeUsername,
+          onuMac: c.onuMac,
+          manualPowerDbm: validPower,
+          fiberCoreColor: editFiberCoreColor.trim() || null,
+          linkDownSmsEnabled: editLinkDownSms,
+        });
+      } else if (onAssignCustomers) {
+        await onAssignCustomers({
+          customerIds: [c.id],
+          ponId: isUnassigning ? '' : editPonId.trim(),
+          unassign: isUnassigning,
+          area: isUnassigning ? '' : editArea.trim() || '',
+          tjNumber: isUnassigning ? '' : formatTjLabel(editTjNumber) || '',
+          splitterPort: isUnassigning ? null : validPort,
+          manualPowerDbm: validPower,
+          fiberCoreColor: editFiberCoreColor.trim() || null,
+        });
+      }
       setOnuEditOpen(false);
+      if (isUnassigning) {
+        setSelectedNodeId(null);
+      }
     } catch (err) {
       setEditError(err instanceof Error ? err.message : 'Failed to update customer fiber details.');
     } finally {
       setEditSaving(false);
+    }
+  }
+
+  async function handleRemoveCustomerFromPon(customer: Customer) {
+    if (!onAssignCustomers && !onUpdateCustomer) return;
+    setRemovingFromPon(true);
+    setDeleteCustomerError(null);
+    setEditError(null);
+    try {
+      if (onAssignCustomers) {
+        await onAssignCustomers({
+          customerIds: [customer.id],
+          ponId: '',
+          unassign: true,
+          area: '',
+          tjNumber: '',
+          splitterPort: null,
+        });
+      } else if (onUpdateCustomer) {
+        await onUpdateCustomer(customer.id, {
+          custId: customer.custId,
+          name: customer.name,
+          mobile: customer.mobile,
+          packageName: customer.packageName,
+          netBill: customer.netBill,
+          balance: customer.balance,
+          expDate: customer.expDate,
+          status: customer.status,
+          ponId: '',
+          area: '',
+          tjNumber: '',
+          splitterPort: null,
+          pppoeUsername: customer.pppoeUsername,
+          onuMac: customer.onuMac,
+          manualPowerDbm: customer.manualPowerDbm ?? null,
+          fiberCoreColor: customer.fiberCoreColor || null,
+          linkDownSmsEnabled: customer.linkDownSmsEnabled,
+        });
+      }
+      setOnuEditOpen(false);
+      setConfirmDeleteCustomerId(null);
+      setSelectedNodeId(null);
+    } catch (err) {
+      setDeleteCustomerError(
+        err instanceof Error ? err.message : 'Failed to remove user from PON.'
+      );
+    } finally {
+      setRemovingFromPon(false);
+    }
+  }
+
+  async function handleConfirmDeleteCustomer(customerId: string) {
+    if (!onDeleteCustomer) return;
+    setDeletingCustomer(true);
+    setDeleteCustomerError(null);
+    try {
+      await onDeleteCustomer(customerId);
+      setConfirmDeleteCustomerId(null);
+      setOnuEditOpen(false);
+      setSelectedNodeId(null);
+    } catch (err) {
+      setDeleteCustomerError(err instanceof Error ? err.message : 'Failed to delete customer.');
+    } finally {
+      setDeletingCustomer(false);
     }
   }
 
@@ -1199,9 +1290,9 @@ export function NetworkDiagramView({
       await onAssignCustomers({
         customerIds: Array.from(assignSelectedIds),
         ponId: assignPonId,
-        ...(assignAreaName.trim() ? { area: assignAreaName.trim() } : {}),
+        area: assignAreaName.trim(),
         tjNumber: assignTjName.trim() ? formatTjLabel(assignTjName) || assignTjName.trim() : '',
-        ...(validAssignPort !== undefined ? { splitterPort: validAssignPort } : {}),
+        splitterPort: validAssignPort !== undefined ? validAssignPort : null,
         ...(validPower !== undefined ? { manualPowerDbm: validPower } : {}),
         ...(assignCoreColor.trim() ? { fiberCoreColor: assignCoreColor.trim() } : {}),
       });
@@ -3062,6 +3153,17 @@ export function NetworkDiagramView({
                           Open →
                         </span>
                       </button>
+                      {(onAssignCustomers || onUpdateCustomer) && (
+                        <button
+                          type="button"
+                          disabled={removingFromPon}
+                          onClick={() => void handleRemoveCustomerFromPon(pd.customer!)}
+                          className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 disabled:opacity-60"
+                        >
+                          <UserMinus className="h-3.5 w-3.5" />
+                          {removingFromPon ? 'Removing...' : 'Remove User from PON'}
+                        </button>
+                      )}
                     </div>
                   ) : (
                     <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3 text-[11px] text-slate-600 dark:text-slate-300">
@@ -3347,44 +3449,91 @@ export function NetworkDiagramView({
                   </div>
                 )}
 
-                {/* Edit Customer PON / TJ / Area / Manual Power / Fiber Core Color */}
-                {selectedNode.onuData.customer && onUpdateCustomer && (
-                  <div className="pt-1">
-                    {!onuEditOpen ? (
-                      <button
-                        type="button"
-                        onClick={() => setOnuEditOpen(true)}
-                        className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-3 py-2 text-xs font-bold"
-                      >
-                        <Edit3 className="h-3.5 w-3.5" />
-                        Edit Fiber / Power / Core / Location
-                      </button>
-                    ) : (
-                      <form
-                        onSubmit={handleSaveCustomerFiber}
-                        className="rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 p-3 space-y-2.5"
-                      >
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
-                              PON Group
-                            </label>
-                            <select
-                              value={editPonId}
-                              onChange={(e) => {
-                                setEditPonId(e.target.value);
-                                setEditTjNumber('');
-                              }}
-                              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-semibold"
-                            >
-                              <option value="">-- Select PON --</option>
-                              {pons.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {p.name}
-                                </option>
-                              ))}
-                            </select>
+                {/* Move / Remove from PON / Edit Fiber / Delete Customer */}
+                {selectedNode.onuData.customer &&
+                  (onUpdateCustomer || onAssignCustomers || onDeleteCustomer) && (() => {
+                    const inspCust = selectedNode.onuData!.customer!;
+                    const hasPonTag = Boolean(
+                      selectedNode.onuData!.ponId ||
+                        inspCust.ponId ||
+                        selectedNode.onuData!.tjLabel ||
+                        inspCust.tjNumber ||
+                        selectedNode.onuData!.area ||
+                        inspCust.area
+                    );
+                    return (
+                      <div className="pt-1 space-y-2">
+                        {!onuEditOpen ? (
+                          <div className="flex flex-wrap gap-2">
+                            {(onUpdateCustomer || onAssignCustomers) && (
+                              <button
+                                type="button"
+                                onClick={() => setOnuEditOpen(true)}
+                                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-3 py-2 text-xs font-bold"
+                              >
+                                <Edit3 className="h-3.5 w-3.5" />
+                                Move / Edit PON &amp; Fiber
+                              </button>
+                            )}
+                            {(onAssignCustomers || onUpdateCustomer) && hasPonTag && (
+                              <button
+                                type="button"
+                                disabled={removingFromPon || deletingCustomer}
+                                onClick={() => void handleRemoveCustomerFromPon(inspCust)}
+                                className="inline-flex items-center justify-center gap-1 rounded-xl border border-amber-300 dark:border-amber-700 px-2.5 py-2 text-xs font-bold text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 disabled:opacity-60"
+                              >
+                                <UserMinus className="h-3.5 w-3.5" />
+                                {removingFromPon ? '...' : 'Remove from PON'}
+                              </button>
+                            )}
+                            {onDeleteCustomer && (
+                              <button
+                                type="button"
+                                disabled={deletingCustomer || removingFromPon}
+                                onClick={() => {
+                                  setDeleteCustomerError(null);
+                                  setConfirmDeleteCustomerId((prev) =>
+                                    prev === inspCust.id ? null : inspCust.id
+                                  );
+                                }}
+                                aria-label={`Delete ${inspCust.name}`}
+                                title={`Delete ${inspCust.name}`}
+                                className="inline-flex items-center justify-center gap-1 rounded-xl border border-rose-300 dark:border-rose-700 px-2.5 py-2 text-xs font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-60"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                Delete
+                              </button>
+                            )}
                           </div>
+                        ) : (
+                          <form
+                            onSubmit={handleSaveCustomerFiber}
+                            className="rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 p-3 space-y-2.5"
+                          >
+                            <div className="grid grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                                  PON Group
+                                </label>
+                                <select
+                                  aria-label="Move customer PON"
+                                  value={editPonId}
+                                  onChange={(e) => {
+                                    setEditPonId(e.target.value);
+                                    setEditTjNumber('');
+                                    setEditArea('');
+                                    setEditSplitterPort('');
+                                  }}
+                                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-semibold"
+                                >
+                                  <option value="">Unassigned (Remove from PON)</option>
+                                  {pons.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
                           <div>
                             <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
                               TJ Box
@@ -3530,8 +3679,41 @@ export function NetworkDiagramView({
                         </div>
                       </form>
                     )}
+
+                    {deleteCustomerError && (
+                      <p className="text-[11px] font-bold text-rose-600 dark:text-rose-400">
+                        {deleteCustomerError}
+                      </p>
+                    )}
+
+                    {confirmDeleteCustomerId === inspCust.id && onDeleteCustomer && (
+                      <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 space-y-2 text-xs">
+                        <p className="font-bold text-rose-700 dark:text-rose-300">
+                          Permanently delete {inspCust.name} ({inspCust.custId})?
+                        </p>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            disabled={deletingCustomer}
+                            onClick={() => setConfirmDeleteCustomerId(null)}
+                            className="flex-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 py-1.5 text-xs font-bold text-slate-700 dark:text-slate-200"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingCustomer}
+                            onClick={() => void handleConfirmDeleteCustomer(inspCust.id)}
+                            className="flex-1 rounded-lg bg-rose-600 hover:bg-rose-700 py-1.5 text-xs font-bold text-white disabled:opacity-60"
+                          >
+                            {deletingCustomer ? 'Deleting...' : 'Confirm Delete'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                )}
+                );
+                })()}
               </div>
             )}
           </aside>

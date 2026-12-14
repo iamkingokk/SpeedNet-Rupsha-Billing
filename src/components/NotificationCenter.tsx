@@ -293,12 +293,13 @@ export function NotificationCenter({
     [customers, mikrotikSessions, oltOnus, prefs.highLossThresholdDbm, prefs.includeWeakDb]
   );
 
-  const sortedCustomerChoices = useMemo(
-    () => [...customers].sort((a, b) => a.name.localeCompare(b.name)).slice(0, 200),
-    [customers]
-  );
+  const sortedCustomerChoices = useMemo(() => {
+    if (!open || !isAdmin || activeTab !== 'broadcast') return [];
+    return [...customers].sort((a, b) => a.name.localeCompare(b.name)).slice(0, 200);
+  }, [activeTab, customers, isAdmin, open]);
 
   const specificAlertCustomers = useMemo(() => {
+    if (!open || !isAdmin || !showAutoSettings) return [];
     const q = smsCustSearch.trim().toLowerCase();
     const scope = autoPushConfig.linkDownScope || 'all';
     const list = customers.filter((c) => {
@@ -317,12 +318,13 @@ export function NotificationCenter({
           Number(isCustomerNotificationEnabled(scope, a))
       )
       .slice(0, 60);
-  }, [autoPushConfig.linkDownScope, customers, smsCustSearch]);
+  }, [autoPushConfig.linkDownScope, customers, isAdmin, open, showAutoSettings, smsCustSearch]);
 
   const smsAlertEnabledCount = useMemo(() => {
+    if (!open || !isAdmin || !showAutoSettings) return 0;
     const scope = autoPushConfig.linkDownScope || 'all';
     return customers.filter((c) => isCustomerNotificationEnabled(scope, c)).length;
-  }, [autoPushConfig.linkDownScope, customers]);
+  }, [autoPushConfig.linkDownScope, customers, isAdmin, open, showAutoSettings]);
 
   const isOsActive = prefs.enabled && permission === 'granted';
 
@@ -477,29 +479,39 @@ export function NotificationCenter({
     }
   }
 
+  function applyLocalPrefsForAutoPush(patch: Partial<AutoPushConfig>) {
+    onUpdatePrefs({
+      ...prefs,
+      ...(patch.notifyConnectionDown !== undefined
+        ? { notifyConnectionDown: patch.notifyConnectionDown }
+        : {}),
+      ...(patch.linkDownScope !== undefined ? { linkDownScope: patch.linkDownScope } : {}),
+      ...(patch.offlineNotifyDelaySec !== undefined
+        ? { offlineNotifyDelaySec: clampOfflineNotifyDelaySec(patch.offlineNotifyDelaySec) }
+        : {}),
+      ...(patch.notifyConnectionOnline !== undefined
+        ? { notifyConnectionOnline: patch.notifyConnectionOnline }
+        : {}),
+      ...(patch.notifyHighDb !== undefined ? { notifyHighDb: patch.notifyHighDb } : {}),
+      ...(patch.includeWeakDb !== undefined ? { includeWeakDb: patch.includeWeakDb } : {}),
+      ...(patch.highLossThresholdDbm !== undefined
+        ? { highLossThresholdDbm: patch.highLossThresholdDbm }
+        : {}),
+    });
+  }
+
+  function handleToggleAutoPushPatch(patch: Partial<AutoPushConfig>) {
+    applyLocalPrefsForAutoPush(patch);
+    void onUpdateAutoPushConfig(patch).catch((err) => {
+      setStatusMsg(err instanceof Error ? err.message : 'Auto-push সেটিংস সেভ করা যায়নি।');
+    });
+  }
+
   async function handleUpdateServerAutoPush(patch: Partial<AutoPushConfig>) {
     setAutoPushSaving(true);
     try {
+      applyLocalPrefsForAutoPush(patch);
       await onUpdateAutoPushConfig(patch);
-      // Mirror relevant local prefs too so local OS alerts match
-      onUpdatePrefs({
-        ...prefs,
-        ...(patch.notifyConnectionDown !== undefined
-          ? { notifyConnectionDown: patch.notifyConnectionDown }
-          : {}),
-        ...(patch.linkDownScope !== undefined ? { linkDownScope: patch.linkDownScope } : {}),
-        ...(patch.offlineNotifyDelaySec !== undefined
-          ? { offlineNotifyDelaySec: clampOfflineNotifyDelaySec(patch.offlineNotifyDelaySec) }
-          : {}),
-        ...(patch.notifyConnectionOnline !== undefined
-          ? { notifyConnectionOnline: patch.notifyConnectionOnline }
-          : {}),
-        ...(patch.notifyHighDb !== undefined ? { notifyHighDb: patch.notifyHighDb } : {}),
-        ...(patch.includeWeakDb !== undefined ? { includeWeakDb: patch.includeWeakDb } : {}),
-        ...(patch.highLossThresholdDbm !== undefined
-          ? { highLossThresholdDbm: patch.highLossThresholdDbm }
-          : {}),
-      });
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Auto-push সেটিংস সেভ করা যায়নি।');
     } finally {
@@ -1117,10 +1129,9 @@ export function NotificationCenter({
                                 <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer">
                                   <input
                                     type="checkbox"
-                                    disabled={autoPushSaving}
                                     checked={autoPushConfig.enabled}
                                     onChange={(e) =>
-                                      void handleUpdateServerAutoPush({ enabled: e.target.checked })
+                                      handleToggleAutoPushPatch({ enabled: e.target.checked })
                                     }
                                     className="h-4 w-4 accent-emerald-600 rounded"
                                   />
@@ -1150,9 +1161,8 @@ export function NotificationCenter({
                                     <button
                                       key={opt.id}
                                       type="button"
-                                      disabled={autoPushSaving}
                                       onClick={() =>
-                                        void handleUpdateServerAutoPush({
+                                        handleToggleAutoPushPatch({
                                           linkDownScope: opt.id,
                                           notifyConnectionDown: opt.id !== 'off',
                                         })
@@ -1204,9 +1214,8 @@ export function NotificationCenter({
                                         <button
                                           key={opt.sec}
                                           type="button"
-                                          disabled={autoPushSaving}
                                           onClick={() =>
-                                            void handleUpdateServerAutoPush({
+                                            handleToggleAutoPushPatch({
                                               offlineNotifyDelaySec: opt.sec,
                                             })
                                           }
@@ -1300,10 +1309,9 @@ export function NotificationCenter({
                                     <label className="inline-flex items-center gap-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/70 px-2.5 py-1.5 text-[10.5px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
                                       <input
                                         type="checkbox"
-                                        disabled={autoPushSaving}
                                         checked={Boolean(autoPushConfig.smsRelayDiscord)}
                                         onChange={(e) =>
-                                          void handleUpdateServerAutoPush({
+                                          handleToggleAutoPushPatch({
                                             smsRelayDiscord: e.target.checked,
                                           })
                                         }
@@ -1349,10 +1357,10 @@ export function NotificationCenter({
                                   </span>
                                   <input
                                     type="checkbox"
-                                    disabled={autoPushSaving || !autoPushConfig.enabled}
+                                    disabled={!autoPushConfig.enabled}
                                     checked={autoPushConfig.notifyConnectionDown}
                                     onChange={(e) =>
-                                      void handleUpdateServerAutoPush({
+                                      handleToggleAutoPushPatch({
                                         notifyConnectionDown: e.target.checked,
                                         linkDownScope: e.target.checked
                                           ? autoPushConfig.linkDownScope === 'off'
@@ -1372,10 +1380,10 @@ export function NotificationCenter({
                                   </span>
                                   <input
                                     type="checkbox"
-                                    disabled={autoPushSaving || !autoPushConfig.enabled}
+                                    disabled={!autoPushConfig.enabled}
                                     checked={autoPushConfig.notifyConnectionOnline}
                                     onChange={(e) =>
-                                      void handleUpdateServerAutoPush({
+                                      handleToggleAutoPushPatch({
                                         notifyConnectionOnline: e.target.checked,
                                       })
                                     }
@@ -1799,9 +1807,8 @@ export function NotificationCenter({
                                 <button
                                   key={opt.id}
                                   type="button"
-                                  disabled={autoPushSaving}
                                   onClick={() =>
-                                    void handleUpdateServerAutoPush({
+                                    handleToggleAutoPushPatch({
                                       linkDownScope: opt.id,
                                       notifyConnectionDown: opt.id !== 'off',
                                     })

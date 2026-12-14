@@ -10,6 +10,7 @@ import {
   Plus,
   Search,
   Trash2,
+  UserMinus,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -111,11 +112,14 @@ interface PonViewProps {
   onAssignCustomers: (payload: {
     customerIds: string[];
     ponId: string;
+    unassign?: boolean;
     area?: string;
     tjNumber?: string;
+    splitterPort?: number | null;
     oltToTjMeters?: number;
     tjDistanceMeters?: number;
   }) => Promise<void>;
+  onDeleteCustomer?: (id: string) => Promise<void>;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
 }
 
@@ -137,6 +141,7 @@ export function PonView({
   onDeleteTjBox,
   onOpenDiagram,
   onAssignCustomers,
+  onDeleteCustomer,
   onOpenWhatsApp,
 }: PonViewProps) {
   const [selectedPonId, setSelectedPonId] = useState<PonSelection>('all');
@@ -148,6 +153,9 @@ export function PonView({
   const [confirmDeletePonId, setConfirmDeletePonId] = useState<string | null>(null);
   const [confirmDeleteAreaId, setConfirmDeleteAreaId] = useState<string | null>(null);
   const [confirmDeleteTjId, setConfirmDeleteTjId] = useState<string | null>(null);
+  const [confirmDeleteCustomerId, setConfirmDeleteCustomerId] = useState<string | null>(null);
+  const [deletingCustomerId, setDeletingCustomerId] = useState<string | null>(null);
+  const [removingPonCustomerId, setRemovingPonCustomerId] = useState<string | null>(null);
 
   // Create/Edit PON Modal
   const [ponModalOpen, setPonModalOpen] = useState(false);
@@ -189,6 +197,7 @@ export function PonView({
   const [assignPonId, setAssignPonId] = useState('');
   const [assignAreaName, setAssignAreaName] = useState('');
   const [assignTjNumber, setAssignTjNumber] = useState('');
+  const [assignSplitterPort, setAssignSplitterPort] = useState('');
   const [assignCustomTjMode, setAssignCustomTjMode] = useState(false);
   const [assignOltToTj, setAssignOltToTj] = useState('');
   const [assignTjDistance, setAssignTjDistance] = useState('');
@@ -625,6 +634,13 @@ export function PonView({
     setAssignPonId(defaultPon);
     setAssignAreaName(nextArea);
     setAssignTjNumber(matchedSavedTj ? matchedSavedTj.name : presetTj);
+    setAssignSplitterPort(
+      singleCustomer?.splitterPort !== undefined &&
+        singleCustomer?.splitterPort !== null &&
+        Number.isInteger(singleCustomer.splitterPort)
+        ? String(singleCustomer.splitterPort)
+        : ''
+    );
     setAssignCustomTjMode(
       Boolean(presetTj) && ponTjs.length > 0 && !matchedSavedTj
     );
@@ -667,32 +683,99 @@ export function PonView({
       setAssignError('Select at least one customer.');
       return;
     }
+    const isUnassign = !assignPonId.trim();
     const isSingle = assignSelectedIds.size === 1;
     const trimmedTj = assignTjNumber.trim();
-    const shouldIncludeTj = isSingle || Boolean(trimmedTj) || assignClearTj;
+    const shouldIncludeTj = isUnassign || isSingle || Boolean(trimmedTj) || assignClearTj;
     const trimmedOltToTj = assignOltToTj.trim();
     const parsedOltToTj = trimmedOltToTj ? Number(trimmedOltToTj) : Number.NaN;
     const trimmedTjDist = assignTjDistance.trim();
     const parsedTjDist = trimmedTjDist ? Number(trimmedTjDist) : Number.NaN;
+    const parsedPort = assignSplitterPort.trim() ? Number(assignSplitterPort.trim()) : Number.NaN;
+    const validPort =
+      Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 32 ? parsedPort : null;
     setAssignSaving(true);
     try {
-      await onAssignCustomers({
-        customerIds: Array.from(assignSelectedIds),
-        ponId: assignPonId,
-        area: assignAreaName.trim(),
-        ...(shouldIncludeTj ? { tjNumber: assignClearTj ? '' : trimmedTj } : {}),
-        ...(Number.isFinite(parsedOltToTj) && parsedOltToTj >= 0
-          ? { oltToTjMeters: Math.round(parsedOltToTj) }
-          : {}),
-        ...(Number.isFinite(parsedTjDist) && parsedTjDist >= 0
-          ? { tjDistanceMeters: Math.round(parsedTjDist) }
-          : {}),
-      });
+      if (isUnassign) {
+        await onAssignCustomers({
+          customerIds: Array.from(assignSelectedIds),
+          ponId: '',
+          unassign: true,
+          area: '',
+          tjNumber: '',
+          splitterPort: null,
+        });
+      } else {
+        await onAssignCustomers({
+          customerIds: Array.from(assignSelectedIds),
+          ponId: assignPonId,
+          area: assignAreaName.trim(),
+          ...(shouldIncludeTj ? { tjNumber: assignClearTj ? '' : trimmedTj } : {}),
+          splitterPort: assignClearTj ? null : validPort,
+          ...(Number.isFinite(parsedOltToTj) && parsedOltToTj >= 0
+            ? { oltToTjMeters: Math.round(parsedOltToTj) }
+            : {}),
+          ...(Number.isFinite(parsedTjDist) && parsedTjDist >= 0
+            ? { tjDistanceMeters: Math.round(parsedTjDist) }
+            : {}),
+        });
+      }
       setAssignModalOpen(false);
     } catch (err) {
       setAssignError(err instanceof Error ? err.message : 'Failed to assign customers.');
     } finally {
       setAssignSaving(false);
+    }
+  }
+
+  async function handleRemoveSelectedFromPon() {
+    setAssignError(null);
+    if (assignSelectedIds.size === 0) {
+      setAssignError('Select at least one customer.');
+      return;
+    }
+    setAssignSaving(true);
+    try {
+      await onAssignCustomers({
+        customerIds: Array.from(assignSelectedIds),
+        ponId: '',
+        unassign: true,
+        area: '',
+        tjNumber: '',
+        splitterPort: null,
+      });
+      setAssignModalOpen(false);
+    } catch (err) {
+      setAssignError(err instanceof Error ? err.message : 'Failed to remove customers from PON.');
+    } finally {
+      setAssignSaving(false);
+    }
+  }
+
+  async function handleRemoveCustomerFromPon(customerId: string) {
+    setRemovingPonCustomerId(customerId);
+    try {
+      await onAssignCustomers({
+        customerIds: [customerId],
+        ponId: '',
+        unassign: true,
+        area: '',
+        tjNumber: '',
+        splitterPort: null,
+      });
+    } finally {
+      setRemovingPonCustomerId((prev) => (prev === customerId ? null : prev));
+    }
+  }
+
+  async function handleConfirmDeleteCustomer(customerId: string) {
+    if (!onDeleteCustomer) return;
+    setDeletingCustomerId(customerId);
+    try {
+      await onDeleteCustomer(customerId);
+      setConfirmDeleteCustomerId(null);
+    } finally {
+      setDeletingCustomerId((prev) => (prev === customerId ? null : prev));
     }
   }
 
@@ -1636,7 +1719,7 @@ export function PonView({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <a
                       href={`tel:${sanitizePhoneForTel(c.mobile)}`}
                       aria-label={`Call ${c.name}`}
@@ -1662,6 +1745,41 @@ export function PonView({
                     >
                       Tag / Move
                     </button>
+                    {Boolean(ponName || areaName || tjLabel || c.ponId || c.area || c.tjNumber) && (
+                      <button
+                        type="button"
+                        disabled={removingPonCustomerId === c.id}
+                        onClick={() => void handleRemoveCustomerFromPon(c.id)}
+                        aria-label={`Remove ${c.name} from PON`}
+                        title="Remove from PON"
+                        className="inline-flex items-center justify-center gap-1 rounded-xl border border-amber-300 dark:border-amber-700 px-2.5 py-2 text-xs font-bold text-amber-700 dark:text-amber-300 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <UserMinus className="h-3.5 w-3.5" />
+                        {removingPonCustomerId === c.id ? '...' : 'Remove'}
+                      </button>
+                    )}
+                    {onDeleteCustomer &&
+                      (confirmDeleteCustomerId === c.id ? (
+                        <button
+                          type="button"
+                          disabled={deletingCustomerId === c.id}
+                          onClick={() => void handleConfirmDeleteCustomer(c.id)}
+                          aria-label={`Confirm delete ${c.name}`}
+                          className="rounded-xl bg-rose-600 hover:bg-rose-700 px-2.5 py-2 text-xs font-bold text-white shrink-0 disabled:opacity-60"
+                        >
+                          {deletingCustomerId === c.id ? '...' : 'Confirm'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteCustomerId(c.id)}
+                          aria-label={`Delete ${c.name}`}
+                          title={`Delete ${c.name}`}
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      ))}
                   </div>
                 </div>
               );
@@ -1790,6 +1908,41 @@ export function PonView({
                           >
                             Tag / Move
                           </button>
+                          {Boolean(ponName || areaName || tjLabel || c.ponId || c.area || c.tjNumber) && (
+                            <button
+                              type="button"
+                              disabled={removingPonCustomerId === c.id}
+                              onClick={() => void handleRemoveCustomerFromPon(c.id)}
+                              aria-label={`Remove ${c.name} from PON`}
+                              title="Remove from PON"
+                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-200 dark:border-amber-800/70 px-2 text-xs font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <UserMinus className="h-3.5 w-3.5" />
+                              {removingPonCustomerId === c.id ? '...' : 'Remove'}
+                            </button>
+                          )}
+                          {onDeleteCustomer &&
+                            (confirmDeleteCustomerId === c.id ? (
+                              <button
+                                type="button"
+                                disabled={deletingCustomerId === c.id}
+                                onClick={() => void handleConfirmDeleteCustomer(c.id)}
+                                aria-label={`Confirm delete ${c.name}`}
+                                className="rounded-lg bg-rose-600 hover:bg-rose-700 px-2 py-1 text-[11px] font-bold text-white disabled:opacity-60"
+                              >
+                                {deletingCustomerId === c.id ? '...' : 'Confirm'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteCustomerId(c.id)}
+                                aria-label={`Delete ${c.name}`}
+                                title={`Delete ${c.name}`}
+                                className="flex h-8 w-8 items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            ))}
                         </div>
                       </td>
                     </tr>
@@ -2432,12 +2585,13 @@ export function PonView({
                       setAssignAreaName('');
                       setAssignCustomAreaMode(false);
                       setAssignTjNumber('');
+                      setAssignSplitterPort('');
                       setAssignCustomTjMode(false);
                       setAssignOltToTj('');
                     }}
                     className="glass-input w-full rounded-xl px-3 py-2 text-sm"
                   >
-                    <option value="">Unassigned (No PON)</option>
+                    <option value="">Unassigned (Remove from PON)</option>
                     {pons.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}
@@ -2627,6 +2781,45 @@ export function PonView({
                     return null;
                   })()}
                 </div>
+
+                {(() => {
+                  const matchedTj = assignModalTjs.find(
+                    (t) =>
+                      t.name.toLowerCase() ===
+                      (formatTjLabel(assignTjNumber) || assignTjNumber).trim().toLowerCase()
+                  );
+                  const matchedPon = pons.find((p) => p.id === assignPonId);
+                  const ratio =
+                    matchedTj?.splitterRatio ||
+                    (!assignTjNumber.trim() ? matchedPon?.splitterRatio : undefined);
+                  const portCount = parseSplitterPortCount(ratio) || 0;
+                  if (!assignPonId || (portCount <= 0 && !assignSplitterPort)) return null;
+                  const maxPorts = Math.max(portCount, Number(assignSplitterPort) || 0);
+                  return (
+                    <div>
+                      <label
+                        htmlFor="assign-splitter-port-select"
+                        className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        Splitter Port ({ratio || 'Port'})
+                      </label>
+                      <select
+                        id="assign-splitter-port-select"
+                        value={assignSplitterPort}
+                        disabled={assignClearTj}
+                        onChange={(e) => setAssignSplitterPort(e.target.value)}
+                        className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num disabled:opacity-50"
+                      >
+                        <option value="">Auto Next Free Port</option>
+                        {Array.from({ length: maxPorts }, (_, idx) => idx + 1).map((pNum) => (
+                          <option key={pNum} value={String(pNum)}>
+                            Port {pNum}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="space-y-2">
@@ -2723,23 +2916,40 @@ export function PonView({
                 </p>
               )}
 
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setAssignModalOpen(false)}
-                  className="rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-300"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={assignSaving}
-                  className="rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-5 py-2 text-sm font-bold text-white"
-                >
-                  {assignSaving
-                    ? 'Assigning...'
-                    : `Assign (${assignSelectedIds.size})`}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                {assignSelectedIds.size > 0 ? (
+                  <button
+                    type="button"
+                    disabled={assignSaving}
+                    onClick={() => void handleRemoveSelectedFromPon()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 dark:border-amber-700 px-3 py-2 text-xs font-bold text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 disabled:opacity-60"
+                  >
+                    <UserMinus className="h-3.5 w-3.5" />
+                    Remove from PON
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAssignModalOpen(false)}
+                    className="rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-300"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={assignSaving}
+                    className="rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-5 py-2 text-sm font-bold text-white"
+                  >
+                    {assignSaving
+                      ? 'Saving...'
+                      : !assignPonId.trim()
+                        ? `Unassign (${assignSelectedIds.size})`
+                        : `Assign (${assignSelectedIds.size})`}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

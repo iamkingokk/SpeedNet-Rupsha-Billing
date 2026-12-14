@@ -538,8 +538,21 @@ export default function App() {
 
   const handleUpdateCustomer = useCallback(
     async (id: string, payload: Parameters<typeof api.updateCustomer>[1]) => {
+      const prevCust = latestCustomersRef.current.find((c) => c.id === id);
       const res = await api.updateCustomer(id, payload);
       setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
+      if (
+        prevCust &&
+        (prevCust.ponId !== res.customer.ponId || prevCust.tjNumber !== res.customer.tjNumber)
+      ) {
+        const key = `cust::${res.customer.id}`;
+        setNetworkDiagram((prev) => {
+          if (!prev.positions?.[key]) return prev;
+          const nextPositions = { ...prev.positions };
+          delete nextPositions[key];
+          return { ...prev, positions: nextPositions };
+        });
+      }
       showToast(`Customer ${res.customer.name} updated.`);
     },
     [showToast]
@@ -600,34 +613,92 @@ export default function App() {
     [showToast]
   );
 
+  const autoPushConfigRef = useRef(autoPushConfig);
+  autoPushConfigRef.current = autoPushConfig;
+  const autoPushSeqRef = useRef(0);
+
   const handleUpdateAutoPushConfig = useCallback(
     async (patch: Partial<AutoPushConfig>) => {
-      const res = await api.updateAutoPushConfig(patch);
-      setAutoPushConfig(res.autoPushConfig);
+      const seq = ++autoPushSeqRef.current;
+      const previous = autoPushConfigRef.current;
+      const optimistic: AutoPushConfig = {
+        ...previous,
+        ...patch,
+        ...(patch.offlineNotifyDelaySec !== undefined
+          ? { offlineNotifyDelaySec: clampOfflineNotifyDelaySec(patch.offlineNotifyDelaySec) }
+          : {}),
+      };
+
+      setAutoPushConfig(optimistic);
       handleUpdateNotifPrefs({
         ...notifPrefsRef.current,
-        ...(res.autoPushConfig.notifyConnectionDown !== undefined
-          ? { notifyConnectionDown: res.autoPushConfig.notifyConnectionDown }
+        ...(optimistic.notifyConnectionDown !== undefined
+          ? { notifyConnectionDown: optimistic.notifyConnectionDown }
           : {}),
-        ...(res.autoPushConfig.notifyConnectionOnline !== undefined
-          ? { notifyConnectionOnline: res.autoPushConfig.notifyConnectionOnline }
+        ...(optimistic.notifyConnectionOnline !== undefined
+          ? { notifyConnectionOnline: optimistic.notifyConnectionOnline }
           : {}),
-        ...(res.autoPushConfig.linkDownScope !== undefined
-          ? { linkDownScope: res.autoPushConfig.linkDownScope }
+        ...(optimistic.linkDownScope !== undefined
+          ? { linkDownScope: optimistic.linkDownScope }
           : {}),
-        ...(res.autoPushConfig.offlineNotifyDelaySec !== undefined
-          ? { offlineNotifyDelaySec: res.autoPushConfig.offlineNotifyDelaySec }
+        ...(optimistic.offlineNotifyDelaySec !== undefined
+          ? { offlineNotifyDelaySec: optimistic.offlineNotifyDelaySec }
           : {}),
       });
-      showToast('নোটিফিকেশন ও সময়সীমা সেটিংস সেভ হয়েছে।');
+
+      try {
+        const res = await api.updateAutoPushConfig(patch);
+        if (seq !== autoPushSeqRef.current) return;
+        setAutoPushConfig(res.autoPushConfig);
+        handleUpdateNotifPrefs({
+          ...notifPrefsRef.current,
+          ...(res.autoPushConfig.notifyConnectionDown !== undefined
+            ? { notifyConnectionDown: res.autoPushConfig.notifyConnectionDown }
+            : {}),
+          ...(res.autoPushConfig.notifyConnectionOnline !== undefined
+            ? { notifyConnectionOnline: res.autoPushConfig.notifyConnectionOnline }
+            : {}),
+          ...(res.autoPushConfig.linkDownScope !== undefined
+            ? { linkDownScope: res.autoPushConfig.linkDownScope }
+            : {}),
+          ...(res.autoPushConfig.offlineNotifyDelaySec !== undefined
+            ? { offlineNotifyDelaySec: res.autoPushConfig.offlineNotifyDelaySec }
+            : {}),
+        });
+        showToast('নোটিফিকেশন ও সময়সীমা সেটিংস সেভ হয়েছে।');
+      } catch (err) {
+        if (seq === autoPushSeqRef.current) {
+          setAutoPushConfig(previous);
+          handleUpdateNotifPrefs({
+            ...notifPrefsRef.current,
+            notifyConnectionDown: previous.notifyConnectionDown,
+            notifyConnectionOnline: previous.notifyConnectionOnline,
+            linkDownScope: previous.linkDownScope,
+            offlineNotifyDelaySec: previous.offlineNotifyDelaySec,
+          });
+          showToast(err instanceof Error ? err.message : 'Failed to save notification settings.');
+        }
+        throw err;
+      }
     },
     [handleUpdateNotifPrefs, showToast]
   );
 
   const handleDeleteCustomer = useCallback(
     async (id: string) => {
-      await api.deleteCustomer(id);
+      const res = await api.deleteCustomer(id);
       setCustomers((prev) => prev.filter((c) => c.id !== id));
+      if (res.networkDiagram) {
+        setNetworkDiagram(res.networkDiagram);
+      } else {
+        const key = `cust::${id}`;
+        setNetworkDiagram((prev) => {
+          if (!prev.positions?.[key]) return prev;
+          const nextPositions = { ...prev.positions };
+          delete nextPositions[key];
+          return { ...prev, positions: nextPositions };
+        });
+      }
       showToast('Customer removed.');
     },
     [showToast]
@@ -835,6 +906,7 @@ export default function App() {
     async (payload: {
       customerIds: string[];
       ponId: string;
+      unassign?: boolean;
       area?: string;
       tjNumber?: string;
       oltToTjMeters?: number;
@@ -845,10 +917,19 @@ export default function App() {
     }) => {
       const res = await api.assignCustomersToPon(payload);
       setCustomers(res.customers);
-      showToast(`Updated PON/Area/TJ tag for ${res.updatedCount} customer(s).`);
+      if (res.networkDiagram) {
+        setNetworkDiagram(res.networkDiagram);
+      }
+      showToast(
+        payload.unassign || !payload.ponId
+          ? `Removed ${res.updatedCount} customer(s) from PON.`
+          : `Updated PON/Area/TJ tag for ${res.updatedCount} customer(s).`
+      );
     },
     [showToast]
   );
+
+  const handleOpenNotificationDrawer = useCallback(() => setNotifDrawerOpen(true), []);
 
   const handleSaveDiagramConfig = useCallback(
     async (patch: Partial<NetworkDiagramConfig>, successMsg?: string) => {
@@ -1370,7 +1451,7 @@ export default function App() {
                   isAdmin={employee.role === 'Admin'}
                   onUpdateAutoPushConfig={handleUpdateAutoPushConfig}
                   onUpdateNotifPrefs={handleUpdateNotifPrefs}
-                  onOpenNotificationDrawer={() => setNotifDrawerOpen(true)}
+                  onOpenNotificationDrawer={handleOpenNotificationDrawer}
                   onCreateCustomer={handleCreateCustomer}
                   onUpdateCustomer={handleUpdateCustomer}
                   onToggleLinkDownAlert={handleToggleCustomerLinkDownAlert}
@@ -1403,6 +1484,9 @@ export default function App() {
                       : undefined
                   }
                   onAssignCustomers={handleAssignCustomersToPon}
+                  onDeleteCustomer={
+                    employee.permissions.customers ? handleDeleteCustomer : undefined
+                  }
                   onOpenWhatsApp={setWhatsAppPayload}
                 />
               )}
@@ -1447,6 +1531,9 @@ export default function App() {
                   }
                   onUpdateCustomer={
                     employee.permissions.customers ? handleUpdateCustomer : undefined
+                  }
+                  onDeleteCustomer={
+                    employee.permissions.customers ? handleDeleteCustomer : undefined
                   }
                   onAssignCustomers={
                     employee.permissions.pon || employee.permissions.networkDiagram

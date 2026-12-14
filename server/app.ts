@@ -3132,6 +3132,8 @@ export function createApiApp(): express.Express {
       const today = getLocalISODate();
       const prevBalance = target.balance;
       const prevExpDate = target.expDate;
+      const prevPonId = target.ponId;
+      const prevTjNumber = target.tjNumber;
       const nextStatus =
         req.body?.status === 'Disabled' ? 'Disabled' : expDate < today ? 'Expired' : 'Active';
 
@@ -3152,6 +3154,12 @@ export function createApiApp(): express.Express {
         target.tjNumber = tjNumber;
       } else if (hasTjField) {
         delete target.tjNumber;
+      }
+      if (
+        (prevPonId !== target.ponId || prevTjNumber !== target.tjNumber) &&
+        db.networkDiagram?.positions?.[`cust::${target.id}`]
+      ) {
+        delete db.networkDiagram.positions[`cust::${target.id}`];
       }
       if (oltToTjMeters !== undefined) {
         target.oltToTjMeters = oltToTjMeters;
@@ -3231,6 +3239,7 @@ export function createApiApp(): express.Express {
       }
 
       await persistDatabase(db);
+      broadcastNetworkLiveUpdate('customer-update');
       res.json({ customer: target });
     }
   );
@@ -3313,9 +3322,13 @@ export function createApiApp(): express.Express {
         res.status(404).json({ error: 'Customer not found.' });
         return;
       }
-      db.customers.splice(idx, 1);
+      const [removed] = db.customers.splice(idx, 1);
+      if (removed && db.networkDiagram?.positions?.[`cust::${removed.id}`]) {
+        delete db.networkDiagram.positions[`cust::${removed.id}`];
+      }
       await persistDatabase(db);
-      res.json({ ok: true });
+      broadcastNetworkLiveUpdate('customer-delete');
+      res.json({ ok: true, networkDiagram: db.networkDiagram });
     }
   );
 
@@ -3937,8 +3950,9 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      let ponId = rawPonId;
-      if (!ponId && tjNumber) {
+      const unassign = Boolean(req.body?.unassign);
+      let ponId = unassign ? '' : rawPonId;
+      if (!unassign && !ponId && tjNumber) {
         const tjNorm = tjNumber.trim().toLowerCase();
         const matchingTjs = (db.tjBoxes || []).filter(
           (t) => t.name.trim().toLowerCase() === tjNorm && (db.pons || []).some((p) => p.id === t.ponId)
@@ -3959,65 +3973,90 @@ export function createApiApp(): express.Express {
 
       for (const c of db.customers) {
         if (!idSet.has(c.id)) continue;
-        if (ponId) {
-          c.ponId = ponId;
-        } else {
+        const prevPonId = c.ponId;
+        const prevTjNumber = c.tjNumber;
+
+        if (unassign || !ponId) {
           delete c.ponId;
-        }
-        if (hasArea) {
-          c.area = areaName || '';
-        }
-        if (hasTj) {
-          if (tjNumber) {
-            c.tjNumber = tjNumber;
-          } else {
-            delete c.tjNumber;
-          }
-        }
-        if (hasOltToTj) {
-          if (oltToTjMeters !== undefined) {
-            c.oltToTjMeters = oltToTjMeters;
-          } else {
-            delete c.oltToTjMeters;
-          }
-        }
-        if (hasTjDist) {
-          if (tjDistanceMeters !== undefined) {
-            c.tjDistanceMeters = tjDistanceMeters;
-          } else {
-            delete c.tjDistanceMeters;
-          }
-        }
-        if (hasManualPower) {
-          if (manualPowerDbm !== undefined) {
-            c.manualPowerDbm = manualPowerDbm;
-          } else {
+          c.area = '';
+          delete c.tjNumber;
+          delete c.splitterPort;
+          delete c.oltToTjMeters;
+          delete c.tjDistanceMeters;
+          if (hasManualPower && manualPowerDbm === undefined) {
             delete c.manualPowerDbm;
           }
-        }
-        if (hasFiberCore) {
-          if (fiberCoreColor) {
-            c.fiberCoreColor = fiberCoreColor;
-          } else {
+          if (hasFiberCore && !fiberCoreColor) {
             delete c.fiberCoreColor;
           }
-        }
-        if (hasSplitterPort) {
-          if (splitterPort !== undefined) {
-            c.splitterPort = splitterPort;
-          } else {
+        } else {
+          c.ponId = ponId;
+          if (hasArea) {
+            c.area = areaName || '';
+          }
+          if (hasTj) {
+            if (tjNumber) {
+              c.tjNumber = tjNumber;
+            } else {
+              delete c.tjNumber;
+            }
+          }
+          if (hasOltToTj) {
+            if (oltToTjMeters !== undefined) {
+              c.oltToTjMeters = oltToTjMeters;
+            } else {
+              delete c.oltToTjMeters;
+            }
+          }
+          if (hasTjDist) {
+            if (tjDistanceMeters !== undefined) {
+              c.tjDistanceMeters = tjDistanceMeters;
+            } else {
+              delete c.tjDistanceMeters;
+            }
+          }
+          if (hasManualPower) {
+            if (manualPowerDbm !== undefined) {
+              c.manualPowerDbm = manualPowerDbm;
+            } else {
+              delete c.manualPowerDbm;
+            }
+          }
+          if (hasFiberCore) {
+            if (fiberCoreColor) {
+              c.fiberCoreColor = fiberCoreColor;
+            } else {
+              delete c.fiberCoreColor;
+            }
+          }
+          if (hasSplitterPort) {
+            if (splitterPort !== undefined) {
+              c.splitterPort = splitterPort;
+            } else {
+              delete c.splitterPort;
+            }
+          } else if (prevPonId !== c.ponId || (hasTj && prevTjNumber !== c.tjNumber)) {
             delete c.splitterPort;
           }
         }
+
+        if (
+          (prevPonId !== c.ponId || prevTjNumber !== c.tjNumber || unassign) &&
+          db.networkDiagram?.positions?.[`cust::${c.id}`]
+        ) {
+          delete db.networkDiagram.positions[`cust::${c.id}`];
+        }
+
         c.updatedAt = nowIso;
         updatedCount += 1;
       }
 
       if (updatedCount > 0) {
         await persistDatabase(db);
+        broadcastNetworkLiveUpdate('customer-assign');
       }
 
-      res.json({ updatedCount, customers: db.customers });
+      res.json({ updatedCount, customers: db.customers, networkDiagram: db.networkDiagram });
     }
   );
 
@@ -5272,11 +5311,14 @@ export function createApiApp(): express.Express {
       const cur = getResolvedAutoPushConfig();
       const body = req.body || {};
 
+      const hasSmsUrlChange =
+        typeof body.smsGatewayUrl === 'string' &&
+        body.smsGatewayUrl.trim().slice(0, 400) !== (cur.smsGatewayUrl || '');
       let smsGatewayUrl =
         typeof body.smsGatewayUrl === 'string'
           ? body.smsGatewayUrl.trim().slice(0, 400)
           : cur.smsGatewayUrl || '';
-      if (smsGatewayUrl) {
+      if (smsGatewayUrl && hasSmsUrlChange) {
         const probeTemplateUrl = smsGatewayUrl
           .replace(/\{to\}|\{mobile\}/g, '01700000000')
           .replace(/\{message\}|\{text\}/g, 'test');

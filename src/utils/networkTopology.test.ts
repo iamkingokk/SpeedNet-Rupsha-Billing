@@ -795,4 +795,55 @@ test('buildNetworkTopologyGraph creates explicit splitter port nodes on TJ (1:2)
   assert.equal(onlineFiltered.stats.onuCount, 1);
 });
 
+test('buildNetworkTopologyGraph cleanly removes unassigned customers from PONs and reflects PON moves', () => {
+  const pons: PonGroup[] = [
+    { id: 'pon-1', name: 'PON-1', splitterRatio: '1:4', createdAt: '2026-12-01T00:00:00Z' },
+    { id: 'pon-2', name: 'PON-2', splitterRatio: '1:4', createdAt: '2026-12-01T00:00:00Z' },
+  ];
+  const baseCustomer: Customer = {
+    id: 'c-move',
+    custId: '15088',
+    name: 'Test Mover',
+    mobile: '01711000088',
+    packageName: '20M',
+    netBill: 600,
+    balance: 0,
+    expDate: '2026-12-25',
+    status: 'Active',
+    ponId: 'pon-1',
+    area: 'Rupsha',
+    tjNumber: 'TJ-01',
+    splitterPort: 2,
+    pppoeUsername: 'mover15088',
+    updatedAt: '2026-12-01T00:00:00Z',
+  };
+
+  // Unassigned (all PON/area/TJ/splitter tags cleared) must not appear in any PON branch
+  const unassignedGraph = buildNetworkTopologyGraph({
+    customers: [{ ...baseCustomer, ponId: '', area: '', tjNumber: '', splitterPort: undefined }],
+    pons,
+    tjBoxes: [],
+    referenceDate: '2026-12-10',
+    showAllOnus: true,
+  });
+  assert.equal(unassignedGraph.stats.onuCount, 0);
+  assert.equal(
+    unassignedGraph.nodes.some((n) => n.kind === 'onu' && n.onuData?.customer?.id === 'c-move'),
+    false
+  );
+
+  // Moved to PON-2 without TJ must attach to PON-2 directly
+  const movedGraph = buildNetworkTopologyGraph({
+    customers: [{ ...baseCustomer, ponId: 'pon-2', area: '', tjNumber: '', splitterPort: 1 }],
+    pons,
+    tjBoxes: [],
+    referenceDate: '2026-12-10',
+    showAllOnus: true,
+  });
+  assert.equal(movedGraph.stats.onuCount, 1);
+  const movedNode = movedGraph.nodes.find((n) => n.kind === 'onu' && n.onuData?.customer?.id === 'c-move');
+  assert.ok(movedNode);
+  assert.equal(movedNode.onuData?.ponId, 'pon-2');
+  assert.equal(movedNode.parentId, 'pon::pon-2::port::1');
+});
 
