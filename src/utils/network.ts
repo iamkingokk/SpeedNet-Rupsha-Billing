@@ -454,6 +454,37 @@ export function findMatchingSessionForCustomer(
   return bestSession;
 }
 
+export type PortalMikrotikConnectionState = 'online' | 'offline' | 'not-synced' | 'unlinked';
+
+export interface PortalMikrotikCustomerRow {
+  customer: Customer;
+  session?: MikrotikSession;
+  connectionState: PortalMikrotikConnectionState;
+}
+
+export function buildPortalMikrotikCustomerRows(
+  customers: Customer[],
+  mikrotikSessions: MikrotikSession[],
+  hasSuccessfulSync: boolean
+): PortalMikrotikCustomerRow[] {
+  const sessionIndex = createMikrotikSessionIndex(mikrotikSessions);
+
+  return customers.map((customer) => {
+    const session = findMatchingSessionForCustomer(customer, mikrotikSessions, sessionIndex);
+    const connectionState: PortalMikrotikConnectionState = session
+      ? session.online
+        ? 'online'
+        : 'offline'
+      : customer.pppoeUsername?.trim()
+        ? hasSuccessfulSync
+          ? 'offline'
+          : 'not-synced'
+        : 'unlinked';
+
+    return { customer, session, connectionState };
+  });
+}
+
 function descriptionContainsCustId(desc: string | undefined, custId: string): boolean {
   const hay = normalizeToken(desc);
   const needle = normalizeToken(custId);

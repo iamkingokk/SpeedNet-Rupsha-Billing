@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Customer } from '../types/portal';
 import {
+  buildPortalMikrotikCustomerRows,
   buildOltDashboardSummary,
   classifyOpticalSignal,
   createMikrotikSessionIndex,
@@ -68,6 +69,39 @@ test('parseMikrotikSessionsPayload parses RouterOS REST API fields', () => {
   assert.equal(sessions[0].ipAddress, '10.10.20.15');
   assert.equal(sessions[0].callerId, 'E0:67:B3:11:22:33');
   assert.equal(sessions[0].rxBytes, 104857600);
+});
+
+test('buildPortalMikrotikCustomerRows shows only portal customers with their matched router state', () => {
+  const customers = [
+    { ...sampleCustomer, id: 'online-customer', pppoeUsername: 'jakir_15011' },
+    { ...sampleCustomer, id: 'offline-customer', custId: '15012', pppoeUsername: 'user_15012' },
+    { ...sampleCustomer, id: 'unlinked-customer', custId: '15013', pppoeUsername: undefined },
+  ];
+  const rows = buildPortalMikrotikCustomerRows(
+    customers,
+    [
+      {
+        id: 'router-session',
+        username: 'jakir_15011',
+        online: true,
+        lastSeenAt: '2026-12-15T00:00:00.000Z',
+      },
+      {
+        id: 'outside-session',
+        username: 'not-in-portal',
+        online: true,
+        lastSeenAt: '2026-12-15T00:00:00.000Z',
+      },
+    ],
+    true
+  );
+
+  assert.equal(rows.length, customers.length);
+  assert.equal(rows[0].connectionState, 'online');
+  assert.equal(rows[0].session?.username, 'jakir_15011');
+  assert.equal(rows[1].connectionState, 'offline');
+  assert.equal(rows[2].connectionState, 'unlinked');
+  assert.equal(rows.some((row) => row.session?.username === 'not-in-portal'), false);
 });
 
 test('parseVsolOltOnuPayload parses VSOL JSON and HTML optical tables', () => {

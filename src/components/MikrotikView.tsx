@@ -28,7 +28,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import {
-  findMatchingCustomerForSession,
+  buildPortalMikrotikCustomerRows,
   formatBpsRate,
   formatDowntimeDuration,
 } from '../utils/network';
@@ -503,23 +503,40 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     username,
   ]);
 
-  const filteredSessions = useMemo(() => {
+  const portalCustomerRows = useMemo(
+    () =>
+      buildPortalMikrotikCustomerRows(
+        customers,
+        status?.sessions || [],
+        Boolean(status?.lastSyncAt && !status.lastError)
+      ),
+    [customers, status?.lastError, status?.lastSyncAt, status?.sessions]
+  );
+  const filteredPortalCustomerRows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const list = status?.sessions || [];
-    if (!q) return list;
-    return list.filter((s) => {
-      const matchedCust = findMatchingCustomerForSession(s, customers);
-      return (
-        s.username.toLowerCase().includes(q) ||
-        (s.ipAddress || '').toLowerCase().includes(q) ||
-        (matchedCust?.name || '').toLowerCase().includes(q) ||
-        (matchedCust?.custId || '').toLowerCase().includes(q)
-      );
-    });
-  }, [customers, search, status?.sessions]);
+    if (!q) return portalCustomerRows;
+    return portalCustomerRows.filter(({ customer, session }) =>
+      [
+        customer.name,
+        customer.custId,
+        customer.pppoeUsername,
+        customer.mobile,
+        session?.username,
+        session?.ipAddress,
+      ]
+        .filter(Boolean)
+        .some((value) => String(value).toLowerCase().includes(q))
+    );
+  }, [portalCustomerRows, search]);
 
-  const onlineCount = (status?.sessions || []).filter((s) => s.online).length;
-  const offlineCount = (status?.sessions || []).filter((s) => !s.online).length;
+  const onlineCount = portalCustomerRows.filter((row) => row.connectionState === 'online').length;
+  const offlineCount = portalCustomerRows.filter((row) => row.connectionState === 'offline').length;
+  const notSyncedCount = portalCustomerRows.filter(
+    (row) => row.connectionState === 'not-synced'
+  ).length;
+  const unlinkedCount = portalCustomerRows.filter(
+    (row) => row.connectionState === 'unlinked'
+  ).length;
 
   const isApiConnected = Boolean(
     (status?.configured && !status?.lastError) || (status?.sessions.length || 0) > 0
@@ -1311,16 +1328,26 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
         )}
       </div>
 
-      {/* Synced Active PPPoE Sessions Table */}
+      {/* Portal Customers with MikroTik status */}
       <div className="glass-panel rounded-2xl p-5 border border-white/60 dark:border-slate-700/70 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Synced Active PPPoE Sessions ({filteredSessions.length})
+              Portal Customers ({filteredPortalCustomerRows.length})
             </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Online: <strong className="text-emerald-600 dark:text-emerald-400">{onlineCount}</strong> · Offline:{' '}
-              <strong className="text-rose-600 dark:text-rose-400">{offlineCount}</strong>
+            <p className="flex flex-wrap gap-x-2 text-xs text-slate-500 dark:text-slate-400">
+              <span>
+                Online: <strong className="text-emerald-600 dark:text-emerald-400">{onlineCount}</strong>
+              </span>
+              <span>
+                Offline: <strong className="text-rose-600 dark:text-rose-400">{offlineCount}</strong>
+              </span>
+              <span>
+                Not synced: <strong className="text-amber-600 dark:text-amber-400">{notSyncedCount}</strong>
+              </span>
+              <span>
+                No PPPoE ID: <strong>{unlinkedCount}</strong>
+              </span>
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -1346,16 +1373,18 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
 
         {loading ? (
           <p className="text-xs text-slate-500 py-8 text-center">Loading MikroTik telemetry...</p>
-        ) : filteredSessions.length === 0 ? (
+        ) : filteredPortalCustomerRows.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-            কোনো MikroTik PPPoE সেশন সিঙ্ক করা নেই। উপরের ফর্মে কানেকশন কনফিগার করে <strong>Sync Live Now</strong> বা <strong>Sample Preview</strong> চাপুন।
+            {search.trim()
+              ? 'কোনো portal customer মেলেনি।'
+              : 'কোনো portal customer পাওয়া যায়নি।'}
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-left">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-700 text-[11px] uppercase text-slate-500 dark:text-slate-400">
-                  <th className="py-2.5 px-3">PPPoE ID · Customer</th>
+                  <th className="py-2.5 px-3">Portal User · PPPoE ID · Customer</th>
                   <th className="py-2.5 px-3">Status</th>
                   <th className="py-2.5 px-3">Remote Address</th>
                   <th className="py-2.5 px-3">Upload / Download</th>
@@ -1363,35 +1392,42 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {filteredSessions.map((s) => {
-                  const ulBytes = s.uploadBytes ?? s.txBytes;
-                  const dlBytes = s.downloadBytes ?? s.rxBytes;
-                  const ulRate = formatBpsRate(s.uploadRateBps);
-                  const dlRate = formatBpsRate(s.downloadRateBps);
+                {filteredPortalCustomerRows.map(
+                  ({ customer: matchedCustomer, session: s, connectionState }) => {
+                  const ulBytes = s?.uploadBytes ?? s?.txBytes;
+                  const dlBytes = s?.downloadBytes ?? s?.rxBytes;
+                  const ulRate = formatBpsRate(s?.uploadRateBps);
+                  const dlRate = formatBpsRate(s?.downloadRateBps);
                   const downtimeText =
-                    !s.online
+                    s && !s.online
                       ? s.downtime || formatDowntimeDuration(s.offlineSince, s.lastLog)
                       : undefined;
-                  const matchedCustomer = findMatchingCustomerForSession(s, customers);
                   const alertOn = Boolean(matchedCustomer?.linkDownSmsEnabled);
+                  const isOnline = connectionState === 'online';
+                  const statusLabel =
+                    connectionState === 'not-synced'
+                      ? 'Not synced'
+                      : connectionState === 'unlinked'
+                        ? 'No PPPoE ID'
+                        : isOnline
+                          ? 'Online'
+                          : 'Offline';
                   return (
                   <tr
-                    key={`${s.username}-${s.ipAddress || s.id}`}
+                    key={matchedCustomer.id}
                     className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
                   >
                     <td className="py-2.5 px-3">
                       <div className="flex items-center gap-2">
                         <div className="min-w-0">
                           <p className="font-mono font-semibold text-slate-900 dark:text-white">
-                            {s.username}
+                            {s?.username || matchedCustomer.pppoeUsername || 'PPPoE ID not set'}
                           </p>
-                          {matchedCustomer && (
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                              {matchedCustomer.name} ({matchedCustomer.custId})
-                            </p>
-                          )}
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {matchedCustomer.name} ({matchedCustomer.custId})
+                          </p>
                         </div>
-                        {matchedCustomer && onToggleCustomerLinkDownAlert && (
+                        {(s || matchedCustomer.pppoeUsername) && onToggleCustomerLinkDownAlert && (
                           <button
                             type="button"
                             disabled={togglingAlertCustId === matchedCustomer.id}
@@ -1423,21 +1459,27 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                     <td className="py-2.5 px-3">
                       <span
                         className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                          s.online
+                          isOnline
                             ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
-                            : 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                            : connectionState === 'offline'
+                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                              : 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
                         }`}
                       >
                         <span
                           className={`h-1.5 w-1.5 rounded-full ${
-                            s.online ? 'bg-emerald-500' : 'bg-rose-500'
+                            isOnline
+                              ? 'bg-emerald-500'
+                              : connectionState === 'offline'
+                                ? 'bg-rose-500'
+                                : 'bg-amber-500'
                           }`}
                         />
-                        {s.online ? 'Online' : 'Offline'}
+                        {statusLabel}
                       </span>
                     </td>
                     <td className="py-2.5 px-3 font-mono text-slate-700 dark:text-slate-200">
-                      {s.ipAddress || '--'}
+                      {s?.ipAddress || '--'}
                     </td>
                     <td className="py-2.5 px-3 font-mono text-slate-600 dark:text-slate-300">
                       <span className="text-sky-700 dark:text-sky-300">
@@ -1451,13 +1493,15 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                       </span>
                     </td>
                     <td className="py-2.5 px-3 text-slate-500 dark:text-slate-400">
-                      {s.online ? (
+                      {isOnline ? (
                         <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
-                          {s.uptime || '--'}
+                          {s?.uptime || '--'}
                         </span>
                       ) : (
                         <span className="font-mono font-semibold text-rose-600 dark:text-rose-400">
-                          {downtimeText ? `Down ${downtimeText}` : s.lastLog || '--'}
+                          {downtimeText
+                            ? `Down ${downtimeText}`
+                            : s?.lastLog || (connectionState === 'offline' ? 'Offline' : '--')}
                         </span>
                       )}
                     </td>
