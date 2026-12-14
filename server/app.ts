@@ -4868,7 +4868,7 @@ export function createApiApp(): express.Express {
         lastSyncAt: prev?.lastSyncAt,
         lastWebhookAt: prev?.lastWebhookAt,
         lastSyslogAt: prev?.lastSyslogAt,
-        lastPingMs: prev?.lastPingMs,
+        lastPingMs: mode === 'push' ? undefined : prev?.lastPingMs,
         routerInfo: prev?.routerInfo,
         lastError: undefined,
         isDemoPreview: prev?.isDemoPreview,

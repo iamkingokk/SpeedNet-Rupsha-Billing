@@ -32,6 +32,7 @@ import {
   formatBpsRate,
   formatDowntimeDuration,
 } from '../utils/network';
+import { buildMikrotikSessionSnapshotScript } from '../utils/mikrotikScripts';
 import type {
   Customer,
   MikrotikConnectionMode,
@@ -52,7 +53,7 @@ export interface MikrotikViewProps {
   onNetworkUpdated?: () => void;
 }
 
-type ScriptTabKey = 'ppp' | 'netwatch' | 'syslog' | 'api' | 'json';
+type ScriptTabKey = 'ppp' | 'snapshot' | 'netwatch' | 'syslog' | 'api' | 'json';
 
 const ALL_SYSLOG_TOPICS: Array<{ id: MikrotikSyslogTopic; label: string }> = [
   { id: 'info', label: 'info' },
@@ -170,7 +171,9 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
         );
         setPollingIntervalSec(data.pollingIntervalSec || 10);
       }
-      if (data.routerInfo && data.lastPingMs !== null && data.lastPingMs !== undefined) {
+      if (data.mode === 'push') {
+        setLiveTestInfo(null);
+      } else if (data.routerInfo && data.lastPingMs !== null && data.lastPingMs !== undefined) {
         setLiveTestInfo({
           ok: !data.lastError,
           latencyMs: data.lastPingMs,
@@ -223,6 +226,10 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
   const detectedHostIp = typeof window !== 'undefined' ? window.location.hostname : '192.168.88.10';
   const effectiveToken = status?.webhookToken || 'YOUR_WEBHOOK_TOKEN';
   const webhookUrl = `${portalOrigin}${status?.webhookEndpoint || '/api/mikrotik/webhook'}?token=${effectiveToken}`;
+  const sessionSnapshotScript = buildMikrotikSessionSnapshotScript(
+    `${portalOrigin}${status?.ingestEndpoint || '/api/mikrotik/ingest'}`,
+    status?.webhookToken || 'YOUR_WEBHOOK_TOKEN'
+  );
   const effectiveSyslogIp = syslogHost.trim() || detectedHostIp;
   const parsedSyslogPort = Number(syslogPort) || 514;
   const parsedApiPort = Number(apiPort) || (useSsl ? 8729 : 8728);
@@ -272,7 +279,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
         useSsl,
         username: username.trim(),
         password: password || undefined,
-        autoSyncEnabled,
+        autoSyncEnabled: mode === 'push' ? false : autoSyncEnabled,
         realTimePushEnabled,
         triggerPppoeAlert,
         triggerNetwatchAlert,
@@ -771,11 +778,12 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
             <label className="inline-flex items-center gap-2 rounded-xl bg-white/80 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700 px-3 py-1.5 cursor-pointer text-xs font-semibold text-slate-700 dark:text-slate-200">
               <input
                 type="checkbox"
-                checked={autoSyncEnabled}
+                checked={mode === 'push' ? false : autoSyncEnabled}
+                disabled={mode === 'push'}
                 onChange={(e) => setAutoSyncEnabled(e.target.checked)}
                 className="h-4 w-4 rounded accent-emerald-600"
               />
-              Auto Sync Enabled
+              {mode === 'push' ? 'Auto API Pull Disabled' : 'Auto Sync Enabled'}
             </label>
           </div>
 
@@ -787,7 +795,11 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
               </label>
               <select
                 value={mode}
-                onChange={(e) => setMode(e.target.value as MikrotikConnectionMode)}
+                onChange={(e) => {
+                  const nextMode = e.target.value as MikrotikConnectionMode;
+                  setMode(nextMode);
+                  if (nextMode === 'push') setAutoSyncEnabled(false);
+                }}
                 className="w-full glass-input rounded-xl px-3.5 py-2.5 text-sm font-medium outline-none"
               >
                 <option value="rest">
@@ -799,13 +811,15 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 <option value="hybrid">
                   Hybrid Real-Time (API + Webhook + Syslog Push) — Recommended (0-Delay আপডেট)
                 </option>
-                {mode === 'push' && (
-                  <option value="push">LAN Push Script Only (Legacy Webhook Mode)</option>
-                )}
+                <option value="push">
+                  RouterOS Push (Webhook + 30s Snapshot) — Vercel / Private LAN
+                </option>
               </select>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
                 {mode === 'hybrid'
                   ? 'সেরা পারফরম্যান্স: Instant PPPoE/Netwatch Webhook + Syslog Logs + ব্যাকগ্রাউন্ড API সিঙ্ক একসাথে চলবে।'
+                  : mode === 'push'
+                    ? 'Vercel/private LAN-এর জন্য: RouterOS পূর্ণ active-session snapshot পাঠাবে; router-এ inbound API খুলতে হবে না।'
                   : mode === 'native'
                     ? 'RouterOS TCP বাইনারি প্রোটোকল (Port 8728/8729) ব্যবহার করে খুব কম CPU লোডে সরাসরি ডেটা আনে।'
                     : mode === 'rest'
@@ -1143,19 +1157,22 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
             <div className="lg:col-span-4 rounded-xl bg-white/75 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/80 p-3.5 flex flex-col justify-between gap-2">
               <div>
                 <label className="block text-xs font-bold text-slate-800 dark:text-slate-100">
-                  Polling Interval (Fallback Sync)
+                  API Polling Interval (Fallback Sync)
                 </label>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  ব্যাকগ্রাউন্ড আপটাইম, রিসোর্স ও সেশন রিকনসিলিয়েশন সিঙ্ক কত সেকেন্ড পরপর চলবে।
+                  {mode === 'push'
+                    ? 'Push mode-এ RouterOS snapshot script প্রতি ৩০ সেকেন্ডে সিঙ্ক করে।'
+                    : 'ব্যাকগ্রাউন্ড আপটাইম, রিসোর্স ও সেশন রিকনসিলিয়েশন সিঙ্ক কত সেকেন্ড পরপর চলবে।'}
                 </p>
               </div>
               <select
                 value={pollingIntervalSec}
+                disabled={mode === 'push'}
                 onChange={(e) =>
                   setPollingIntervalSec(Number(e.target.value) as MikrotikPollingIntervalSec)
                 }
                 aria-label="Polling Interval"
-                className="w-full glass-input rounded-xl px-3 py-2.5 text-xs font-semibold outline-none"
+                className="w-full glass-input rounded-xl px-3 py-2.5 text-xs font-semibold outline-none disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {POLLING_INTERVAL_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -1164,7 +1181,11 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 ))}
               </select>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Active fallback cycle: <strong className="font-mono">{pollingIntervalSec}s</strong>
+                {mode === 'push' ? (
+                  <>Active snapshot cycle: <strong className="font-mono">30s</strong></>
+                ) : (
+                  <>Active fallback cycle: <strong className="font-mono">{pollingIntervalSec}s</strong></>
+                )}
               </p>
             </div>
           </div>
@@ -1188,7 +1209,8 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
               <button
                 type="button"
                 onClick={() => void handleTestConnection()}
-                disabled={busy !== null}
+                disabled={busy !== null || mode === 'push'}
+                title={mode === 'push' ? 'Push mode does not support server-to-router ping.' : undefined}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white px-4 py-2.5 text-xs font-bold shadow-sm transition-colors"
               >
                 {busy === 'test' ? (
@@ -1202,7 +1224,8 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
               <button
                 type="button"
                 onClick={() => void handleSyncNow()}
-                disabled={busy !== null}
+                disabled={busy !== null || mode === 'push'}
+                title={mode === 'push' ? 'Install the RouterOS snapshot script to sync sessions.' : undefined}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white px-4 py-2.5 text-xs font-bold shadow-sm transition-colors"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${busy === 'sync' ? 'animate-spin' : ''}`} />
@@ -1503,9 +1526,10 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
               {(
                 [
                   { id: 'ppp', label: '1. /ppp profile (on-up / on-down)' },
-                  { id: 'netwatch', label: '2. /tool netwatch (POP / Router)' },
-                  { id: 'syslog', label: '3. /system logging (Syslog)' },
-                  { id: 'api', label: '4. /user & /ip service (API)' },
+                  { id: 'snapshot', label: '2. Full Sessions (Vercel)' },
+                  { id: 'netwatch', label: '3. /tool netwatch (POP / Router)' },
+                  { id: 'syslog', label: '4. /system logging (Syslog)' },
+                  { id: 'api', label: '5. /user & /ip service (API)' },
                   { id: 'json', label: 'JSON Import' },
                 ] as const
               ).map((tab) => (
@@ -1541,6 +1565,40 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 </div>
                 <pre className="overflow-x-auto rounded-xl bg-slate-950 p-4 text-[11px] font-mono text-emerald-300 leading-relaxed">
                   {routerOsScripts.pppScript}
+                </pre>
+              </div>
+            )}
+
+            {activeScriptTab === 'snapshot' && (
+              <div className="space-y-2.5">
+                <div className="rounded-xl border border-amber-300 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                  RouterOS v7 required. Paste this in the MikroTik Terminal. It sends the current active PPPoE sessions immediately, then every 30 seconds. Keep the PPP profile webhook installed for instant connection events; apply it to every profile used by customers.
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    Full session snapshots let Vercel stay current without connecting to a private router IP.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyText(
+                        'session-snapshot-script',
+                        sessionSnapshotScript,
+                        'Full-session push script'
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white px-3 py-1.5 text-xs font-bold shrink-0"
+                  >
+                    {copiedId === 'session-snapshot-script' ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    Copy Script
+                  </button>
+                </div>
+                <pre className="overflow-x-auto rounded-xl bg-slate-950 p-4 text-[11px] font-mono text-emerald-300 leading-relaxed">
+                  {sessionSnapshotScript}
                 </pre>
               </div>
             )}
