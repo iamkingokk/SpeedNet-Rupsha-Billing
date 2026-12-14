@@ -84,6 +84,7 @@ export interface StoredMikrotikConfig {
   lastError?: string;
   routerInfo?: MikrotikRouterInfo;
   isDemoPreview?: boolean;
+  isDisconnected?: boolean;
 }
 
 export interface StoredOltConfig {
@@ -405,6 +406,27 @@ export function hasAnyMikrotikEnvConfig(): boolean {
 export function resolveEffectiveMikrotikConfig(
   config: StoredMikrotikConfig | undefined
 ): StoredMikrotikConfig {
+  if (config?.isDisconnected) {
+    return {
+      ...config,
+      apiUrl: '',
+      username: '',
+      password: '',
+      ingestSecret: '',
+      routerName: config.routerName || 'SpeedNet Core MikroTik',
+      mode: config.mode || 'rest',
+      apiPort: config.apiPort || 8728,
+      useSsl: false,
+      autoSyncEnabled: false,
+      realTimePushEnabled: false,
+      syslogEnabled: false,
+      syslogHost: '',
+      syslogPort: 514,
+      syslogTopics: [...DEFAULT_SYSLOG_TOPICS],
+      pollingIntervalSec: config.pollingIntervalSec || 10,
+    };
+  }
+
   const env = resolveMikrotikEnvConfig();
   const apiUrl = config?.apiUrl?.trim() || env.apiUrl;
   const username = config?.username?.trim() || env.username;

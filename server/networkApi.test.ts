@@ -665,6 +665,29 @@ test('resolveEffectiveMikrotikConfig and buildMikrotikPublicSnapshot persist con
     assert.equal(resolved.autoSyncEnabled, true);
     assert.equal(resolved.pollingIntervalSec, 5);
 
+    const disconnected = resolveEffectiveMikrotikConfig({
+      apiUrl: '',
+      username: '',
+      routerName: 'SpeedNet Core MikroTik',
+      mode: 'rest',
+      autoSyncEnabled: false,
+      isDisconnected: true,
+    });
+    assert.equal(disconnected.apiUrl, '');
+    assert.equal(disconnected.password, '');
+    assert.equal(disconnected.ingestSecret, '');
+    assert.equal(disconnected.autoSyncEnabled, false);
+    assert.equal(disconnected.realTimePushEnabled, false);
+
+    const disconnectedSnapshot = buildMikrotikPublicSnapshot(
+      { ...disconnected },
+      [],
+      { hasEnvConfig: true }
+    );
+    assert.equal(disconnectedSnapshot.configured, false);
+    assert.equal(disconnectedSnapshot.autoSyncEnabled, false);
+    assert.equal(disconnectedSnapshot.hasEnvConfig, true);
+
     const snap = buildMikrotikPublicSnapshot(undefined, [], {
       persistedVia: 'env',
       isServerless: true,

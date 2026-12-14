@@ -4893,13 +4893,38 @@ export function createApiApp(): express.Express {
   );
 
   app.delete('/api/mikrotik/config', requireAuth, requirePermission('mikrotik'), async (_req, res) => {
-    delete db.mikrotikConfig;
+    const sheetsConfigured = isSheetsDatabaseConfigured(db.appsScriptUrl);
+    if (IS_SERVERLESS && hasAnyMikrotikEnvConfig() && !sheetsConfigured) {
+      res.status(409).json({
+        error:
+          'Vercel Environment Variables থেকে MikroTik কনফিগারেশন সরানো যাচ্ছে না। স্থায়ীভাবে Disconnect করতে Google Sheets সংযোগ দিন অথবা Vercel Project Settings থেকে MIKROTIK_* variables মুছে deploy করুন।',
+      });
+      return;
+    }
+
+    db.mikrotikConfig = {
+      apiUrl: '',
+      username: '',
+      routerName: 'SpeedNet Core MikroTik',
+      mode: 'rest',
+      autoSyncEnabled: false,
+      isDisconnected: true,
+    };
     db.mikrotikSessions = [];
     recentMikrotikLogs = [];
     initMikrotikRealtimeRuntime();
-    await persistDatabase(db);
+    const persistRes = await persistDatabase(db, { awaitSheets: true });
+    if (!persistRes.ok) {
+      res.status(503).json({
+        error: `MikroTik Disconnect locally হয়েছে, কিন্তু Google Sheets-এ সংরক্ষণ হয়নি: ${persistRes.error || 'Sync failed'}`,
+      });
+      return;
+    }
     res.json({
       ok: true,
+      message: hasAnyMikrotikEnvConfig()
+        ? 'MikroTik Disconnect হয়েছে। Vercel Environment Variables অপরিবর্তিত আছে, তবে Google Sheets-এ সংরক্ষিত Disconnect সেটিং সেগুলোকে নিষ্ক্রিয় রেখেছে।'
+        : 'MikroTik রাউটার Disconnect ও কনফিগারেশন রিসেট করা হয়েছে।',
       snapshot: getCurrentMikrotikSnapshot(),
     });
   });

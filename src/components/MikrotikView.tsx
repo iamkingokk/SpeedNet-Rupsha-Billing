@@ -377,7 +377,10 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
       hydrateFromSnapshot(res.snapshot, true);
       setLiveTestInfo(null);
       setPassword('');
-      setFeedback({ type: 'ok', text: 'MikroTik রাউটার ডিসকানেক্ট ও কনফিগারেশন রিসেট করা হয়েছে।' });
+      setFeedback({
+        type: 'ok',
+        text: res.message || 'MikroTik রাউটার ডিসকানেক্ট ও কনফিগারেশন রিসেট করা হয়েছে।',
+      });
       onNetworkUpdated?.();
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'রিসেট ব্যর্থ।' });

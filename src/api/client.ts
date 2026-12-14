@@ -871,9 +871,12 @@ export const api = {
     }),
 
   clearMikrotikConfig: () =>
-    apiFetch<{ ok: boolean; snapshot: MikrotikStatusSnapshot }>('/api/mikrotik/config', {
-      method: 'DELETE',
-    }),
+    apiFetch<{ ok: boolean; message: string; snapshot: MikrotikStatusSnapshot }>(
+      '/api/mikrotik/config',
+      {
+        method: 'DELETE',
+      }
+    ),
 
   rotateMikrotikSecret: () =>
     apiFetch<{ ok: boolean; ingestSecret: string; snapshot: MikrotikStatusSnapshot }>(
