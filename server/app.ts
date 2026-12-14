@@ -4920,6 +4920,17 @@ export function createApiApp(): express.Express {
       });
       return;
     }
+    if (sheetsConfigured) {
+      const verifyRes = await enqueueSheetsOp(() => fetchDatabaseFromSheets(db.appsScriptUrl));
+      if (!verifyRes.ok || verifyRes.database?.mikrotikConfig?.isDisconnected !== true) {
+        res.status(503).json({
+          error: verifyRes.ok
+            ? 'Google Sheets Disconnect flag ফিরিয়ে দেয়নি। Apps Script-এ ব্যবহৃত Google Sheet/Deployment যাচাই করুন এবং সর্বশেষ Code.gs deploy করুন।'
+            : `Disconnect Google Sheets-এ যাচাই করা যায়নি: ${verifyRes.error || 'Read-back failed'}`,
+        });
+        return;
+      }
+    }
     res.json({
       ok: true,
       message: hasAnyMikrotikEnvConfig()

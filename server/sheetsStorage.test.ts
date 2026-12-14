@@ -302,6 +302,25 @@ test('Sheets persistence seals MikroTik secrets when key is set and keeps portab
     assert.equal(restored.mikrotikConfig?.ingestSecret, 'mk_test_ingest_secret_1234');
     assert.equal(restored.mikrotikConfig?.mode, 'hybrid');
 
+    const disconnectedPayload = buildSanitizedPortableDatabase(
+      {
+        ...dbWithMikrotik,
+        mikrotikConfig: {
+          apiUrl: '',
+          username: '',
+          routerName: 'SpeedNet Core MikroTik',
+          mode: 'rest',
+          autoSyncEnabled: false,
+          isDisconnected: true,
+        },
+      },
+      { includePushRuntime: true, includeMikrotikConfig: true }
+    );
+    const { database: disconnectedRestored } =
+      sanitizeAndNormalizeDatabase(disconnectedPayload);
+    assert.equal(disconnectedRestored.mikrotikConfig?.isDisconnected, true);
+    assert.equal(disconnectedRestored.mikrotikConfig?.apiUrl, '');
+
     // Direct seal/unseal round-trip check
     const sealed = sealMikrotikConfigForSheets(dbWithMikrotik.mikrotikConfig);
     const unsealed = unsealMikrotikConfigFromSheets(sealed);
