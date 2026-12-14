@@ -69,14 +69,6 @@ const POLLING_INTERVAL_OPTIONS: Array<{ value: MikrotikPollingIntervalSec; label
   { value: 30, label: '30s (Low Router CPU)' },
 ];
 
-function formatBytesCompact(bytes?: number): string {
-  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '--';
-  const mb = bytes / (1024 * 1024);
-  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
-  if (mb >= 1) return `${mb.toFixed(1)} MB`;
-  return `${Math.round(bytes / 1024)} KB`;
-}
-
 function formatDateTimeShort(iso?: string | null): string {
   if (!iso) return 'Never';
   const parsed = new Date(iso);
@@ -1387,17 +1379,16 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                   <th className="py-2.5 px-3">Portal User · PPPoE ID · Customer</th>
                   <th className="py-2.5 px-3">Status</th>
                   <th className="py-2.5 px-3">Remote Address</th>
-                  <th className="py-2.5 px-3">Upload / Download</th>
+                  <th className="py-2.5 px-3">Network Speed</th>
                   <th className="py-2.5 px-3">Uptime / Downtime</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {filteredPortalCustomerRows.map(
                   ({ customer: matchedCustomer, session: s, connectionState }) => {
-                  const ulBytes = s?.uploadBytes ?? s?.txBytes;
-                  const dlBytes = s?.downloadBytes ?? s?.rxBytes;
-                  const ulRate = formatBpsRate(s?.uploadRateBps);
-                  const dlRate = formatBpsRate(s?.downloadRateBps);
+                  const totalSpeed = formatBpsRate(
+                    (s?.uploadRateBps || 0) + (s?.downloadRateBps || 0)
+                  ) || '--';
                   const downtimeText =
                     s && !s.online
                       ? s.downtime || formatDowntimeDuration(s.offlineSince, s.lastLog)
@@ -1481,16 +1472,8 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                     <td className="py-2.5 px-3 font-mono text-slate-700 dark:text-slate-200">
                       {s?.ipAddress || '--'}
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-600 dark:text-slate-300">
-                      <span className="text-sky-700 dark:text-sky-300">
-                        ↑ {formatBytesCompact(ulBytes)}
-                        {ulRate ? ` (${ulRate})` : ''}
-                      </span>
-                      {' / '}
-                      <span className="text-indigo-700 dark:text-indigo-300">
-                        ↓ {formatBytesCompact(dlBytes)}
-                        {dlRate ? ` (${dlRate})` : ''}
-                      </span>
+                    <td className="py-2.5 px-3 font-mono font-semibold text-slate-700 dark:text-slate-200">
+                      {totalSpeed}
                     </td>
                     <td className="py-2.5 px-3 text-slate-500 dark:text-slate-400">
                       {isOnline ? (
