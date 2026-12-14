@@ -122,6 +122,26 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
     ],
     receipts: [],
     employees: [],
+    pendingNetworkAlertDeliveries: [
+      {
+        id: 'down::cust-1::tech-1::initial',
+        employeeId: 'tech-1',
+        phase: 'initial',
+        dueAt: '2026-12-01T00:10:00.000Z',
+        usernameKey: 'jakir_15011',
+        event: {
+          id: 'down::cust-1',
+          type: 'connection_down',
+          severity: 'critical',
+          title: 'Link Down',
+          body: 'Offline',
+          customerName: 'Jakir',
+          pppoeUsername: 'jakir_15011',
+          statusLabel: 'PPPoE Offline',
+          timestamp: '2026-12-01T00:00:00.000Z',
+        },
+      },
+    ],
     networkDiagram: {
       oltLabel: 'Main OLT-01',
       oltPowerDbm: 4.5,
@@ -152,6 +172,8 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
   // Cycle must be broken
   assert.equal(clean.tjBoxes?.[0].parentTjId, undefined);
   assert.equal(clean.tjBoxes?.[1].parentSplitterPort, 2);
+  assert.equal(clean.pendingNetworkAlertDeliveries?.length, 1);
+  assert.equal(buildSanitizedPortableDatabase(dirtyDb).pendingNetworkAlertDeliveries?.length, 1);
   // Customer normalized
   assert.equal(clean.customers[0].expDate, '2026-12-20');
   assert.equal(clean.customers[0].ponId, undefined);

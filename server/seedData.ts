@@ -3,6 +3,7 @@ import type {
   Customer,
   EmployeeRole,
   MikrotikSession,
+  NetworkNotificationEventItem,
   NetworkDiagramConfig,
   PaymentReceipt,
   PonArea,
@@ -45,6 +46,15 @@ export interface DiscordWebhookConfig {
   sentKeys?: Record<string, string>;
 }
 
+export interface PendingNetworkAlertDelivery {
+  id: string;
+  employeeId: string;
+  phase: 'initial' | 'followup';
+  dueAt: string;
+  usernameKey: string;
+  event: NetworkNotificationEventItem;
+}
+
 export interface PortalDatabase {
   adminClaimed: boolean;
   appsScriptUrl?: string;
@@ -65,6 +75,7 @@ export interface PortalDatabase {
   pushVapidKeys?: StoredVapidKeys;
   pushSubscriptions?: StoredPushSubscription[];
   broadcastNotifications?: StoredBroadcastNotification[];
+  pendingNetworkAlertDeliveries?: PendingNetworkAlertDelivery[];
   autoPushConfig?: AutoPushConfig;
 }
 
@@ -72,6 +83,7 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
   Admin: {
     dashboard: true,
     dueAlert: true,
+    notifications: true,
     accounts: true,
     paidCustomers: true,
     customers: true,
@@ -86,6 +98,7 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
   Accounts: {
     dashboard: true,
     dueAlert: true,
+    notifications: true,
     accounts: true,
     paidCustomers: true,
     customers: true,
@@ -100,6 +113,7 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
   Collector: {
     dashboard: true,
     dueAlert: true,
+    notifications: true,
     accounts: true,
     paidCustomers: false,
     customers: true,
@@ -114,6 +128,7 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
   Support: {
     dashboard: true,
     dueAlert: true,
+    notifications: true,
     accounts: false,
     paidCustomers: false,
     customers: true,

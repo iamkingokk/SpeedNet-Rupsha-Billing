@@ -2131,25 +2131,53 @@ export function NetworkDiagramView({
 
                   {/* Right Status Dot + Optional Port Quick-Assign or Branch Collapse Toggle */}
                   <div className="flex flex-col items-end justify-center gap-1 shrink-0">
-                    {isIdlePort && onAssignCustomers && node.portData ? (
-                      <button
-                        type="button"
-                        data-diagram-control="true"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openAssignToPonOrTjModal({
-                            ponId: node.portData!.ponId || pons[0]?.id || '',
-                            tjName: node.portData!.tjName || '',
-                            area: node.portData!.area || '',
-                            splitterPort: node.portData!.portNumber,
-                          });
-                        }}
-                        title={`Assign customer to Port ${node.portData.portNumber}`}
-                        aria-label={`Assign customer to Port ${node.portData.portNumber}`}
-                        className="flex h-6 w-6 items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-600 hover:text-white transition-colors"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                      </button>
+                    {isIdlePort &&
+                    node.portData &&
+                    (onAssignCustomers || onCreateTjBox) ? (
+                      <div className="flex items-center gap-1">
+                        {onAssignCustomers && (
+                          <button
+                            type="button"
+                            data-diagram-control="true"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openAssignToPonOrTjModal({
+                                ponId: node.portData!.ponId || pons[0]?.id || '',
+                                tjName: node.portData!.tjName || '',
+                                area: node.portData!.area || '',
+                                splitterPort: node.portData!.portNumber,
+                              });
+                            }}
+                            title={`Assign customer to Port ${node.portData.portNumber}`}
+                            aria-label={`Assign customer to Port ${node.portData.portNumber}`}
+                            className="flex h-6 w-6 items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-600 hover:text-white transition-colors"
+                          >
+                            <UserPlus className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        {onCreateTjBox && (
+                          <button
+                            type="button"
+                            data-diagram-control="true"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const port = node.portData!;
+                              openAddTjModal(
+                                port.ponId || pons[0]?.id || '',
+                                port.ownerKind === 'tj' ? port.tjBoxId : undefined,
+                                port.area || '',
+                                port.portNumber,
+                                '1:2'
+                              );
+                            }}
+                            title={`Add TJ / splitter on Port ${node.portData.portNumber}`}
+                            aria-label={`Add TJ / splitter on Port ${node.portData.portNumber}`}
+                            className="flex h-6 w-6 items-center justify-center rounded-lg border border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300 hover:bg-violet-600 hover:text-white transition-colors"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                     ) : node.kind === 'pon' && (node.ponData?.onlineOnus ?? 0) > 0 ? (
                       <span
                         className="relative flex h-2.5 w-2.5"

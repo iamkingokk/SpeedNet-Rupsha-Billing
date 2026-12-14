@@ -2,6 +2,7 @@ import type {
   Customer,
   LinkDownAlertScope,
   MikrotikSession,
+  NotificationMessageTemplates,
   VsolOnuRecord,
 } from '../types/portal';
 import {
@@ -89,14 +90,158 @@ export interface NetworkNotificationEvent {
   title: string;
   body: string;
   customerName: string;
+  area?: string;
   customerId?: string;
   pppoeUsername?: string;
   ponPort?: string;
   tjLabel?: string;
+  outageStartedAt?: string;
+  downTime?: string;
   onuRxDbm?: number | null;
   statusLabel: string;
   timestamp: string;
   outageKey?: string;
+  messageTemplate?: 'connection_still_offline';
+}
+
+export const DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES: NotificationMessageTemplates = {
+  connection_down: {
+    title: '🚨 Link Down — {customerName}',
+    body: 'Username: {pppoeUsername}\nStatus: {status}\nDown since: {downSince}\nDown time: {downTime}\nTJ: {tj}\nArea: {area}\nPON: {ponPort}',
+  },
+  connection_online: {
+    title: 'Back Online — {customerName}',
+    body: 'বন্ধ হওয়ার {downTimeBn} পর অনলাইনে ফিরেছে\nবন্ধ হয়েছিলো {downSince}, {tj} · {area}',
+  },
+  connection_still_offline: {
+    title: '⚠️ Still Offline — {customerName}',
+    body: '{customerName} এখনো অনলাইনে আসেনি · {downTimeBn} ধরে বন্ধ\nবন্ধ হয়েছিলো {downSince}, {tj} · {area}',
+  },
+};
+
+const LEGACY_DEFAULT_ONLINE_TITLES = new Set([
+  '✅ Back Online — {customerName}',
+]);
+
+const LEGACY_DEFAULT_ONLINE_BODIES = new Set([
+  'Username: {pppoeUsername}\nStatus: {status}\nDown time: {downTime}\nTJ: {tj}\nArea: {area}\nPON: {ponPort}',
+  'Username: {pppoeUsername}\nStatus: {status}\nDown since: {downSince}\nDown time: {downTime}\nBack online at: {timestamp}\nTJ: {tj}\nArea: {area}\nPON: {ponPort}',
+  'বন্ধ হওয়ার {downTime} পর অনলাইনে ফিরেছে · বন্ধ হয়েছিল {downSince}\n{tj} · {area}',
+]);
+
+export function normalizeNotificationMessageTemplates(
+  input: unknown
+): NotificationMessageTemplates {
+  const source = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+  const normalizeTemplate = (
+    key: keyof NotificationMessageTemplates
+  ): NotificationMessageTemplates[typeof key] => {
+    const raw = source[key] && typeof source[key] === 'object'
+      ? (source[key] as Record<string, unknown>)
+      : {};
+    const fallback = DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES[key];
+    const storedTitle =
+      key === 'connection_online' &&
+      typeof raw.title === 'string' &&
+      LEGACY_DEFAULT_ONLINE_TITLES.has(raw.title)
+        ? fallback.title
+        : raw.title;
+    const title = typeof storedTitle === 'string' ? storedTitle.trim().slice(0, 240) : '';
+    const storedBody =
+      key === 'connection_online' &&
+      typeof raw.body === 'string' &&
+      LEGACY_DEFAULT_ONLINE_BODIES.has(raw.body)
+        ? fallback.body
+        : raw.body;
+    const body = typeof storedBody === 'string' ? storedBody.trim().slice(0, 1800) : '';
+    return {
+      title: title || fallback.title,
+      body: body || fallback.body,
+    };
+  };
+
+  return {
+    connection_down: normalizeTemplate('connection_down'),
+    connection_online: normalizeTemplate('connection_online'),
+    connection_still_offline: normalizeTemplate('connection_still_offline'),
+  };
+}
+
+function formatDhakaDateTime(value?: string): string {
+  if (!value) return '—';
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return '—';
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Dhaka',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(timestamp);
+  const getPart = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value || '';
+  const hour24 = Number(getPart('hour'));
+  const hour12 = hour24 % 12 || 12;
+  const meridiem = hour24 < 12 ? 'am' : 'pm';
+  const bengaliDayPart = hour24 < 12 ? 'সকাল' : 'সন্ধ্যা';
+  return `${getPart('day')}-${getPart('month')}-${getPart('year')}, ${hour12}.${getPart('minute')}${meridiem} ${bengaliDayPart}`;
+}
+
+export function formatNetworkNotificationEvent(
+  event: NetworkNotificationEvent,
+  templates?: NotificationMessageTemplates,
+  nowMs = Date.now()
+): NetworkNotificationEvent {
+  if (event.type === 'admin_broadcast' || event.type === 'db_high') return event;
+  const resolvedTemplates = normalizeNotificationMessageTemplates(templates);
+  const template = resolvedTemplates[event.messageTemplate || event.type];
+  const outageStartedAt =
+    event.outageStartedAt ||
+    (event.type === 'connection_down' ? event.timestamp : undefined);
+  const downTime =
+    event.downTime ||
+    (outageStartedAt
+      ? formatDowntimeDuration(outageStartedAt, undefined, nowMs)
+      : undefined);
+  const compactDownTime = downTime
+    ?.replace(/(\d+)d 0h$/, '$1d')
+    .replace(/(\d+)h 0m$/, '$1h');
+  const bengaliDownTime = compactDownTime
+    ?.replace(/(\d+)d(?:\s+(\d+)h)?/, (_, days: string, hours?: string) =>
+      `${days} দিন${hours && Number(hours) > 0 ? ` ${hours} ঘণ্টা` : ''}`
+    )
+    .replace(/(\d+)h(?:\s+(\d+)m)?/, (_, hours: string, minutes?: string) =>
+      `${hours} ঘণ্টা${minutes && Number(minutes) > 0 ? ` ${minutes} মিনিট` : ''}`
+    )
+    .replace(/(\d+)m(?:\s+(\d+)s)?/, (_, minutes: string) => `${minutes} মিনিট`)
+    .replace(/(\d+)s/, (_, seconds: string) => `${seconds} সেকেন্ড`);
+  const values: Record<string, string> = {
+    customerName: event.customerName || '—',
+    customerId: event.customerId || '—',
+    pppoeUsername: event.pppoeUsername || '—',
+    ponPort: event.ponPort || '—',
+    tj: event.tjLabel || '—',
+    area: event.area || '—',
+    status: event.statusLabel || '—',
+    downSince: formatDhakaDateTime(outageStartedAt),
+    downTime: compactDownTime || '—',
+    downTimeBn: bengaliDownTime || '—',
+    timestamp: formatDhakaDateTime(event.timestamp),
+  };
+  const applyTemplate = (value: string) =>
+    value.replace(/\{([A-Za-z][A-Za-z0-9]*)\}/g, (placeholder, key: string) =>
+      Object.prototype.hasOwnProperty.call(values, key) ? values[key] : placeholder
+    );
+
+  return {
+    ...event,
+    title: applyTemplate(template.title),
+    body: applyTemplate(template.body),
+    ...(outageStartedAt ? { outageStartedAt } : {}),
+    ...(compactDownTime ? { downTime: compactDownTime } : {}),
+  };
 }
 
 type DbAlertBand = 'normal' | 'weak_loss' | 'critical_loss' | 'high_power';
@@ -247,10 +392,13 @@ export function detectNetworkTransitionEvents(params: {
           title: `Connection Down — ${customerName}`,
           body: `${pppoePrefix}${locText} · ${reason}${dbmText}`,
           customerName,
+          area: matchedCustomer?.area,
           customerId: matchedCustomer?.id,
           pppoeUsername,
           ponPort: next.ponPort,
           tjLabel,
+          outageStartedAt: next.lastUpdatedAt || nowIso,
+          downTime: '0s',
           onuRxDbm: next.onuRxDbm,
           statusLabel: reason,
           timestamp: nowIso,
@@ -260,6 +408,7 @@ export function detectNetworkTransitionEvents(params: {
 
       // B) Back Online
       if (prefs.notifyConnectionOnline && !wasOnline && isOnline) {
+        const outageStartedAt = prev.lastUpdatedAt || undefined;
         events.push({
           id: `online::onu::${key}::${nowIso.slice(0, 16)}`,
           type: 'connection_online',
@@ -267,10 +416,15 @@ export function detectNetworkTransitionEvents(params: {
           title: `Back Online — ${customerName}`,
           body: `${pppoePrefix}${locText} · Online${dbmText}`,
           customerName,
+          area: matchedCustomer?.area,
           customerId: matchedCustomer?.id,
           pppoeUsername,
           ponPort: next.ponPort,
           tjLabel,
+          outageStartedAt,
+          downTime: outageStartedAt
+            ? formatDowntimeDuration(outageStartedAt, undefined, resolvedNowMs)
+            : undefined,
           onuRxDbm: next.onuRxDbm,
           statusLabel: 'Online',
           timestamp: nowIso,
@@ -321,6 +475,7 @@ export function detectNetworkTransitionEvents(params: {
               : `High dB Alert — ${customerName}`,
             body: `${pppoePrefix}${locText} · Power: ${formatDbm(next.onuRxDbm)} (${bandLabel})`,
             customerName,
+            area: matchedCustomer?.area,
             customerId: matchedCustomer?.id,
             pppoeUsername,
             ponPort: next.ponPort,
@@ -367,6 +522,10 @@ export function detectNetworkTransitionEvents(params: {
             nowIso.slice(0, 16)
           );
           if (alreadyNotifiedOutageKeys?.has(outageKey)) continue;
+          const outageStartedAt =
+            next?.offlineSince ||
+            parseRouterOsTimestampIso(next?.lastLog || matchedCustomer?.lastLogout, resolvedNowMs) ||
+            nowIso;
 
           events.push({
             id: `down::pppoe::${uKey}::${nowIso.slice(0, 16)}`,
@@ -375,9 +534,12 @@ export function detectNetworkTransitionEvents(params: {
             title: `Connection Off — ${customerName}`,
             body: `${prev.username}${tjLabel ? ` · ${tjLabel}` : ''} · PPPoE Disconnected${lastLog}`,
             customerName,
+            area: matchedCustomer?.area,
             customerId: matchedCustomer?.id,
             pppoeUsername: prev.username,
             tjLabel,
+            outageStartedAt,
+            downTime: formatDowntimeDuration(outageStartedAt, undefined, resolvedNowMs) || '0s',
             statusLabel: 'PPPoE Offline',
             timestamp: nowIso,
             outageKey,
@@ -411,6 +573,12 @@ export function detectNetworkTransitionEvents(params: {
               next.lastLog || matchedCustomer?.lastLogout,
               resolvedNowMs
             ) || formatOfflineDelayLabel(Math.round(offlineMs / 1000));
+          const outageStartedAt =
+            next.offlineSince ||
+            parseRouterOsTimestampIso(
+              next.lastLog || matchedCustomer?.lastLogout,
+              resolvedNowMs
+            );
 
           events.push({
             id: `down::delay::${uKey}::${next.offlineSince || nowIso.slice(0, 16)}`,
@@ -419,9 +587,12 @@ export function detectNetworkTransitionEvents(params: {
             title: `Connection Off (${downtimeStr}) — ${customerName}`,
             body: `${next.username}${tjLabel ? ` · ${tjLabel}` : ''} · ${downtimeStr} ধরে অফলাইন`,
             customerName,
+            area: matchedCustomer?.area,
             customerId: matchedCustomer?.id,
             pppoeUsername: next.username,
             tjLabel,
+            outageStartedAt,
+            downTime: downtimeStr,
             statusLabel: `Down ${downtimeStr}`,
             timestamp: nowIso,
             outageKey,
@@ -468,6 +639,12 @@ export function detectNetworkTransitionEvents(params: {
         const customerName = matchedCustomer?.name || next.username;
         const tjLabel = formatTjLabel(matchedCustomer?.tjNumber) || undefined;
         const ipPart = next.ipAddress ? ` · IP ${next.ipAddress}` : '';
+        const outageStartedAt =
+          prev.offlineSince ||
+          parseRouterOsTimestampIso(
+            prev.lastLog || matchedCustomer?.lastLogout,
+            resolvedNowMs
+          );
 
         events.push({
           id: `online::pppoe::${uKey}::${nowIso.slice(0, 16)}`,
@@ -476,9 +653,14 @@ export function detectNetworkTransitionEvents(params: {
           title: `User Online — ${customerName}`,
           body: `${next.username}${tjLabel ? ` · ${tjLabel}` : ''} · PPPoE Connected${ipPart}`,
           customerName,
+          area: matchedCustomer?.area,
           customerId: matchedCustomer?.id,
           pppoeUsername: next.username,
           tjLabel,
+          outageStartedAt,
+          downTime: outageStartedAt
+            ? formatDowntimeDuration(outageStartedAt, undefined, resolvedNowMs)
+            : undefined,
           statusLabel: 'PPPoE Online',
           timestamp: nowIso,
         });
@@ -536,10 +718,15 @@ export function buildActiveNetworkAlertsList(params: {
         title: `Connection Down — ${customerName}`,
         body: `${pppoePrefix}${locText} · ${reason}`,
         customerName,
+        area: matchedCustomer?.area,
         customerId: matchedCustomer?.id,
         pppoeUsername,
         ponPort: onu.ponPort,
         tjLabel,
+        outageStartedAt: onu.lastUpdatedAt || undefined,
+        downTime: onu.lastUpdatedAt
+          ? formatDowntimeDuration(onu.lastUpdatedAt)
+          : undefined,
         onuRxDbm: onu.onuRxDbm,
         statusLabel: reason,
         timestamp: onu.lastUpdatedAt || new Date().toISOString(),
@@ -564,6 +751,7 @@ export function buildActiveNetworkAlertsList(params: {
             : `High dB Alert — ${customerName}`,
         body: `${pppoePrefix}${locText} · Power: ${formatDbm(onu.onuRxDbm)}`,
         customerName,
+        area: matchedCustomer?.area,
         customerId: matchedCustomer?.id,
         pppoeUsername,
         ponPort: onu.ponPort,
@@ -593,6 +781,11 @@ export function buildActiveNetworkAlertsList(params: {
       formatDowntimeDuration(session.offlineSince, session.lastLog || matchedCustomer?.lastLogout);
     const statusLabel = downtimeText ? `Down ${downtimeText}` : 'PPPoE Offline';
     const ipPart = session.ipAddress ? ` · IP ${session.ipAddress}` : '';
+    const outageStartedAt =
+      session.offlineSince ||
+      parseRouterOsTimestampIso(
+        session.lastLog || matchedCustomer?.lastLogout
+      );
 
     list.push({
       id: `active::mk::${session.id || userKey}`,
@@ -601,9 +794,12 @@ export function buildActiveNetworkAlertsList(params: {
       title: `Connection Down — ${customerName}`,
       body: `${session.username}${tjLabel ? ` · ${tjLabel}` : ''}${ipPart} · ${statusLabel}`,
       customerName,
+      area: matchedCustomer?.area,
       customerId: matchedCustomer?.id,
       pppoeUsername: session.username,
       tjLabel,
+      outageStartedAt,
+      downTime: downtimeText,
       statusLabel,
       timestamp: session.offlineSince || session.lastSeenAt || new Date().toISOString(),
     });

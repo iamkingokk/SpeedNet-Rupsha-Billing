@@ -34,6 +34,7 @@ export function MobileBottomNav({
     activeSection === 'dataUpload' ||
     activeSection === 'appsScript' ||
     activeSection === 'discord' ||
+    activeSection === 'notifications' ||
     activeSection === 'employees';
 
   return (

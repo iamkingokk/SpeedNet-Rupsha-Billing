@@ -18,6 +18,7 @@ interface HeaderBarProps {
 const SECTION_META: Record<NavSection, { title: string; mobileTitle?: string; subtitle: string }> = {
   dashboard: { title: 'Dashboard', subtitle: 'সারসংক্ষেপ ও মেয়াদ সতর্কতা' },
   dueAlert: { title: 'Due Alert', subtitle: 'বকেয়া ও আসন্ন মেয়াদ' },
+  notifications: { title: 'Live Alerts & Phone Push', subtitle: 'লাইভ এলার্ট ও কাস্টম মেসেজ সেটিংস' },
   accounts: { title: 'Paid Customers', subtitle: 'পেইড গ্রাহক ও ইনভয়েস' },
   paidCustomers: { title: 'Paid Customers', subtitle: 'পেইড গ্রাহক ও ইনভয়েস' },
   customers: { title: 'Customers', subtitle: 'সকল ইন্টারনেট গ্রাহক' },

@@ -41,8 +41,10 @@ import { findMatchingCustomerForSession } from './utils/network';
 import {
   buildSessionOutageKey,
   clampOfflineNotifyDelaySec,
+  DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
   DEFAULT_NETWORK_NOTIFICATION_PREFS,
   detectNetworkTransitionEvents,
+  formatNetworkNotificationEvent,
   isCustomerNotificationEnabled,
   type NetworkNotificationEvent,
   type NetworkNotificationPrefs,
@@ -55,6 +57,10 @@ import {
   subscribeBrowserToWebPush,
 } from './utils/osNotifications';
 import { clearSensitiveLocalCaches } from './utils/securityGuard';
+
+function sameAutoPushConfig(a: AutoPushConfig, b: AutoPushConfig): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
 
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -86,6 +92,7 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
 
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
+  const previousSectionBeforeNotifications = useRef<NavSection>('dashboard');
   const [dueBucketFilter, setDueBucketFilter] = useState<ExpiryCategory | 'all'>('all');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -137,6 +144,10 @@ export default function App() {
     smsGatewayUrl: '',
     smsAdminMobile: '',
     smsRelayDiscord: false,
+    messageTemplates: DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+    employeeRoutingEnabled: false,
+    employeeAlertRoutes: [],
+    stillOfflineFollowupDelaySec: 0,
   });
 
   const seenBroadcastIdsRef = useRef<Set<string>>(
@@ -154,6 +165,9 @@ export default function App() {
     })()
   );
   const broadcastsInitializedRef = useRef(false);
+  const ingestIncomingBroadcastsRef = useRef<
+    (incoming: AdminBroadcastRecord[], triggerAlerts: boolean) => void
+  >(() => {});
 
   const persistSeenBroadcastIds = useCallback(() => {
     try {
@@ -226,6 +240,8 @@ export default function App() {
   offlineDelaySecRef.current = clampOfflineNotifyDelaySec(
     autoPushConfig.offlineNotifyDelaySec ?? notifPrefs.offlineNotifyDelaySec ?? 0
   );
+  const messageTemplatesRef = useRef(autoPushConfig.messageTemplates);
+  messageTemplatesRef.current = autoPushConfig.messageTemplates;
 
   const processNetworkTelemetryUpdate = useCallback(
     (params: {
@@ -236,6 +252,9 @@ export default function App() {
       const { nextSessions, nextCustomers, serverEvents = [] } = params;
       const state = prevTelemetryRef.current;
       const prefs = notifPrefsRef.current;
+      const employeeRoutingEnabled = Boolean(
+        autoPushConfigRef.current.employeeRoutingEnabled
+      );
       const activeScope = linkDownScopeRef.current;
       const activeDelaySec = offlineDelaySecRef.current;
 
@@ -255,7 +274,13 @@ export default function App() {
         return false;
       };
 
-      const portalServerEvents = serverEvents.filter(belongsToPortalCustomer);
+      const portalServerEvents = serverEvents
+        .filter(belongsToPortalCustomer)
+        .filter(
+          (event) =>
+            !employeeRoutingEnabled ||
+            (event.type !== 'connection_down' && event.type !== 'connection_online')
+        );
 
       if (!state.initialized) {
         state.initialized = true;
@@ -270,7 +295,11 @@ export default function App() {
           setNotifEvents((prev) => {
             const existing = new Set(prev.map((p) => p.id));
             const merged = [
-              ...portalServerEvents.filter((s) => !existing.has(s.id)),
+              ...portalServerEvents
+                .filter((s) => !existing.has(s.id))
+                .map((event) =>
+                  formatNetworkNotificationEvent(event, messageTemplatesRef.current)
+                ),
               ...prev,
             ].slice(0, 60);
             persistNotifEvents(merged);
@@ -303,6 +332,9 @@ export default function App() {
         onlyPortalCustomers: true,
         prefs: {
           ...prefs,
+          ...(employeeRoutingEnabled
+            ? { notifyConnectionDown: false, notifyConnectionOnline: false }
+            : {}),
           linkDownScope: activeScope,
           offlineNotifyDelaySec: activeDelaySec,
         },
@@ -330,7 +362,7 @@ export default function App() {
       for (const ev of [...localDetected, ...filteredServerEvents]) {
         if (state.seenEventIds.has(ev.id)) continue;
         state.seenEventIds.add(ev.id);
-        combinedFresh.push(ev);
+        combinedFresh.push(formatNetworkNotificationEvent(ev, messageTemplatesRef.current));
       }
 
       if (combinedFresh.length === 0) return;
@@ -398,18 +430,17 @@ export default function App() {
           setNetworkDiagram(data.networkDiagram);
         }
         if (data.autoPushConfig) {
-          setAutoPushConfig(data.autoPushConfig);
+          if (!sameAutoPushConfig(autoPushConfigRef.current, data.autoPushConfig)) {
+            autoPushConfigRef.current = data.autoPushConfig;
+            messageTemplatesRef.current = data.autoPushConfig.messageTemplates;
+            setAutoPushConfig(data.autoPushConfig);
+          }
         }
         setMikrotikSessions(data.mikrotikSessions || []);
         setNetworkSummary(data.networkSummary);
         setReferenceDate(data.referenceDate || getLocalISODate());
         if (Array.isArray(data.broadcasts)) {
-          setBroadcasts(data.broadcasts);
-          if (!broadcastsInitializedRef.current) {
-            broadcastsInitializedRef.current = true;
-            for (const bc of data.broadcasts) seenBroadcastIdsRef.current.add(bc.id);
-            persistSeenBroadcastIds();
-          }
+          ingestIncomingBroadcastsRef.current(data.broadcasts, true);
         }
         processNetworkTelemetryUpdate({
           nextSessions: data.mikrotikSessions || [],
@@ -422,10 +453,17 @@ export default function App() {
         setRefreshing(false);
       }
     },
-    [persistSeenBroadcastIds, processNetworkTelemetryUpdate, showToast]
+    [processNetworkTelemetryUpdate, showToast]
   );
 
   const selectSection = useCallback((sec: NavSection) => {
+    if (sec === 'notifications') {
+      previousSectionBeforeNotifications.current =
+        activeSection === 'notifications' ? 'dashboard' : activeSection;
+      setNotifDrawerOpen(true);
+    } else {
+      setNotifDrawerOpen(false);
+    }
     setActiveSection(sec);
     if (sec === 'dueAlert') setDueBucketFilter('all');
     try {
@@ -436,7 +474,7 @@ export default function App() {
     } catch {
       // ignore history restrictions
     }
-  }, []);
+  }, [activeSection]);
 
   const handleAuthSuccess = useCallback(
     (emp: EmployeePublic) => {
@@ -450,6 +488,14 @@ export default function App() {
       );
       const firstPermitted = NAV_ITEMS.find((item) => emp.permissions[item.id]);
       const nextSection = hashItem ? hashItem.id : firstPermitted ? firstPermitted.id : 'dashboard';
+      if (nextSection === 'notifications') {
+        previousSectionBeforeNotifications.current =
+          NAV_ITEMS.find((item) => item.id !== 'notifications' && emp.permissions[item.id])?.id ||
+          'dashboard';
+        setNotifDrawerOpen(true);
+      } else {
+        setNotifDrawerOpen(false);
+      }
       setActiveSection(nextSection);
       void loadPortalData();
     },
@@ -629,6 +675,8 @@ export default function App() {
           : {}),
       };
 
+      autoPushConfigRef.current = optimistic;
+      messageTemplatesRef.current = optimistic.messageTemplates;
       setAutoPushConfig(optimistic);
       handleUpdateNotifPrefs({
         ...notifPrefsRef.current,
@@ -649,6 +697,8 @@ export default function App() {
       try {
         const res = await api.updateAutoPushConfig(patch);
         if (seq !== autoPushSeqRef.current) return;
+        autoPushConfigRef.current = res.autoPushConfig;
+        messageTemplatesRef.current = res.autoPushConfig.messageTemplates;
         setAutoPushConfig(res.autoPushConfig);
         handleUpdateNotifPrefs({
           ...notifPrefsRef.current,
@@ -668,6 +718,8 @@ export default function App() {
         showToast('নোটিফিকেশন ও সময়সীমা সেটিংস সেভ হয়েছে।');
       } catch (err) {
         if (seq === autoPushSeqRef.current) {
+          autoPushConfigRef.current = previous;
+          messageTemplatesRef.current = previous.messageTemplates;
           setAutoPushConfig(previous);
           handleUpdateNotifPrefs({
             ...notifPrefsRef.current,
@@ -930,6 +982,15 @@ export default function App() {
   );
 
   const handleOpenNotificationDrawer = useCallback(() => setNotifDrawerOpen(true), []);
+  const handleNotificationDrawerOpenChange = useCallback(
+    (open: boolean) => {
+      setNotifDrawerOpen(open);
+      if (!open && activeSection === 'notifications') {
+        selectSection(previousSectionBeforeNotifications.current);
+      }
+    },
+    [activeSection, selectSection]
+  );
 
   const handleSaveDiagramConfig = useCallback(
     async (patch: Partial<NetworkDiagramConfig>, successMsg?: string) => {
@@ -990,6 +1051,7 @@ export default function App() {
     },
     [broadcastToEvent, persistNotifEvents, persistSeenBroadcastIds, showToast]
   );
+  ingestIncomingBroadcastsRef.current = ingestIncomingBroadcasts;
 
   // Load Push VAPID config + auto-register phone/PC for background Web Push if permission granted
   useEffect(() => {
@@ -1012,7 +1074,11 @@ export default function App() {
         setRegisteredDevicesCount(cfg.registeredDevicesCount);
         setPushDeviceRegistered(cfg.isCurrentEmployeeRegistered);
         if (cfg.autoPushConfig) {
-          setAutoPushConfig(cfg.autoPushConfig);
+          if (!sameAutoPushConfig(autoPushConfigRef.current, cfg.autoPushConfig)) {
+            autoPushConfigRef.current = cfg.autoPushConfig;
+            messageTemplatesRef.current = cfg.autoPushConfig.messageTemplates;
+            setAutoPushConfig(cfg.autoPushConfig);
+          }
         }
         ingestIncomingBroadcasts(cfg.broadcasts || [], false);
 
@@ -1186,28 +1252,45 @@ export default function App() {
         networkSummary.mikrotikMode === 'hybrid');
     const shouldPoll =
       Boolean(notifPrefs.enabled) ||
+      Boolean(autoPushConfig.employeeRoutingEnabled) ||
       Boolean(networkSummary?.mikrotikConfigured) ||
       activeSection === 'networkDiagram' ||
       activeSection === 'mikrotik';
     if (!shouldPoll) return;
 
-    const baseIntervalMs = notifPrefs.enabled ? 20_000 : 30_000;
+    const baseIntervalMs =
+      notifPrefs.enabled || autoPushConfig.employeeRoutingEnabled ? 20_000 : 30_000;
     const mkPollMs =
       networkSummary?.mikrotikConfigured && networkSummary.mikrotikPollingSec
         ? Math.max(3_000, networkSummary.mikrotikPollingSec * 1000)
         : null;
     // When SSE is active, fallback poll stays gentle so Customer clicks stay snappy
-    const intervalMs = liveStreamConnected
-      ? 25_000
-      : mkPollMs && (activeSection === 'mikrotik' || activeSection === 'networkDiagram')
-        ? Math.min(baseIntervalMs, mkPollMs)
-        : baseIntervalMs;
+    const intervalMs = autoPushConfig.employeeRoutingEnabled
+      ? Math.max(20_000, mkPollMs || 0, liveStreamConnected ? 25_000 : 0)
+      : liveStreamConnected
+        ? 25_000
+        : mkPollMs && (activeSection === 'mikrotik' || activeSection === 'networkDiagram')
+          ? Math.min(baseIntervalMs, mkPollMs)
+          : baseIntervalMs;
     const timer = window.setInterval(async () => {
       try {
-        const data = await api.getPortalData(Boolean(hasPullApi) && !liveStreamConnected);
+        const shouldRefreshNetwork =
+          Boolean(hasPullApi) &&
+          (!liveStreamConnected || Boolean(autoPushConfig.employeeRoutingEnabled));
+        const data = await api.getPortalData(shouldRefreshNetwork);
         setCustomers(data.customers);
         setMikrotikSessions(data.mikrotikSessions || []);
         setNetworkSummary(data.networkSummary);
+        if (data.autoPushConfig) {
+          if (!sameAutoPushConfig(autoPushConfigRef.current, data.autoPushConfig)) {
+            autoPushConfigRef.current = data.autoPushConfig;
+            messageTemplatesRef.current = data.autoPushConfig.messageTemplates;
+            setAutoPushConfig(data.autoPushConfig);
+          }
+        }
+        if (Array.isArray(data.broadcasts)) {
+          ingestIncomingBroadcastsRef.current(data.broadcasts, true);
+        }
         processNetworkTelemetryUpdate({
           nextSessions: data.mikrotikSessions || [],
           nextCustomers: data.customers,
@@ -1227,6 +1310,7 @@ export default function App() {
     networkSummary?.mikrotikMode,
     networkSummary?.mikrotikPollingSec,
     notifPrefs.enabled,
+    autoPushConfig.employeeRoutingEnabled,
     processNetworkTelemetryUpdate,
   ]);
 
@@ -1358,7 +1442,8 @@ export default function App() {
                   : undefined
               }
               externalOpen={notifDrawerOpen}
-              onExternalOpenChange={setNotifDrawerOpen}
+              onExternalOpenChange={handleNotificationDrawerOpenChange}
+              focusTemplates={activeSection === 'notifications'}
             />
           }
           onToggleTheme={() => setDarkMode((d) => !d)}

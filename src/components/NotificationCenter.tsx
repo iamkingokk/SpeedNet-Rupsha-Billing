@@ -35,14 +35,18 @@ import type {
   EmployeePublic,
   LinkDownAlertScope,
   MikrotikSession,
+  NotificationMessageTemplates,
   PushDevicePublic,
   VsolOnuRecord,
 } from '../types/portal';
 import {
   buildActiveNetworkAlertsList,
   clampOfflineNotifyDelaySec,
+  DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+  formatNetworkNotificationEvent,
   formatOfflineDelayLabel,
   isCustomerNotificationEnabled,
+  normalizeNotificationMessageTemplates,
   type NetworkNotificationEvent,
   type NetworkNotificationPrefs,
 } from '../utils/networkNotifications';
@@ -97,6 +101,7 @@ interface NotificationCenterProps {
   /** Optional external open/close control (e.g. from MobileBottomNav Alerts button) */
   externalOpen?: boolean;
   onExternalOpenChange?: (open: boolean) => void;
+  focusTemplates?: boolean;
 }
 
 const QUICK_BROADCAST_TEMPLATES: Array<{
@@ -154,6 +159,75 @@ const QUICK_BROADCAST_TEMPLATES: Array<{
   },
 ];
 
+const MESSAGE_TEMPLATE_SECTIONS: Array<{
+  type: keyof NotificationMessageTemplates;
+  label: string;
+  description: string;
+  statusLabel: string;
+}> = [
+  {
+    type: 'connection_down',
+    label: 'Link Down',
+    description: 'কানেকশন বন্ধ হলে staff phone, browser alert, SMS ও Discord relay-তে যাবে।',
+    statusLabel: 'PPPoE Offline',
+  },
+  {
+    type: 'connection_online',
+    label: 'Back Online',
+    description: 'কানেকশন আবার চালু হলে পাঠানো হবে।',
+    statusLabel: 'PPPoE Online',
+  },
+  {
+    type: 'connection_still_offline',
+    label: 'Still Offline Follow-up',
+    description: 'নির্ধারিত সময়েও customer online না হলে একবার পাঠানো হবে।',
+    statusLabel: 'PPPoE Offline',
+  },
+];
+
+const MESSAGE_TEMPLATE_PREVIEW_EVENT: NetworkNotificationEvent = {
+  id: 'template-preview',
+  type: 'connection_down',
+  severity: 'critical',
+  title: '',
+  body: '',
+  customerName: 'Rahim Uddin',
+  area: 'Rupsha East',
+  customerId: 'sample-customer',
+  pppoeUsername: 'rahim15000@sp',
+  ponPort: 'EPON0/1',
+  tjLabel: 'TJ-02',
+  outageStartedAt: '2026-12-14T16:30:00.000Z',
+  downTime: '45m 10s',
+  statusLabel: 'PPPoE Offline',
+  timestamp: '2026-12-14T17:15:10.000Z',
+};
+
+function splitDelaySeconds(seconds: number): { hours: string; minutes: string } {
+  const safeSeconds = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  return {
+    hours: String(Math.floor(safeSeconds / 3600)),
+    minutes: String(Math.floor((safeSeconds % 3600) / 60)),
+  };
+}
+
+function parseDelaySeconds(hours: string, minutes: string): number | undefined {
+  const parsedHours = Number(hours || 0);
+  const parsedMinutes = Number(minutes || 0);
+  if (
+    !Number.isInteger(parsedHours) ||
+    parsedHours < 0 ||
+    parsedHours > 24 ||
+    !Number.isInteger(parsedMinutes) ||
+    parsedMinutes < 0 ||
+    parsedMinutes > 59 ||
+    (parsedHours === 24 && parsedMinutes > 0)
+  ) {
+    return undefined;
+  }
+  return parsedHours * 3600 + parsedMinutes * 60;
+}
+
 function formatRelativeTime(iso: string): string {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return '';
@@ -164,11 +238,15 @@ function formatRelativeTime(iso: string): string {
   return new Date(ts).toLocaleDateString();
 }
 
-function buildPayloadFromNetworkEvent(item: NetworkNotificationEvent): {
+function buildPayloadFromNetworkEvent(
+  item: NetworkNotificationEvent,
+  templates?: NotificationMessageTemplates
+): {
   title: string;
   body: string;
   priority: BroadcastPriority;
 } {
+  const formatted = formatNetworkNotificationEvent(item, templates);
   const priority: BroadcastPriority =
     item.type === 'connection_down' || item.severity === 'critical'
       ? 'urgent'
@@ -176,25 +254,17 @@ function buildPayloadFromNetworkEvent(item: NetworkNotificationEvent): {
         ? 'warning'
         : 'info';
 
-  if (item.type === 'admin_broadcast') {
+  if (formatted.type === 'admin_broadcast') {
     return {
-      title: item.title,
-      body: item.body,
+      title: formatted.title,
+      body: formatted.body,
       priority,
     };
   }
 
-  const parts = [
-    item.pppoeUsername ? `PPPoE: ${item.pppoeUsername}` : null,
-    item.ponPort || null,
-    item.tjLabel || null,
-    item.onuRxDbm !== undefined && item.onuRxDbm !== null ? `ONU Rx: ${item.onuRxDbm.toFixed(2)} dBm` : null,
-    item.statusLabel || null,
-  ].filter(Boolean);
-
   return {
-    title: item.title || `${item.customerName} — ${item.statusLabel}`,
-    body: parts.length > 0 ? `${item.customerName} · ${parts.join(' · ')}` : item.body,
+    title: formatted.title,
+    body: formatted.body,
     priority,
   };
 }
@@ -227,6 +297,7 @@ export function NotificationCenter({
   onOpenDiagram,
   externalOpen,
   onExternalOpenChange,
+  focusTemplates = false,
 }: NotificationCenterProps) {
   const isAdmin = employee.role === 'Admin';
   const [internalOpen, setInternalOpen] = useState(false);
@@ -236,8 +307,28 @@ export function NotificationCenter({
     onExternalOpenChange?.(next);
   };
 
-  const [activeTab, setActiveTab] = useState<'broadcast' | 'events' | 'active'>(
+  const [activeTab, setActiveTab] = useState<'broadcast' | 'events' | 'active' | 'templates'>(
     isAdmin ? 'broadcast' : 'events'
+  );
+  const [messageTemplatesDraft, setMessageTemplatesDraft] =
+    useState<NotificationMessageTemplates>(() =>
+      normalizeNotificationMessageTemplates(autoPushConfig.messageTemplates)
+    );
+  const [employeeRoutingEnabledDraft, setEmployeeRoutingEnabledDraft] = useState(
+    Boolean(autoPushConfig.employeeRoutingEnabled)
+  );
+  const [employeeRouteDrafts, setEmployeeRouteDrafts] = useState<
+    Record<string, { hours: string; minutes: string }>
+  >(() =>
+    Object.fromEntries(
+      (autoPushConfig.employeeAlertRoutes || []).map((route) => [
+        route.employeeId,
+        splitDelaySeconds(route.delaySec),
+      ])
+    )
+  );
+  const [followupDelayDraft, setFollowupDelayDraft] = useState(() =>
+    splitDelaySeconds(autoPushConfig.stillOfflineFollowupDelaySec || 0)
   );
   const [permission, setPermission] = useState<OsNotificationPermission>(
     () => getOsNotificationSupport().permission
@@ -260,6 +351,37 @@ export function NotificationCenter({
     setSmsGatewayDraft(autoPushConfig.smsGatewayUrl || '');
     setSmsAdminMobileDraft(autoPushConfig.smsAdminMobile || '');
   }, [autoPushConfig.smsAdminMobile, autoPushConfig.smsGatewayUrl]);
+
+  useEffect(() => {
+    setMessageTemplatesDraft(
+      normalizeNotificationMessageTemplates(autoPushConfig.messageTemplates)
+    );
+  }, [autoPushConfig.messageTemplates]);
+
+  useEffect(() => {
+    setEmployeeRoutingEnabledDraft(Boolean(autoPushConfig.employeeRoutingEnabled));
+    setEmployeeRouteDrafts(
+      Object.fromEntries(
+        (autoPushConfig.employeeAlertRoutes || []).map((route) => [
+          route.employeeId,
+          splitDelaySeconds(route.delaySec),
+        ])
+      )
+    );
+    setFollowupDelayDraft(
+      splitDelaySeconds(autoPushConfig.stillOfflineFollowupDelaySec || 0)
+    );
+  }, [
+    autoPushConfig.employeeAlertRoutes,
+    autoPushConfig.employeeRoutingEnabled,
+    autoPushConfig.stillOfflineFollowupDelaySec,
+  ]);
+
+  useEffect(() => {
+    if (open && focusTemplates && isAdmin) {
+      setActiveTab('templates');
+    }
+  }, [focusTemplates, isAdmin, open]);
 
   // Admin broadcast composer state
   const [bcTitle, setBcTitle] = useState('');
@@ -519,6 +641,72 @@ export function NotificationCenter({
     }
   }
 
+  async function handleSaveMessageTemplates() {
+    setStatusMsg(null);
+    setAutoPushSaving(true);
+    try {
+      await onUpdateAutoPushConfig({
+        messageTemplates: normalizeNotificationMessageTemplates(messageTemplatesDraft),
+      });
+      setStatusMsg('✅ অটো Link-Down / Online message template সেভ হয়েছে।');
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Message template সেভ করা যায়নি।');
+    } finally {
+      setAutoPushSaving(false);
+    }
+  }
+
+  async function handleSaveEmployeeRouting() {
+    setStatusMsg(null);
+    const employeeAlertRoutes = Object.entries(employeeRouteDrafts).map(
+      ([employeeId, delay]) => {
+        const delaySec = parseDelaySeconds(delay.hours, delay.minutes);
+        return { employeeId, delaySec };
+      }
+    );
+    if (employeeAlertRoutes.some((route) => route.delaySec === undefined)) {
+      setStatusMsg('প্রতিটি employee-র delay সঠিকভাবে দিন (ঘণ্টা ০–২৪, মিনিট ০–৫৯)।');
+      return;
+    }
+
+    const stillOfflineFollowupDelaySec = parseDelaySeconds(
+      followupDelayDraft.hours,
+      followupDelayDraft.minutes
+    );
+    if (stillOfflineFollowupDelaySec === undefined) {
+      setStatusMsg('Follow-up delay সঠিকভাবে দিন (ঘণ্টা ০–২৪, মিনিট ০–৫৯)।');
+      return;
+    }
+    if (
+      stillOfflineFollowupDelaySec > 0 &&
+      employeeAlertRoutes.some(
+        (route) =>
+          route.delaySec !== undefined &&
+          stillOfflineFollowupDelaySec <= route.delaySec
+      )
+    ) {
+      setStatusMsg('Follow-up সময় প্রতিটি employee-র প্রথম alert delay-এর চেয়ে বেশি হতে হবে।');
+      return;
+    }
+
+    setAutoPushSaving(true);
+    try {
+      await onUpdateAutoPushConfig({
+        employeeRoutingEnabled: employeeRoutingEnabledDraft,
+        employeeAlertRoutes: employeeAlertRoutes.map((route) => ({
+          employeeId: route.employeeId,
+          delaySec: route.delaySec!,
+        })),
+        stillOfflineFollowupDelaySec,
+      });
+      setStatusMsg('✅ Employee alert routing সেভ হয়েছে।');
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Employee routing সেভ করা যায়নি।');
+    } finally {
+      setAutoPushSaving(false);
+    }
+  }
+
   async function handleSaveSmsSettings() {
     setStatusMsg(null);
     await handleUpdateServerAutoPush({
@@ -665,7 +853,7 @@ export function NotificationCenter({
     setStatusMsg(null);
     setBroadcastFeedback(null);
     try {
-      const built = buildPayloadFromNetworkEvent(item);
+      const built = buildPayloadFromNetworkEvent(item, autoPushConfig.messageTemplates);
       await dispatchBroadcastPayload({
         title: built.title,
         body: built.body,
@@ -683,7 +871,7 @@ export function NotificationCenter({
 
   // Prefill composer with Live Log / Issue so Admin can edit or target a specific employee
   function handlePrefillFromItem(item: NetworkNotificationEvent) {
-    const built = buildPayloadFromNetworkEvent(item);
+    const built = buildPayloadFromNetworkEvent(item, autoPushConfig.messageTemplates);
     setBcTitle(built.title);
     setBcBody(built.body);
     setBcPriority(built.priority);
@@ -704,10 +892,12 @@ export function NotificationCenter({
         downCount > 0 ? `${downCount} Down/LOS` : null,
         dbCount > 0 ? `${dbCount} High dB` : null,
       ].filter(Boolean);
-      const lines = activeAlerts.slice(0, 6).map((a, idx) => {
-        const idTag = a.pppoeUsername ? ` (${a.pppoeUsername})` : '';
-        const loc = [a.ponPort, a.tjLabel].filter(Boolean).join(' ');
-        return `${idx + 1}. ${a.customerName}${idTag}${loc ? ` [${loc}]` : ''} — ${a.statusLabel}`;
+      const lines = activeAlerts.slice(0, 6).map((alert, idx) => {
+        const formatted = formatNetworkNotificationEvent(
+          alert,
+          autoPushConfig.messageTemplates
+        );
+        return `${idx + 1}. ${formatted.title}\n${formatted.body}`;
       });
       if (activeAlerts.length > 6) {
         lines.push(`...আরো ${activeAlerts.length - 6}টি ইস্যু MikroTik API পেজে দেখুন।`);
@@ -932,7 +1122,11 @@ export function NotificationCenter({
 
               {/* Sticky Navigation Tabs Bar (always reachable on mobile without scrolling!) */}
               <div className="px-4 sm:px-5 py-2.5 border-b border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/90 shrink-0">
-                <div className="inline-flex rounded-xl bg-slate-200/75 dark:bg-slate-800 p-1 w-full gap-1">
+                <div
+                  className={`rounded-xl bg-slate-200/75 dark:bg-slate-800 p-1 w-full gap-1 ${
+                    isAdmin ? 'grid grid-cols-4' : 'grid grid-cols-3'
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={() => setActiveTab('broadcast')}
@@ -967,6 +1161,19 @@ export function NotificationCenter({
                   >
                     Issues ({activeAlerts.length})
                   </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('templates')}
+                      className={`flex-1 rounded-lg px-1.5 py-2 text-[11px] sm:text-xs font-extrabold transition-colors touch-manipulation ${
+                        activeTab === 'templates'
+                          ? 'bg-white dark:bg-slate-900 text-violet-700 dark:text-violet-300 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      Message Setup
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1681,8 +1888,292 @@ export function NotificationCenter({
                   </div>
                 )}
 
+                {activeTab === 'templates' && isAdmin && (
+                  <div className="space-y-4 pb-2">
+                    <div className="rounded-2xl border border-violet-200 dark:border-violet-900/60 bg-violet-50/70 dark:bg-violet-950/25 p-3.5 space-y-2">
+                      <p className="text-xs font-extrabold text-slate-900 dark:text-white">
+                        অটো notification message নিজের মতো সাজান
+                      </p>
+                      <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                        এই template Auto Phone Push, browser alert, Link-Down SMS এবং Discord relay-তে ব্যবহার হবে।
+                        নিচের placeholder-গুলো message-এর যেখানে দরকার বসান:
+                      </p>
+                      <p className="font-mono-num text-[10px] leading-relaxed text-violet-800 dark:text-violet-200 break-words">
+                        {'{customerName}'} {'{pppoeUsername}'} {'{status}'} {'{downTime}'} {'{downTimeBn}'} {'{downSince}'} {'{tj}'} {'{area}'} {'{ponPort}'} {'{timestamp}'}
+                      </p>
+                      <p className="text-[10.5px] leading-relaxed text-amber-700 dark:text-amber-300">
+                        Optical Signal রাখা হয়নি: MikroTik PPPoE session থেকে ONU optical power পাওয়া যায় না; এই notification flow-তে OLT optical data যুক্ত নেই।
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMessageTemplatesDraft(DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES)
+                        }
+                        className="text-[11px] font-bold text-violet-700 dark:text-violet-300 underline underline-offset-2"
+                      >
+                        Restore default messages
+                      </button>
+                    </div>
+
+                    <section className="rounded-2xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/60 dark:bg-blue-950/20 p-3.5 space-y-3">
+                      <div className="flex items-start gap-2">
+                        <input
+                          id="employee-alert-routing"
+                          type="checkbox"
+                          checked={employeeRoutingEnabledDraft}
+                          onChange={(e) => setEmployeeRoutingEnabledDraft(e.target.checked)}
+                          className="mt-0.5 h-4 w-4 accent-blue-600"
+                        />
+                        <label htmlFor="employee-alert-routing" className="space-y-1">
+                          <span className="block text-xs font-extrabold text-slate-900 dark:text-white">
+                            Employee-specific outage alerts
+                          </span>
+                          <span className="block text-[10.5px] leading-relaxed text-slate-600 dark:text-slate-300">
+                            চালু হলে Admin-রা সঙ্গে সঙ্গে alert পাবেন। বেছে নেওয়া employee-রা নিচের delay অনুযায়ী পাবেন; customer আগে online হলে বাকি alert বাতিল হবে। Phone Push পেতে employee account দিয়ে phone/browser-এ login করে notification permission দিতে হবে।
+                          </span>
+                        </label>
+                      </div>
+
+                      {employeeRoutingEnabledDraft && (
+                        <>
+                          <div className="space-y-2">
+                            <p className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                              যেসব employee-কে alert পাঠাবেন
+                            </p>
+                            {employees
+                              .filter(
+                                (emp) =>
+                                  emp.active &&
+                                  emp.role !== 'Admin' &&
+                                  emp.permissions.notifications
+                              )
+                              .map((emp) => {
+                                const delay = employeeRouteDrafts[emp.id];
+                                const selected = Boolean(delay);
+                                const currentDelay = delay || { hours: '0', minutes: '0' };
+                                return (
+                                  <div
+                                    key={emp.id}
+                                    className="flex flex-wrap items-center gap-2 rounded-xl border border-blue-100 dark:border-blue-900/50 bg-white/80 dark:bg-slate-900/60 p-2"
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={selected}
+                                      onChange={(e) =>
+                                        setEmployeeRouteDrafts((prev) => {
+                                          const next = { ...prev };
+                                          if (e.target.checked) {
+                                            next[emp.id] = { hours: '0', minutes: '0' };
+                                          } else {
+                                            delete next[emp.id];
+                                          }
+                                          return next;
+                                        })
+                                      }
+                                      aria-label={`Send alerts to ${emp.name}`}
+                                      className="h-4 w-4 accent-blue-600"
+                                    />
+                                    <span className="min-w-[130px] flex-1 text-[11px] font-semibold text-slate-800 dark:text-slate-100">
+                                      {emp.name}
+                                      <span className="ml-1 text-[9px] text-slate-500">
+                                        {emp.role}
+                                      </span>
+                                    </span>
+                                    <label className="flex items-center gap-1 text-[10px] text-slate-600 dark:text-slate-300">
+                                      ঘণ্টা
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        max="24"
+                                        value={currentDelay.hours}
+                                        disabled={!selected}
+                                        onChange={(e) =>
+                                          setEmployeeRouteDrafts((prev) => ({
+                                            ...prev,
+                                            [emp.id]: {
+                                              ...currentDelay,
+                                              hours: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                        className="w-14 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-center disabled:opacity-40"
+                                      />
+                                    </label>
+                                    <label className="flex items-center gap-1 text-[10px] text-slate-600 dark:text-slate-300">
+                                      মিনিট
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        max="59"
+                                        value={currentDelay.minutes}
+                                        disabled={!selected}
+                                        onChange={(e) =>
+                                          setEmployeeRouteDrafts((prev) => ({
+                                            ...prev,
+                                            [emp.id]: {
+                                              ...currentDelay,
+                                              minutes: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                        className="w-14 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-center disabled:opacity-40"
+                                      />
+                                    </label>
+                                  </div>
+                                );
+                              })}
+                            {employees.filter(
+                              (emp) =>
+                                emp.active &&
+                                emp.role !== 'Admin' &&
+                                emp.permissions.notifications
+                            ).length === 0 && (
+                              <p className="text-[10px] text-amber-700 dark:text-amber-300">
+                                নির্বাচনের জন্য active non-admin employee-র Notification permission চালু থাকতে হবে।
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 dark:border-amber-900/50 bg-amber-50/80 dark:bg-amber-950/20 p-2.5">
+                            <span className="flex-1 text-[10.5px] font-semibold text-slate-700 dark:text-slate-200">
+                              Still Offline follow-up (offline হওয়ার সময় থেকে; ০ দিলে বন্ধ)
+                            </span>
+                            <label className="flex items-center gap-1 text-[10px]">
+                              ঘণ্টা
+                              <input
+                                type="number"
+                                min="0"
+                                max="24"
+                                value={followupDelayDraft.hours}
+                                onChange={(e) =>
+                                  setFollowupDelayDraft((prev) => ({
+                                    ...prev,
+                                    hours: e.target.value,
+                                  }))
+                                }
+                                className="w-14 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-center"
+                              />
+                            </label>
+                            <label className="flex items-center gap-1 text-[10px]">
+                              মিনিট
+                              <input
+                                type="number"
+                                min="0"
+                                max="59"
+                                value={followupDelayDraft.minutes}
+                                onChange={(e) =>
+                                  setFollowupDelayDraft((prev) => ({
+                                    ...prev,
+                                    minutes: e.target.value,
+                                  }))
+                                }
+                                className="w-14 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-center"
+                              />
+                            </label>
+                          </div>
+                          <p className="text-[10px] leading-relaxed text-slate-500 dark:text-slate-400">
+                            Follow-up একই নির্বাচিত employee-দের একবার যাবে। Follow-up সময় প্রতিটি employee-র প্রথম delay-এর চেয়ে বেশি রাখুন। Existing SMS ও Discord relay আগের global destination-এই থাকবে।
+                          </p>
+                        </>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveEmployeeRouting()}
+                        disabled={autoPushSaving}
+                        className="rounded-xl bg-blue-600 px-3 py-2 text-[10.5px] font-extrabold text-white hover:bg-blue-700 disabled:opacity-50"
+                      >
+                        {autoPushSaving ? 'Saving…' : 'Save Employee Routing'}
+                      </button>
+                    </section>
+
+                    {MESSAGE_TEMPLATE_SECTIONS.map((section) => {
+                      const preview = formatNetworkNotificationEvent(
+                        {
+                          ...MESSAGE_TEMPLATE_PREVIEW_EVENT,
+                          type:
+                            section.type === 'connection_still_offline'
+                              ? 'connection_down'
+                              : section.type,
+                          ...(section.type === 'connection_still_offline'
+                            ? { messageTemplate: 'connection_still_offline' as const }
+                            : {}),
+                          statusLabel: section.statusLabel,
+                        },
+                        messageTemplatesDraft
+                      );
+                      const template = messageTemplatesDraft[section.type];
+                      return (
+                        <section
+                          key={section.type}
+                          className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 space-y-3"
+                        >
+                          <div>
+                            <h3 className="text-xs font-extrabold text-slate-900 dark:text-white">
+                              {section.label}
+                            </h3>
+                            <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
+                              {section.description}
+                            </p>
+                          </div>
+                          <label className="block space-y-1">
+                            <span className="text-[10.5px] font-bold text-slate-600 dark:text-slate-300">
+                              Message title
+                            </span>
+                            <input
+                              value={template.title}
+                              maxLength={240}
+                              onChange={(e) =>
+                                setMessageTemplatesDraft((prev) => ({
+                                  ...prev,
+                                  [section.type]: {
+                                    ...prev[section.type],
+                                    title: e.target.value,
+                                  },
+                                }))
+                              }
+                              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-semibold"
+                            />
+                          </label>
+                          <label className="block space-y-1">
+                            <span className="text-[10.5px] font-bold text-slate-600 dark:text-slate-300">
+                              Message body
+                            </span>
+                            <textarea
+                              value={template.body}
+                              maxLength={1800}
+                              rows={5}
+                              onChange={(e) =>
+                                setMessageTemplatesDraft((prev) => ({
+                                  ...prev,
+                                  [section.type]: {
+                                    ...prev[section.type],
+                                    body: e.target.value,
+                                  },
+                                }))
+                              }
+                              className="w-full resize-y rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-semibold leading-relaxed"
+                            />
+                          </label>
+                          <div className="rounded-xl border border-violet-200/80 dark:border-violet-900/50 bg-violet-50/55 dark:bg-violet-950/15 p-3 space-y-1">
+                            <p className="text-[10px] font-extrabold uppercase tracking-wide text-violet-700 dark:text-violet-300">
+                              Preview
+                            </p>
+                            <p className="text-xs font-bold text-slate-900 dark:text-white">
+                              {preview.title}
+                            </p>
+                            <p className="whitespace-pre-wrap break-words text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                              {preview.body}
+                            </p>
+                          </div>
+                        </section>
+                      );
+                    })}
+                  </div>
+                )}
+
                 {/* TAB 2 & 3: LIVE LOG + ACTIVE ISSUES (WITH 1-CLICK SEND TO STAFF!) */}
-                {activeTab !== 'broadcast' && (
+                {(activeTab === 'events' || activeTab === 'active') && (
                   <div className="space-y-3 pb-2">
                     {/* Admin 1-Click Summary Push Bar for Live Log or Active Issues */}
                     {isAdmin && activeTab === 'events' && events.length > 0 && (
@@ -1993,7 +2484,17 @@ export function NotificationCenter({
 
               {/* Sticky Bottom Footer Action Bar — ALWAYS visible & tappable on Mobile Phones! */}
               <div className="px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0 space-y-2">
-                {activeTab === 'broadcast' && isAdmin ? (
+                {activeTab === 'templates' && isAdmin ? (
+                  <button
+                    type="button"
+                    disabled={autoPushSaving}
+                    onClick={() => void handleSaveMessageTemplates()}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 disabled:opacity-60 py-3 px-4 text-sm sm:text-xs font-extrabold text-white shadow-md active:scale-[0.99] transition-all touch-manipulation"
+                  >
+                    <Check className="h-4 w-4" />
+                    {autoPushSaving ? 'Saving Message Setup...' : 'Save Message Setup'}
+                  </button>
+                ) : activeTab === 'broadcast' && isAdmin ? (
                   <button
                     type="submit"
                     form="admin-broadcast-form"

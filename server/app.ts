@@ -7,6 +7,7 @@ import {
   createSeedData,
   ROLE_PERMISSION_PRESETS,
   type PortalDatabase,
+  type PendingNetworkAlertDelivery,
   type StoredEmployee,
 } from './seedData.js';
 import {
@@ -98,6 +99,7 @@ import type {
   AutoPushConfig,
   Customer,
   EmployeePublic,
+  EmployeeNetworkAlertRoute,
   EmployeeRole,
   LinkDownAlertScope,
   MikrotikConnectionMode,
@@ -106,6 +108,7 @@ import type {
   MikrotikSyslogTopic,
   NavSection,
   NetworkDiagramConfig,
+  NetworkNotificationEventItem,
   PaymentMethod,
   PaymentReceipt,
   PonArea,
@@ -124,15 +127,25 @@ import {
   parseFlexibleDate,
 } from '../src/utils/billing.js';
 import {
+  findMatchingCustomerForSession,
+  formatDowntimeDuration,
   normalizeMacAddress,
   parseMikrotikSessionsPayload,
 } from '../src/utils/network.js';
 import {
   buildSessionOutageKey,
   clampOfflineNotifyDelaySec,
+  DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
   detectNetworkTransitionEvents,
+  formatNetworkNotificationEvent,
+  isCustomerNotificationEnabled,
+  normalizeNotificationMessageTemplates,
   type NetworkNotificationEvent,
 } from '../src/utils/networkNotifications.js';
+import {
+  partitionDueNetworkAlertDeliveries,
+  planPendingNetworkAlertDeliveries,
+} from './networkAlertRouting.js';
 import { createDefaultPonGroups, formatTjLabel } from '../src/utils/pon.js';
 import { inferPaymentDateFromUpload, mergeUploadedCustomers } from '../src/utils/uploadMerge.js';
 
@@ -192,7 +205,7 @@ function toPublicEmployee(emp: StoredEmployee): EmployeePublic {
     mobile: emp.mobile,
     role: emp.role,
     active: emp.active,
-    permissions: { ...emp.permissions },
+    permissions: sanitizePermissions(emp.permissions),
     createdAt: emp.createdAt,
   };
 }
@@ -833,7 +846,10 @@ function getAuthenticatedEmployee(
       const verified = verifySessionToken(token);
       if (verified) {
         const emp = db.employees.find((e) => e.id === verified.employeeId && e.active);
-        if (emp) return { employee: emp, viaCookie: false };
+        if (emp) {
+          emp.permissions = sanitizePermissions(emp.permissions);
+          return { employee: emp, viaCookie: false };
+        }
       }
     }
   }
@@ -843,7 +859,10 @@ function getAuthenticatedEmployee(
     const verified = verifySessionToken(cookieToken);
     if (verified) {
       const emp = db.employees.find((e) => e.id === verified.employeeId && e.active);
-      if (emp) return { employee: emp, viaCookie: true };
+      if (emp) {
+        emp.permissions = sanitizePermissions(emp.permissions);
+        return { employee: emp, viaCookie: true };
+      }
     }
   }
 
@@ -918,6 +937,7 @@ function sanitizePermissions(input: unknown): SectionPermissions {
   return {
     dashboard: Boolean(obj.dashboard),
     dueAlert: Boolean(obj.dueAlert),
+    notifications: obj.notifications === undefined ? true : Boolean(obj.notifications),
     accounts: Boolean(obj.accounts),
     paidCustomers: Boolean(obj.paidCustomers),
     customers: Boolean(obj.customers),
@@ -936,6 +956,7 @@ const VALID_ROLES: EmployeeRole[] = ['Admin', 'Accounts', 'Collector', 'Support'
 
 let discordScheduleInFlight = false;
 let networkSyncInFlight = false;
+let networkAlertDeliveryInFlight = false;
 const DEFAULT_AUTO_PUSH_CONFIG: AutoPushConfig = {
   enabled: true,
   notifyConnectionDown: true,
@@ -948,7 +969,49 @@ const DEFAULT_AUTO_PUSH_CONFIG: AutoPushConfig = {
   smsGatewayUrl: '',
   smsAdminMobile: '',
   smsRelayDiscord: false,
+  messageTemplates: DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+  employeeRoutingEnabled: false,
+  employeeAlertRoutes: [],
+  stillOfflineFollowupDelaySec: 0,
 };
+
+function parseEmployeeAlertRoutes(
+  input: unknown
+): EmployeeNetworkAlertRoute[] | undefined {
+  if (!Array.isArray(input) || input.length > 200) return undefined;
+  const activeEmployeeIds = new Set(
+    db.employees
+      .filter(
+        (employee) =>
+          employee.active &&
+          employee.role !== 'Admin' &&
+          sanitizePermissions(employee.permissions).notifications
+      )
+      .map((employee) => employee.id)
+  );
+  const seen = new Set<string>();
+  const routes: EmployeeNetworkAlertRoute[] = [];
+  for (const raw of input) {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const route = raw as Record<string, unknown>;
+    const employeeId = typeof route.employeeId === 'string' ? route.employeeId.trim() : '';
+    const delaySec = route.delaySec;
+    if (
+      !employeeId ||
+      !activeEmployeeIds.has(employeeId) ||
+      seen.has(employeeId) ||
+      typeof delaySec !== 'number' ||
+      !Number.isInteger(delaySec) ||
+      delaySec < 0 ||
+      delaySec > 86_400
+    ) {
+      return undefined;
+    }
+    seen.add(employeeId);
+    routes.push({ employeeId, delaySec });
+  }
+  return routes;
+}
 
 function getResolvedAutoPushConfig(): AutoPushConfig {
   const saved = db.autoPushConfig;
@@ -988,6 +1051,17 @@ function getResolvedAutoPushConfig(): AutoPushConfig {
     smsGatewayUrl: typeof saved.smsGatewayUrl === 'string' ? saved.smsGatewayUrl : '',
     smsAdminMobile: typeof saved.smsAdminMobile === 'string' ? saved.smsAdminMobile : '',
     smsRelayDiscord: Boolean(saved.smsRelayDiscord),
+    messageTemplates: normalizeNotificationMessageTemplates(saved.messageTemplates),
+    employeeRoutingEnabled:
+      typeof saved.employeeRoutingEnabled === 'boolean'
+        ? saved.employeeRoutingEnabled
+        : DEFAULT_AUTO_PUSH_CONFIG.employeeRoutingEnabled,
+    employeeAlertRoutes:
+      parseEmployeeAlertRoutes(saved.employeeAlertRoutes) ||
+      DEFAULT_AUTO_PUSH_CONFIG.employeeAlertRoutes,
+    stillOfflineFollowupDelaySec: clampOfflineNotifyDelaySec(
+      saved.stillOfflineFollowupDelaySec ?? DEFAULT_AUTO_PUSH_CONFIG.stillOfflineFollowupDelaySec
+    ),
   };
 }
 
@@ -1128,8 +1202,179 @@ function getCurrentMikrotikSnapshot() {
   });
 }
 
+async function sendRoutedNetworkAlert(
+  event: NetworkNotificationEventItem,
+  employeeId: string,
+  phase: PendingNetworkAlertDelivery['phase'],
+  vapid: StoredVapidKeys
+): Promise<{ record: StoredBroadcastNotification; expiredIds: string[] }> {
+  const employee = db.employees.find((item) => item.id === employeeId && item.active);
+  if (!employee) {
+    throw new Error(`Employee ${employeeId} is no longer active for alert delivery.`);
+  }
+  const autoCfg = getResolvedAutoPushConfig();
+  const eventToFormat =
+    phase === 'followup' && event.outageStartedAt
+      ? {
+          ...event,
+          downTime: formatDowntimeDuration(event.outageStartedAt, undefined, Date.now()),
+        }
+      : event;
+  const formatted = formatNetworkNotificationEvent(eventToFormat, autoCfg.messageTemplates);
+  const id = `auto-route-${phase}-${event.id}-${employeeId}`;
+  const subs = (db.pushSubscriptions || []).filter((sub) => sub.employeeId === employeeId);
+  const stats =
+    subs.length > 0
+      ? await broadcastWebPush(
+          subs,
+          {
+            title: formatted.title,
+            body: formatted.body,
+            tag: `broadcast-${id}`,
+            severity: event.severity,
+            priority: event.severity === 'critical' ? 'urgent' : event.severity === 'warning' ? 'warning' : 'info',
+            url: '/#notifications',
+            broadcastId: id,
+            sentByName: 'Auto Network Alert',
+            timestamp: new Date().toISOString(),
+          },
+          vapid
+        )
+      : { targeted: 0, pushDelivered: 0, pushFailed: 0, expiredIds: [] };
+  return {
+    record: {
+      id,
+      title: formatted.title,
+      body: formatted.body,
+      priority: event.severity === 'critical' ? 'urgent' : event.severity === 'warning' ? 'warning' : 'info',
+      targetMode: 'employee',
+      targetValue: employeeId,
+      sentById: 'system-auto',
+      sentByName: 'Auto Network Alert',
+      createdAt: new Date().toISOString(),
+      delivery: {
+        targeted: stats.targeted,
+        pushDelivered: stats.pushDelivered,
+        pushFailed: stats.pushFailed,
+        prunedExpired: stats.expiredIds.length,
+      },
+    },
+    expiredIds: stats.expiredIds,
+  };
+}
+
+async function processPendingNetworkAlertDeliveries(): Promise<void> {
+  if (networkAlertDeliveryInFlight) return;
+  const pending = db.pendingNetworkAlertDeliveries || [];
+  if (pending.length === 0) return;
+  const autoCfg = getResolvedAutoPushConfig();
+  if (
+    !autoCfg.enabled ||
+    !autoCfg.notifyConnectionDown ||
+    autoCfg.linkDownScope === 'off' ||
+    !autoCfg.employeeRoutingEnabled
+  ) {
+    db.pendingNetworkAlertDeliveries = [];
+    await persistDatabase(db);
+    return;
+  }
+
+  networkAlertDeliveryInFlight = true;
+  try {
+    const sessionOnlineByUsername = new Map(
+      (db.mikrotikSessions || []).map((session) => [
+        String(session.username || '').trim().toLowerCase(),
+        session.online,
+      ])
+    );
+    const partition = partitionDueNetworkAlertDeliveries(
+      pending,
+      autoCfg.employeeAlertRoutes || [],
+      sessionOnlineByUsername,
+      Boolean(autoCfg.stillOfflineFollowupDelaySec),
+      Date.now()
+    );
+    const remaining = [...partition.remaining];
+    const newRecords: StoredBroadcastNotification[] = [];
+    const expiredIds = new Set<string>();
+    const { keys: vapid, created } = resolveVapidKeys(db.pushVapidKeys);
+    if (created || !db.pushVapidKeys) db.pushVapidKeys = vapid;
+    for (let offset = 0; offset < partition.due.length; offset += 20) {
+      const results = await Promise.all(
+        partition.due.slice(offset, offset + 20).map(async (delivery) => {
+          const customer = findMatchingCustomerForSession(
+            { id: '', username: delivery.usernameKey, online: false },
+            db.customers
+          );
+          if (!customer || !isCustomerNotificationEnabled(autoCfg.linkDownScope, customer)) {
+            return { delivery, retry: false };
+          }
+          try {
+            return {
+              delivery,
+              retry: false,
+              sent: await sendRoutedNetworkAlert(
+                delivery.event,
+                delivery.employeeId,
+                delivery.phase,
+                vapid
+              ),
+            };
+          } catch (err) {
+            console.warn(
+              '[Auto Network Alert] Scheduled employee delivery failed:',
+              err instanceof Error ? err.message : String(err)
+            );
+            return { delivery, retry: true };
+          }
+        })
+      );
+      for (const result of results) {
+        if (result.retry) remaining.push(result.delivery);
+        if (result.sent) {
+          newRecords.push(result.sent.record);
+          for (const id of result.sent.expiredIds) expiredIds.add(id);
+        }
+      }
+    }
+    db.pendingNetworkAlertDeliveries = remaining;
+    if (expiredIds.size > 0) {
+      db.pushSubscriptions = (db.pushSubscriptions || []).filter((sub) => !expiredIds.has(sub.id));
+    }
+    if (newRecords.length > 0) {
+      db.broadcastNotifications = [
+        ...newRecords,
+        ...(db.broadcastNotifications || []),
+      ].slice(0, 60);
+    }
+    if (newRecords.length > 0 || remaining.length !== pending.length) {
+      await persistDatabase(db);
+    }
+  } finally {
+    networkAlertDeliveryInFlight = false;
+  }
+}
+
 async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEvent[]): Promise<void> {
   const autoCfg = getResolvedAutoPushConfig();
+  if (autoCfg.employeeRoutingEnabled) {
+    const recoveredUsers = new Set(
+      freshEvents
+        .filter((event) => event.type === 'connection_online')
+        .map((event) => String(event.pppoeUsername || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    if (recoveredUsers.size > 0) {
+      const previousPendingCount = (db.pendingNetworkAlertDeliveries || []).length;
+      db.pendingNetworkAlertDeliveries = (db.pendingNetworkAlertDeliveries || []).filter(
+        (delivery) => !recoveredUsers.has(delivery.usernameKey)
+      );
+      if (db.pendingNetworkAlertDeliveries.length !== previousPendingCount) {
+        await persistDatabase(db);
+      }
+    }
+    await processPendingNetworkAlertDeliveries();
+  }
   if (!autoCfg.enabled) return;
 
   const eligible = freshEvents.filter((ev) => {
@@ -1143,6 +1388,19 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
     return false;
   });
   if (eligible.length === 0) return;
+  const formattedEligible = eligible.map((ev) =>
+    formatNetworkNotificationEvent(ev, autoCfg.messageTemplates)
+  );
+  const routedEvents = autoCfg.employeeRoutingEnabled
+    ? eligible.filter((event) =>
+        event.type === 'connection_down' || event.type === 'connection_online'
+      )
+    : [];
+  const legacyFormattedEligible = formattedEligible.filter(
+    (event) =>
+      !autoCfg.employeeRoutingEnabled ||
+      (event.type !== 'connection_down' && event.type !== 'connection_online')
+  );
 
   const subs = Array.isArray(db.pushSubscriptions) ? db.pushSubscriptions : [];
   const { keys: vapid, created } = resolveVapidKeys(db.pushVapidKeys);
@@ -1159,26 +1417,27 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
     severity: 'critical' | 'warning' | 'success';
   }> = [];
 
-  if (eligible.length >= 5) {
-    const downCount = eligible.filter((e) => e.type === 'connection_down').length;
-    const onlineCount = eligible.filter((e) => e.type === 'connection_online').length;
+  if (legacyFormattedEligible.length >= 5) {
+    const downCount = legacyFormattedEligible.filter((e) => e.type === 'connection_down').length;
+    const onlineCount = legacyFormattedEligible.filter((e) => e.type === 'connection_online').length;
     const parts = [
       downCount > 0 ? `${downCount} Link Down` : null,
       onlineCount > 0 ? `${onlineCount} Online` : null,
     ].filter(Boolean);
-    const sampleNames = eligible
+    const sampleMessages = legacyFormattedEligible
       .slice(0, 4)
-      .map((e) => e.customerName)
-      .join(', ');
+      .map((e) => `${e.title}\n${e.body}`)
+      .join('\n\n')
+      .slice(0, 1800);
     pushesToSend.push({
       id: `auto-batch-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
-      title: `🚨 ${eligible.length} Network Alerts (${parts.join(' · ')})`,
-      body: `${sampleNames}${eligible.length > 4 ? ` +${eligible.length - 4} more` : ''} — MikroTik লাইভ স্ট্যাটাস চেক করুন।`,
+      title: `🚨 ${legacyFormattedEligible.length} Network Alerts (${parts.join(' · ')})`,
+      body: `${sampleMessages}${legacyFormattedEligible.length > 4 ? `\n\n+${legacyFormattedEligible.length - 4} more alerts` : ''}`,
       priority: downCount > 0 ? 'urgent' : 'info',
       severity: downCount > 0 ? 'critical' : 'success',
     });
   } else {
-    for (const ev of eligible) {
+    for (const ev of legacyFormattedEligible) {
       pushesToSend.push({
         id: `auto-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
         title: ev.title,
@@ -1229,14 +1488,87 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
     });
   }
 
+  let routingQueueChanged = false;
+  const pendingNetworkAlerts = db.pendingNetworkAlertDeliveries || [];
+  const knownPendingIds = new Set(pendingNetworkAlerts.map((item) => item.id));
+  const routeNow = async (
+    event: NetworkNotificationEvent,
+    employeeId: string,
+    phase: PendingNetworkAlertDelivery['phase']
+  ) => {
+    try {
+      const sent = await sendRoutedNetworkAlert(event, employeeId, phase, vapid);
+      newRecords.push(sent.record);
+      for (const id of sent.expiredIds) expiredIds.add(id);
+    } catch (err) {
+      console.warn(
+        '[Auto Network Alert] Immediate employee delivery failed:',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  };
+  if (autoCfg.employeeRoutingEnabled) {
+    const adminIds = db.employees
+      .filter((employee) => employee.active && employee.role === 'Admin')
+      .map((employee) => employee.id);
+    const routeByEmployee = new Map(
+      (autoCfg.employeeAlertRoutes || []).map((route) => [route.employeeId, route])
+    );
+    for (const event of routedEvents) {
+      if (event.type === 'connection_online') {
+        const recipients = new Set([
+          ...adminIds,
+          ...Array.from(routeByEmployee.keys()),
+        ]);
+        for (const employeeId of recipients) {
+          await routeNow(event, employeeId, 'initial');
+        }
+        continue;
+      }
+
+      const isTestAlert = event.id.startsWith('test-down-');
+      for (const employeeId of adminIds) {
+        await routeNow(event, employeeId, 'initial');
+      }
+      for (const route of routeByEmployee.values()) {
+        if (route.delaySec === 0 || isTestAlert) {
+          await routeNow(event, route.employeeId, 'initial');
+        }
+      }
+    }
+    const plannedDeliveries = routedEvents
+      .filter(
+        (event) => event.type === 'connection_down' && !event.id.startsWith('test-down-')
+      )
+      .flatMap((event) =>
+        planPendingNetworkAlertDeliveries(
+          event,
+          autoCfg.employeeAlertRoutes || [],
+          autoCfg.stillOfflineFollowupDelaySec || 0
+        )
+      );
+    for (const delivery of plannedDeliveries) {
+      if (knownPendingIds.has(delivery.id)) continue;
+      pendingNetworkAlerts.push(delivery);
+      knownPendingIds.add(delivery.id);
+      routingQueueChanged = true;
+    }
+    if (routingQueueChanged) {
+      db.pendingNetworkAlertDeliveries = pendingNetworkAlerts;
+      await persistDatabase(db);
+      await processPendingNetworkAlertDeliveries();
+    }
+  }
+
   // Relay Link-Down alerts to Discord Webhook if enabled
   const downAlerts = eligible.filter((e) => e.type === 'connection_down');
+  const formattedDownAlerts = formattedEligible.filter((e) => e.type === 'connection_down');
   if (autoCfg.smsRelayDiscord && downAlerts.length > 0) {
     const discordResolved = getResolvedDiscordWebhook(db.discordWebhook);
     if (discordResolved.url) {
-      const lines = downAlerts
+      const lines = formattedDownAlerts
         .slice(0, 12)
-        .map((e) => `• **${e.customerName}** (${e.pppoeUsername || 'PPPoE'}): ${e.body}`);
+        .map((e) => `• **${e.title}**\n${e.body}`);
       await fetch(discordResolved.url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1250,13 +1582,11 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
 
   // Dispatch external HTTP SMS Gateway if configured & link-down events fired
   if (autoCfg.smsGatewayUrl && autoCfg.smsAdminMobile && downAlerts.length > 0) {
-    const summarySms =
-      downAlerts.length === 1
-        ? `SpeedNet Alert: ${downAlerts[0].customerName} (${downAlerts[0].pppoeUsername || ''}) LINK DOWN`
-        : `SpeedNet Alert: ${downAlerts.length} users LINK DOWN (${downAlerts
-            .slice(0, 3)
-            .map((d) => d.customerName)
-            .join(', ')})`;
+    const summarySms = formattedDownAlerts
+      .slice(0, 5)
+      .map((event) => `${event.title}\n${event.body}`)
+      .join('\n\n')
+      .slice(0, 1800);
     const hasTemplate =
       autoCfg.smsGatewayUrl.includes('{to}') ||
       autoCfg.smsGatewayUrl.includes('{mobile}') ||
@@ -1300,7 +1630,12 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
   }
   const prevBroadcasts = Array.isArray(db.broadcastNotifications) ? db.broadcastNotifications : [];
   db.broadcastNotifications = [...newRecords, ...prevBroadcasts].slice(0, 60);
-  await persistDatabase(db).catch(() => {});
+  await persistDatabase(db).catch((err) => {
+    console.warn(
+      '[Auto Network Alert] Could not persist delivered notifications:',
+      err instanceof Error ? err.message : String(err)
+    );
+  });
 }
 
 function recordServerNetworkTransitions(params: {
@@ -2034,6 +2369,8 @@ export function createApiApp(): express.Express {
             lastPaymentDate: undefined,
             lastInvoiceNo: undefined,
           }));
+
+    await processPendingNetworkAlertDeliveries();
 
     res.json({
       customers: scopedCustomers,
@@ -5345,6 +5682,46 @@ export function createApiApp(): express.Express {
           ? body.smsAdminMobile.trim().slice(0, 32)
           : cur.smsAdminMobile || '';
 
+      const employeeRoutingEnabled =
+        typeof body.employeeRoutingEnabled === 'boolean'
+          ? body.employeeRoutingEnabled
+          : Boolean(cur.employeeRoutingEnabled);
+      const employeeAlertRoutes =
+        body.employeeAlertRoutes === undefined
+          ? cur.employeeAlertRoutes || []
+          : parseEmployeeAlertRoutes(body.employeeAlertRoutes);
+      if (!employeeAlertRoutes) {
+        res.status(400).json({
+          error: 'Employee alert routes must contain active non-admin employees with notification permission and delays from 0 to 86400 seconds.',
+        });
+        return;
+      }
+
+      const rawFollowupDelay = body.stillOfflineFollowupDelaySec;
+      if (
+        rawFollowupDelay !== undefined &&
+        (typeof rawFollowupDelay !== 'number' ||
+          !Number.isInteger(rawFollowupDelay) ||
+          rawFollowupDelay < 0 ||
+          rawFollowupDelay > 86_400)
+      ) {
+        res.status(400).json({ error: 'Follow-up delay must be an integer from 0 to 86400 seconds.' });
+        return;
+      }
+      const stillOfflineFollowupDelaySec =
+        rawFollowupDelay !== undefined
+          ? rawFollowupDelay
+          : cur.stillOfflineFollowupDelaySec || 0;
+      if (
+        stillOfflineFollowupDelaySec > 0 &&
+        employeeAlertRoutes.some((route) => route.delaySec >= stillOfflineFollowupDelaySec)
+      ) {
+        res.status(400).json({
+          error: 'Follow-up delay must be later than every selected employee initial delay.',
+        });
+        return;
+      }
+
       const nextCfg: AutoPushConfig = {
         enabled: typeof body.enabled === 'boolean' ? body.enabled : cur.enabled,
         notifyConnectionDown:
@@ -5376,8 +5753,26 @@ export function createApiApp(): express.Express {
           typeof body.smsRelayDiscord === 'boolean'
             ? body.smsRelayDiscord
             : Boolean(cur.smsRelayDiscord),
+        messageTemplates: normalizeNotificationMessageTemplates(
+          body.messageTemplates ?? cur.messageTemplates
+        ),
+        employeeRoutingEnabled,
+        employeeAlertRoutes,
+        stillOfflineFollowupDelaySec,
       };
       db.autoPushConfig = nextCfg;
+      const selectedEmployeeIds = new Set(employeeAlertRoutes.map((route) => route.employeeId));
+      db.pendingNetworkAlertDeliveries =
+        employeeRoutingEnabled &&
+        nextCfg.enabled &&
+        nextCfg.notifyConnectionDown &&
+        nextCfg.linkDownScope !== 'off'
+        ? (db.pendingNetworkAlertDeliveries || []).filter(
+            (delivery) =>
+              selectedEmployeeIds.has(delivery.employeeId) &&
+              (delivery.phase !== 'followup' || stillOfflineFollowupDelaySec > 0)
+          )
+        : [];
       await persistDatabase(db);
       res.json({ ok: true, autoPushConfig: nextCfg });
     } catch (err) {
@@ -5409,7 +5804,11 @@ export function createApiApp(): express.Express {
         title: `Test Link-Down Alert — ${name}`,
         body: `${pppoe} · MikroTik Link Down (Test Message)`,
         customerName: name,
+        area: targetCustomer?.area,
         pppoeUsername: pppoe,
+        tjLabel: formatTjLabel(targetCustomer?.tjNumber) || undefined,
+        outageStartedAt: nowIso,
+        downTime: '0s',
         statusLabel: 'Test Link Down',
         timestamp: nowIso,
       };

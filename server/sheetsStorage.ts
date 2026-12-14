@@ -409,6 +409,19 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
       return true;
     })
     .slice(0, 60);
+  const pendingNetworkAlertDeliveries = Array.isArray(database.pendingNetworkAlertDeliveries)
+    ? database.pendingNetworkAlertDeliveries.filter(
+        (delivery) =>
+          delivery &&
+          typeof delivery.id === 'string' &&
+          typeof delivery.employeeId === 'string' &&
+          (delivery.phase === 'initial' || delivery.phase === 'followup') &&
+          Number.isFinite(Date.parse(delivery.dueAt)) &&
+          delivery.event &&
+          typeof delivery.event.id === 'string' &&
+          typeof delivery.usernameKey === 'string'
+      )
+    : [];
 
   const unsealedMikrotik = unsealMikrotikConfigFromSheets(database.mikrotikConfig);
 
@@ -435,6 +448,7 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
     ...(database.networkDiagram ? { networkDiagram: database.networkDiagram } : {}),
     pushSubscriptions,
     broadcastNotifications,
+    pendingNetworkAlertDeliveries,
     ...(normalizedAutoPushConfig ? { autoPushConfig: normalizedAutoPushConfig } : {}),
   };
 
@@ -487,6 +501,7 @@ export function buildSanitizedPortableDatabase(
       ? { pushVapidKeys: normalized.pushVapidKeys }
       : {}),
     ...(includePushRuntime ? { pushSubscriptions: normalized.pushSubscriptions || [] } : {}),
+    pendingNetworkAlertDeliveries: normalized.pendingNetworkAlertDeliveries || [],
     broadcastNotifications: normalized.broadcastNotifications || [],
     ...(normalized.autoPushConfig ? { autoPushConfig: normalized.autoPushConfig } : {}),
   };

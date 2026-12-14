@@ -6,7 +6,9 @@ import {
   buildSessionOutageKey,
   clampOfflineNotifyDelaySec,
   classifyDbForNotification,
+  DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
   detectNetworkTransitionEvents,
+  formatNetworkNotificationEvent,
   isCustomerNotificationEnabled,
   shouldEmitLinkDown,
 } from './networkNotifications';
@@ -23,6 +25,7 @@ const sampleCustomers: Customer[] = [
     expDate: '2026-12-30',
     status: 'Active',
     tjNumber: 'TJ-01',
+    area: 'Rupsha East',
     pppoeUsername: 'bakkar15000@sp',
     onuMac: 'E0:67:B3:11:22:33',
     linkDownSmsEnabled: true,
@@ -143,6 +146,8 @@ test('detectNetworkTransitionEvents emits Connection Down, Back Online, and High
   const bakkarDown = events.find((e) => e.type === 'connection_down' && e.customerName === 'Abu Bakkar');
   assert.ok(bakkarDown);
   assert.equal(bakkarDown.pppoeUsername, 'bakkar15000@sp');
+  assert.equal(bakkarDown.area, 'Rupsha East');
+  assert.equal(bakkarDown.outageStartedAt, '2026-12-10T00:05:00.000Z');
   assert.ok(bakkarDown.body.includes('bakkar15000@sp'));
 
   const bakkarDb = events.find((e) => e.type === 'db_high' && e.customerName === 'Abu Bakkar');
@@ -370,4 +375,97 @@ test('offlineNotifyDelaySec waits until duration elapses, deduplicates outages, 
   });
   assert.equal(ev5.length, 1);
   assert.equal(ev5[0]?.type, 'connection_online');
+});
+
+test('formatNetworkNotificationEvent expands customizable link-down placeholders', () => {
+  const formatted = formatNetworkNotificationEvent(
+    {
+      id: 'template-test',
+      type: 'connection_down',
+      severity: 'critical',
+      title: 'Default title',
+      body: 'Default body',
+      customerName: 'Abu Bakkar',
+      area: 'Rupsha East',
+      pppoeUsername: 'bakkar15000@sp',
+      ponPort: 'EPON0/1',
+      tjLabel: 'TJ-01',
+      outageStartedAt: '2026-12-10T00:00:00.000Z',
+      downTime: '5m 0s',
+      statusLabel: 'PPPoE Offline',
+      timestamp: '2026-12-10T00:05:00.000Z',
+    },
+    {
+      ...DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+      connection_down: {
+        title: 'Down: {customerName} ({area})',
+        body: '{status} · {downTime} · {downSince} · {tj} · {ponPort} · {pppoeUsername}',
+      },
+    },
+    Date.parse('2026-12-10T00:05:00.000Z')
+  );
+
+  assert.equal(formatted.title, 'Down: Abu Bakkar (Rupsha East)');
+  assert.equal(
+    formatted.body,
+    'PPPoE Offline · 5m 0s · 10-12-2026, 6.00am সকাল · TJ-01 · EPON0/1 · bakkar15000@sp'
+  );
+});
+
+test('default Back Online message includes outage start, duration, and recovery time in Bangladesh format', () => {
+  const formatted = formatNetworkNotificationEvent(
+    {
+      id: 'template-online-test',
+      type: 'connection_online',
+      severity: 'success',
+      title: 'Default title',
+      body: 'Default body',
+      customerName: 'Rahim Uddin',
+      area: 'Rupsha East',
+      pppoeUsername: 'rahim15000@sp',
+      ponPort: 'EPON0/1',
+      tjLabel: 'TJ-02',
+      outageStartedAt: '2026-12-14T16:30:00.000Z',
+      downTime: '1h 30m',
+      statusLabel: 'PPPoE Online',
+      timestamp: '2026-12-14T17:15:10.000Z',
+    },
+    DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+    Date.parse('2026-12-14T17:15:10.000Z')
+  );
+
+  assert.equal(formatted.title, 'Back Online — Rahim Uddin');
+  assert.equal(
+    formatted.body,
+    'বন্ধ হওয়ার 1 ঘণ্টা 30 মিনিট পর অনলাইনে ফিরেছে\nবন্ধ হয়েছিলো 14-12-2026, 10.30pm সন্ধ্যা, TJ-02 · Rupsha East'
+  );
+});
+
+test('still-offline follow-up uses its own template and Bengali downtime', () => {
+  const formatted = formatNetworkNotificationEvent(
+    {
+      id: 'template-still-offline-test',
+      type: 'connection_down',
+      messageTemplate: 'connection_still_offline',
+      severity: 'critical',
+      title: 'Default title',
+      body: 'Default body',
+      customerName: 'Rahim Uddin',
+      area: 'Rupsha East',
+      pppoeUsername: 'rahim15000@sp',
+      tjLabel: 'TJ-02',
+      outageStartedAt: '2026-12-14T16:30:00.000Z',
+      downTime: '1h 30m',
+      statusLabel: 'PPPoE Offline',
+      timestamp: '2026-12-14T18:00:00.000Z',
+    },
+    DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+    Date.parse('2026-12-14T18:00:00.000Z')
+  );
+
+  assert.equal(formatted.title, '⚠️ Still Offline — Rahim Uddin');
+  assert.equal(
+    formatted.body,
+    'Rahim Uddin এখনো অনলাইনে আসেনি · 1 ঘণ্টা 30 মিনিট ধরে বন্ধ\nবন্ধ হয়েছিলো 14-12-2026, 10.30pm সন্ধ্যা, TJ-02 · Rupsha East'
+  );
 });

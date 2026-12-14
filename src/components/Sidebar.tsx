@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   BadgeCheck,
+  Bell,
   BellRing,
   FileCode2,
   GitFork,
@@ -34,6 +35,7 @@ interface NavItemDef {
 export const NAV_ITEMS: NavItemDef[] = [
   { id: 'dashboard', label: 'Dashboard', bengali: 'ড্যাশবোর্ড', icon: LayoutDashboard },
   { id: 'dueAlert', label: 'Due Alert', bengali: 'বকেয়া ও মেয়াদ এলার্ট', icon: AlertTriangle },
+  { id: 'notifications', label: 'Live Alerts & Phone Push', bengali: 'লাইভ এলার্ট ও ফোন পুশ', icon: Bell },
   { id: 'paidCustomers', label: 'Paid Customers', bengali: 'পেইড গ্রাহক', icon: BadgeCheck },
   { id: 'customers', label: 'Customers', bengali: 'গ্রাহক তালিকা', icon: Users },
   { id: 'pon', label: 'PON', bengali: 'পন ও এরিয়া গ্রুপ', icon: Network },

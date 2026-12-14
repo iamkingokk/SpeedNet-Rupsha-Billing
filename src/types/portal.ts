@@ -10,6 +10,7 @@ export type NavSection =
   | 'dataUpload'
   | 'appsScript'
   | 'discord'
+  | 'notifications'
   | 'employees';
 
 export interface SectionPermissions {
@@ -24,6 +25,7 @@ export interface SectionPermissions {
   dataUpload: boolean;
   appsScript: boolean;
   discord: boolean;
+  notifications: boolean;
   employees: boolean;
 }
 
@@ -419,6 +421,21 @@ export interface PushDevicePublic {
 
 export type LinkDownAlertScope = 'all' | 'specific' | 'off';
 
+export interface NotificationMessageTemplate {
+  title: string;
+  body: string;
+}
+
+export type NotificationMessageTemplates = Record<
+  'connection_down' | 'connection_online' | 'connection_still_offline',
+  NotificationMessageTemplate
+>;
+
+export interface EmployeeNetworkAlertRoute {
+  employeeId: string;
+  delaySec: number;
+}
+
 export interface AutoPushConfig {
   enabled: boolean;
   notifyConnectionDown: boolean;
@@ -432,6 +449,10 @@ export interface AutoPushConfig {
   smsGatewayUrl?: string;
   smsAdminMobile?: string;
   smsRelayDiscord?: boolean;
+  messageTemplates?: NotificationMessageTemplates;
+  employeeRoutingEnabled?: boolean;
+  employeeAlertRoutes?: EmployeeNetworkAlertRoute[];
+  stillOfflineFollowupDelaySec?: number;
 }
 
 export interface DiagramNodePosition {
@@ -471,12 +492,16 @@ export interface NetworkNotificationEventItem {
   title: string;
   body: string;
   customerName: string;
+  area?: string;
   pppoeUsername?: string;
   ponPort?: string;
   tjLabel?: string;
+  outageStartedAt?: string;
+  downTime?: string;
   onuRxDbm?: number | null;
   statusLabel: string;
   timestamp: string;
+  messageTemplate?: 'connection_still_offline';
 }
 
 export interface PortalDataSnapshot {
