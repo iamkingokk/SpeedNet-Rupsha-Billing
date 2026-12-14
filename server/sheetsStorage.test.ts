@@ -283,7 +283,13 @@ test('Sheets persistence seals MikroTik secrets when key is set and keeps portab
     assert.equal(portableBackup.mikrotikConfig, undefined);
     assert.equal(portableBackup.mikrotikSessions, undefined);
 
-    // Google Sheets sync snapshot includes encrypted mikrotikConfig & compact mikrotikSessions
+    const sharedSheetsPayload = buildSanitizedPortableDatabase(dbWithMikrotik, {
+      includePushRuntime: true,
+    });
+    assert.equal(sharedSheetsPayload.mikrotikConfig, undefined);
+    assert.equal(sharedSheetsPayload.mikrotikSessions, undefined);
+
+    // Explicit config export still seals MikroTik secrets and compacts session data.
     const sheetsPayload = buildSanitizedPortableDatabase(dbWithMikrotik, {
       includePushRuntime: true,
       includeMikrotikConfig: true,

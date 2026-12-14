@@ -554,7 +554,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 MikroTik API Configuration · রাউটার কানেকশন সেটআপ
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
-                RouterOS REST API, Native TCP/TLS API (8728/8729), Webhook এবং Remote Syslog দিয়ে রিয়েল-টাইম PPPoE, আপটাইম ও লগ মনিটরিং।
+                RouterOS REST API, Native TCP/TLS API (8728/8729), Webhook এবং Remote Syslog দিয়ে রিয়েল-টাইম PPPoE, আপটাইম ও লগ মনিটরিং। MikroTik config/session local-only; Google Sheets-এ শেয়ার হয় না।
               </p>
             </div>
           </div>
@@ -572,12 +572,12 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
             >
               <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
               {status?.persistedVia === 'sheets'
-                ? 'Always Saved · Google Sheets'
+                ? 'Local-only · Not Synced to Sheets'
                 : status?.persistedVia === 'env'
                   ? 'Always Saved · Vercel Env'
                   : status?.isServerless
-                    ? 'Temporary (/tmp) — Setup Sheets/Env'
-                    : 'Saved Locally · Export Env for Vercel'}
+                    ? 'Vercel Env Vars Required'
+                    : 'Saved Locally · Not Synced to Sheets'}
             </span>
             <button
               type="button"
@@ -1709,10 +1709,10 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 </div>
                 <div>
                   <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                    Vercel Environment Variables · পার্মানেন্ট সেভ সেটআপ
+                    Vercel Environment Variables · আলাদা cloud config
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Google Sheets কানেক্ট থাকলে অটো-সেভ হয়; অতিরিক্ত ব্যাকআপ হিসেবে Vercel → Settings → Environment Variables-এ এই ভ্যালুগুলো বসাতে পারেন।
+                    Local MikroTik config Google Sheets-এ সেভ হয় না। Vercel-এ আলাদা router connection চালাতে হলে শুধু Vercel Environment Variables ব্যবহার করুন।
                   </p>
                 </div>
               </div>
@@ -1727,15 +1727,9 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
             </div>
 
             <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-200">
-              {status?.persistedVia === 'sheets' ? (
-                <span>
-                  <strong>Google Sheets সক্রিয়:</strong> আপনার MikroTik কনফিগারেশন ইতিমধ্যেই Google Sheet-এর <code className="font-mono">Portal_Meta</code> ট্যাবে অটো-সিঙ্ক হচ্ছে। কেবল নিশ্চিত করুন Vercel Env-এ <code className="font-mono">GOOGLE_APPS_SCRIPT_URL</code> সেট করা আছে এবং নতুন <code className="font-mono">Code.gs</code> ডিপ্লয় করা হয়েছে।
-                </span>
-              ) : (
-                <span>
-                  <strong>নির্দেশনা:</strong> নিচের লাইনগুলো কপি করে Vercel → Project → Settings → Environment Variables-এ পেস্ট করুন (পাসওয়ার্ডের জায়গায় আসল পাসওয়ার্ড দিন), তারপর <strong>Redeploy</strong> করুন।
-                </span>
-              )}
+              <span>
+                <strong>শেয়ার্ড Sheets থেকে আলাদা:</strong> MikroTik config ও live session আর Google Sheets-এ লেখা বা সেখান থেকে লোড হয় না। Vercel-এ সংযোগ না চাইলে Project Settings থেকে সব <code className="font-mono">MIKROTIK_*</code> variables মুছে <strong>Redeploy</strong> করুন। আলাদা cloud connection চাইলে নিচের Environment Variables ব্যবহার করুন।
+              </span>
             </div>
 
             <pre className="overflow-x-auto rounded-xl bg-slate-950 p-4 text-[11px] font-mono text-emerald-300 leading-relaxed select-all">

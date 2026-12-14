@@ -468,7 +468,7 @@ export function normalizeDatabaseDates(database: PortalDatabase): PortalDatabase
 
 /**
  * Strips connection secrets and removed OLT telemetry while retaining billing and PON data.
- * Google Sheets live sync passes `{ includeMikrotikConfig: true }` with sealed secrets.
+ * MikroTik config/session data is excluded from shared Sheets sync.
  */
 export function buildSanitizedPortableDatabase(
   database: PortalDatabase,
@@ -758,10 +758,10 @@ export async function pushDatabaseToSheets(
     return { ok: false, error: 'Google Apps Script URL is not configured.' };
   }
 
-  // Include sealed MikroTik config & sessions when syncing to Google Sheets, while stripping OLT fields.
+  // MikroTik credentials and live sessions are runtime-local; never mirror them to shared Sheets.
   const sanitizedDb = buildSanitizedPortableDatabase(database, {
     includePushRuntime: true,
-    includeMikrotikConfig: true,
+    includeMikrotikConfig: false,
   });
 
   const maxAttempts = 2;

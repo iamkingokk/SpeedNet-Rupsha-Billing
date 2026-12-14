@@ -485,9 +485,9 @@ function buildLiveNetworkStreamPayload(reason: string): string {
   return JSON.stringify({
     reason,
     updatedAt: new Date().toISOString(),
-    mikrotikSessions: db.mikrotikSessions || [],
+    mikrotikSessions: IS_SERVERLESS ? [] : db.mikrotikSessions || [],
     networkEvents: recentNetworkEvents.slice(0, 50),
-    networkSummary: buildNetworkConnectionSummary(db.mikrotikConfig, undefined, [], []),
+    networkSummary: buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), undefined, [], []),
   });
 }
 
@@ -650,11 +650,8 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       appsScriptUrl: db.appsScriptUrl,
       discordWebhook: db.discordWebhook,
       discordExpiredWebhook: db.discordExpiredWebhook,
-      mikrotikConfig: remote.mikrotikConfig || db.mikrotikConfig,
-      mikrotikSessions:
-        Array.isArray(remote.mikrotikSessions) && remote.mikrotikSessions.length > 0
-          ? remote.mikrotikSessions
-          : db.mikrotikSessions || [],
+      mikrotikConfig: IS_SERVERLESS ? undefined : db.mikrotikConfig,
+      mikrotikSessions: IS_SERVERLESS ? [] : db.mikrotikSessions || [],
       customers: mergedCustomers,
       receipts: Array.isArray(remote.receipts) ? remote.receipts : [],
       employees: remote.employees,
@@ -1136,7 +1133,7 @@ function parseOptionalPort(raw: unknown, fallback: number): number | null {
 }
 
 function handleIncomingSyslogPacket(parsed: ReturnType<typeof parseMikrotikSyslogPacket>): void {
-  const cfg = db.mikrotikConfig;
+  const cfg = getMikrotikConfigForRuntime();
   if (!cfg || cfg.realTimePushEnabled === false || cfg.syslogEnabled !== true) {
     return;
   }
@@ -1165,7 +1162,7 @@ function handleIncomingSyslogPacket(parsed: ReturnType<typeof parseMikrotikSyslo
 
 export function initMikrotikRealtimeRuntime(): void {
   syslogRuntimeInitialized = true;
-  const cfg = db.mikrotikConfig;
+  const cfg = getMikrotikConfigForRuntime();
   const enabled = Boolean(
     !IS_SERVERLESS &&
       cfg &&
@@ -1185,21 +1182,28 @@ export function initMikrotikRealtimeRuntime(): void {
 }
 
 function getMikrotikPersistenceSource(): 'sheets' | 'env' | 'local' {
-  if (isSheetsDatabaseConfigured(db.appsScriptUrl)) return 'sheets';
   if (hasAnyMikrotikEnvConfig()) return 'env';
   return 'local';
 }
 
+function getMikrotikConfigForRuntime() {
+  return IS_SERVERLESS ? undefined : db.mikrotikConfig;
+}
+
 function getCurrentMikrotikSnapshot() {
   const syslogState = mikrotikSyslogManager.getStatus();
-  return buildMikrotikPublicSnapshot(db.mikrotikConfig, db.mikrotikSessions || [], {
-    syslogListening: syslogState.listening,
-    syslogError: syslogState.error || undefined,
-    recentLogs: recentMikrotikLogs.slice(0, 40),
-    persistedVia: getMikrotikPersistenceSource(),
-    isServerless: IS_SERVERLESS,
-    hasEnvConfig: hasAnyMikrotikEnvConfig(),
-  });
+  return buildMikrotikPublicSnapshot(
+    getMikrotikConfigForRuntime(),
+    IS_SERVERLESS ? [] : db.mikrotikSessions || [],
+    {
+      syslogListening: syslogState.listening,
+      syslogError: syslogState.error || undefined,
+      recentLogs: recentMikrotikLogs.slice(0, 40),
+      persistedVia: getMikrotikPersistenceSource(),
+      isServerless: IS_SERVERLESS,
+      hasEnvConfig: hasAnyMikrotikEnvConfig(),
+    }
+  );
 }
 
 async function sendRoutedNetworkAlert(
@@ -1714,7 +1718,7 @@ export async function runScheduledNetworkSync(force = false): Promise<{
   }
 
   const now = Date.now();
-  const mkCfg = db.mikrotikConfig;
+  const mkCfg = getMikrotikConfigForRuntime();
   const effectiveCfg = resolveEffectiveMikrotikConfig(mkCfg);
   const mkApiUrl = effectiveCfg.apiUrl;
   const mkMode: MikrotikConnectionMode = effectiveCfg.mode;
@@ -2382,13 +2386,13 @@ export function createApiApp(): express.Express {
       areas: canSeePon ? db.areas || [] : [],
       tjBoxes: canSeePon ? db.tjBoxes || [] : [],
       networkDiagram: canSeePon ? db.networkDiagram || { positions: {} } : undefined,
-      mikrotikSessions: canSeeTelemetry ? db.mikrotikSessions || [] : [],
+      mikrotikSessions: canSeeTelemetry && !IS_SERVERLESS ? db.mikrotikSessions || [] : [],
       oltOnus: [],
       networkEvents: canSeeTelemetry ? recentNetworkEvents.slice(0, 50) : [],
       broadcasts: getVisibleBroadcastsForEmployee(emp),
       autoPushConfig: getResolvedAutoPushConfig(),
       networkSummary: canSeeTelemetry
-        ? buildNetworkConnectionSummary(db.mikrotikConfig, undefined, [], [])
+        ? buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), undefined, [], [])
         : undefined,
       referenceDate: getLocalISODate(),
     });
@@ -2656,11 +2660,8 @@ export function createApiApp(): express.Express {
             tjBoxes: Array.isArray(remote.tjBoxes) ? remote.tjBoxes : db.tjBoxes || [],
             oltOnus: Array.isArray(remote.oltOnus) ? remote.oltOnus : db.oltOnus || [],
             networkDiagram: remote.networkDiagram || db.networkDiagram,
-            mikrotikConfig: remote.mikrotikConfig || db.mikrotikConfig,
-            mikrotikSessions:
-              Array.isArray(remote.mikrotikSessions) && remote.mikrotikSessions.length > 0
-                ? remote.mikrotikSessions
-                : db.mikrotikSessions || [],
+            mikrotikConfig: IS_SERVERLESS ? undefined : db.mikrotikConfig,
+            mikrotikSessions: IS_SERVERLESS ? [] : db.mikrotikSessions || [],
           };
           const { database: cleanDb, report } = sanitizeAndNormalizeDatabase(nextDb);
           db = cleanDb;
@@ -4790,6 +4791,14 @@ export function createApiApp(): express.Express {
     requireAuth,
     requirePermission('mikrotik'),
     async (req, res) => {
+      if (IS_SERVERLESS) {
+        res.status(409).json({
+          error:
+            'MikroTik API configuration is local-only and is not saved to Google Sheets. Configure it on your local host, or use Vercel Environment Variables for a separate cloud connection.',
+        });
+        return;
+      }
+
       const mode = normalizeConnectionMode(req.body?.mode);
       const apiUrl = String(req.body?.apiUrl ?? '').trim().slice(0, 500);
       const useSsl = Boolean(req.body?.useSsl);
@@ -4875,14 +4884,9 @@ export function createApiApp(): express.Express {
       };
       initMikrotikRealtimeRuntime();
       const persistRes = await persistDatabase(db, { awaitSheets: true });
-      const sheetsConfigured = isSheetsDatabaseConfigured(db.appsScriptUrl);
-      const message = sheetsConfigured
-        ? persistRes.ok
-          ? 'MikroTik API কনফিগারেশন সেভ ও Google Sheet-এ স্থায়ীভাবে সিঙ্ক হয়েছে।'
-          : `MikroTik কনফিগারেশন লোকালি সেভ হয়েছে, তবে Google Sheet-এ সিঙ্ক হয়নি: ${persistRes.error || 'Sync failed'}`
-        : IS_SERVERLESS && !hasAnyMikrotikEnvConfig()
-          ? 'MikroTik কনফিগারেশন সেভ হয়েছে। Vercel-এ স্থায়ীভাবে সেভ রাখতে Google Sheets কানেক্ট করুন অথবা "Vercel Env Vars" কপি করে Environment Variables-এ যোগ করুন।'
-          : 'MikroTik Real-Time API কনফিগারেশন সেভ হয়েছে।';
+      const message = persistRes.ok
+        ? 'MikroTik API কনফিগারেশন এই local host-এ সেভ হয়েছে; এটি Google Sheets-এ শেয়ার করা হয় না।'
+        : `MikroTik কনফিগারেশন local host-এ সেভ হয়েছে, তবে portal data sync ব্যর্থ: ${persistRes.error || 'Sync failed'}`;
 
       res.json({
         ok: true,
@@ -4893,11 +4897,10 @@ export function createApiApp(): express.Express {
   );
 
   app.delete('/api/mikrotik/config', requireAuth, requirePermission('mikrotik'), async (_req, res) => {
-    const sheetsConfigured = isSheetsDatabaseConfigured(db.appsScriptUrl);
-    if (IS_SERVERLESS && hasAnyMikrotikEnvConfig() && !sheetsConfigured) {
+    if (IS_SERVERLESS && hasAnyMikrotikEnvConfig()) {
       res.status(409).json({
         error:
-          'Vercel Environment Variables থেকে MikroTik কনফিগারেশন সরানো যাচ্ছে না। স্থায়ীভাবে Disconnect করতে Google Sheets সংযোগ দিন অথবা Vercel Project Settings থেকে MIKROTIK_* variables মুছে deploy করুন।',
+          'Vercel Environment Variables অ্যাপ থেকে মুছতে পারে না। Vercel Project Settings থেকে সব MIKROTIK_* variables মুছে redeploy করুন; shared Google Sheets config আর ব্যবহার করা হবে না।',
       });
       return;
     }
@@ -4916,26 +4919,13 @@ export function createApiApp(): express.Express {
     const persistRes = await persistDatabase(db, { awaitSheets: true });
     if (!persistRes.ok) {
       res.status(503).json({
-        error: `MikroTik Disconnect locally হয়েছে, কিন্তু Google Sheets-এ সংরক্ষণ হয়নি: ${persistRes.error || 'Sync failed'}`,
+        error: `MikroTik Disconnect locally হয়েছে, তবে portal data sync ব্যর্থ: ${persistRes.error || 'Sync failed'}`,
       });
       return;
     }
-    if (sheetsConfigured) {
-      const verifyRes = await enqueueSheetsOp(() => fetchDatabaseFromSheets(db.appsScriptUrl));
-      if (!verifyRes.ok || verifyRes.database?.mikrotikConfig?.isDisconnected !== true) {
-        res.status(503).json({
-          error: verifyRes.ok
-            ? 'Google Sheets Disconnect flag ফিরিয়ে দেয়নি। Apps Script-এ ব্যবহৃত Google Sheet/Deployment যাচাই করুন এবং সর্বশেষ Code.gs deploy করুন।'
-            : `Disconnect Google Sheets-এ যাচাই করা যায়নি: ${verifyRes.error || 'Read-back failed'}`,
-        });
-        return;
-      }
-    }
     res.json({
       ok: true,
-      message: hasAnyMikrotikEnvConfig()
-        ? 'MikroTik Disconnect হয়েছে। Vercel Environment Variables অপরিবর্তিত আছে, তবে Google Sheets-এ সংরক্ষিত Disconnect সেটিং সেগুলোকে নিষ্ক্রিয় রেখেছে।'
-        : 'MikroTik রাউটার Disconnect ও কনফিগারেশন রিসেট করা হয়েছে।',
+      message: 'MikroTik রাউটার Disconnect ও local configuration reset করা হয়েছে।',
       snapshot: getCurrentMikrotikSnapshot(),
     });
   });
@@ -4968,7 +4958,7 @@ export function createApiApp(): express.Express {
   );
 
   app.post('/api/mikrotik/test', requireAuth, requirePermission('mikrotik'), async (req, res) => {
-    const saved = db.mikrotikConfig;
+    const saved = getMikrotikConfigForRuntime();
     const effective = resolveEffectiveMikrotikConfig(saved);
     const mode = req.body?.mode ? normalizeConnectionMode(req.body.mode) : effective.mode;
     const apiUrl = String(req.body?.apiUrl ?? effective.apiUrl ?? '')
@@ -5072,7 +5062,7 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/mikrotik/sync', requireAuth, requirePermission('mikrotik'), async (_req, res) => {
-    const effectiveCfg = resolveEffectiveMikrotikConfig(db.mikrotikConfig);
+    const effectiveCfg = resolveEffectiveMikrotikConfig(getMikrotikConfigForRuntime());
     const mode = effectiveCfg.mode;
     const apiUrl = effectiveCfg.apiUrl;
 
@@ -5239,7 +5229,7 @@ export function createApiApp(): express.Express {
           req.body?.secret ??
           ''
       ).trim();
-      const effectiveConfig = resolveEffectiveMikrotikConfig(db.mikrotikConfig);
+      const effectiveConfig = resolveEffectiveMikrotikConfig(getMikrotikConfigForRuntime());
       const expectedSecret = effectiveConfig.ingestSecret || '';
       const tokenOk = Boolean(
         providedToken && expectedSecret && verifyConstantTimeSecret(providedToken, expectedSecret)
@@ -5479,7 +5469,7 @@ export function createApiApp(): express.Express {
       const providedSecret = String(
         req.get('x-ingest-secret') ?? req.body?.secret ?? ''
       ).trim();
-      const effectiveConfig = resolveEffectiveMikrotikConfig(db.mikrotikConfig);
+      const effectiveConfig = resolveEffectiveMikrotikConfig(getMikrotikConfigForRuntime());
       const expectedSecret = effectiveConfig.ingestSecret || '';
       const secretOk = Boolean(
         providedSecret && expectedSecret && verifyConstantTimeSecret(providedSecret, expectedSecret)
@@ -5560,7 +5550,7 @@ export function createApiApp(): express.Express {
       customers: db.customers,
       mikrotikSessions: db.mikrotikSessions || [],
       networkEvents: recentNetworkEvents.slice(0, 50),
-      networkSummary: buildNetworkConnectionSummary(db.mikrotikConfig, undefined, [], []),
+      networkSummary: buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), undefined, [], []),
     });
   });
 
@@ -5599,7 +5589,7 @@ export function createApiApp(): express.Express {
       ok: true,
       message: `${sessions.length}টি MikroTik PPPoE সেশনের স্যাম্পল প্রিভিউ লোড হয়েছে।`,
       mikrotikSessions: db.mikrotikSessions,
-      networkSummary: buildNetworkConnectionSummary(db.mikrotikConfig, undefined, [], []),
+      networkSummary: buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), undefined, [], []),
     });
   });
 

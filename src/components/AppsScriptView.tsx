@@ -61,7 +61,7 @@ const SHEET_TABS = [
     name: 'Portal_Meta',
     bengali: 'সিস্টেম কনফিগারেশন',
     columns:
-      'schemaVersion (2.3), adminClaimed, lastSyncedAt, networkDiagramJson, mikrotikConfigJson, mikrotikSessionsJson, customerNetworkNotificationsJson',
+      'schemaVersion (2.3), adminClaimed, lastSyncedAt, networkDiagramJson, customerNetworkNotificationsJson',
   },
 ];
 
@@ -603,7 +603,7 @@ export function AppsScriptView({
           ))}
         </div>
         <p className="text-[11px] text-slate-600 dark:text-slate-400">
-          Customer PPPoE/PON mapping, TJ records, network diagram layout, and MikroTik API config/sessions (sealed at rest when a server secret is configured) are synced to Portal_Meta. Portable JSON backups omit API secrets.
+          Customer PPPoE/PON mapping, TJ records, and network diagram layout are synced to Google Sheets. MikroTik API configuration and live sessions remain local to the runtime and are not shared through Portal_Meta.
         </p>
       </section>
 
