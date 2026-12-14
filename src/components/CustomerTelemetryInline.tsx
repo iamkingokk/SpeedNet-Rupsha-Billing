@@ -5,8 +5,7 @@ import type {
 } from '../types/portal';
 import {
   classifyOpticalSignal,
-  formatBpsRate,
-  formatBytesCompact,
+  formatCombinedBpsRate,
   formatDbm,
   formatDistanceMeters,
   getCustomerNetworkTelemetry,
@@ -43,6 +42,11 @@ export function CustomerTelemetryInline({
   const coreInfo = resolveCoreColorInfo(customer.fiberCoreColor);
   const hasDistanceData =
     tel.totalOltDistanceMeters !== null || tel.tjDistanceMeters !== null;
+  const hasTrafficData =
+    tel.uploadBytes !== null ||
+    tel.downloadBytes !== null ||
+    tel.uploadRateBps !== null ||
+    tel.downloadRateBps !== null;
 
   if (
     !tel.hasMikrotikMatch &&
@@ -62,12 +66,12 @@ export function CustomerTelemetryInline({
           ? 'text-rose-600 dark:text-rose-400'
           : 'text-slate-600 dark:text-slate-400';
 
-  const ulRate = formatBpsRate(tel.uploadRateBps);
-  const dlRate = formatBpsRate(tel.downloadRateBps);
+  const totalSpeed = formatCombinedBpsRate(tel.uploadRateBps, tel.downloadRateBps) || '--';
 
   return (
     <div className="mt-1 space-y-0.5 text-[11px] leading-snug text-slate-600 dark:text-slate-400">
-      {(tel.hasMikrotikMatch && (tel.uptime || tel.downtime || tel.ipAddress || tel.uploadBytes !== null || tel.downloadBytes !== null)) && (
+      {tel.hasMikrotikMatch &&
+        (tel.uptime || tel.downtime || tel.ipAddress || hasTrafficData) && (
         <p className="truncate sm:whitespace-normal">
           {tel.online === true && tel.uptime && (
             <span className="font-mono-num text-emerald-700/90 dark:text-emerald-300/90 font-semibold">
@@ -84,14 +88,10 @@ export function CustomerTelemetryInline({
               {(tel.uptime || tel.downtime) ? ` · IP ${tel.ipAddress}` : `IP ${tel.ipAddress}`}
             </span>
           )}
-          {(tel.uploadBytes !== null || tel.downloadBytes !== null) && (
+          {hasTrafficData && (
             <span className="font-mono-num font-semibold text-sky-700 dark:text-sky-300">
               {(tel.uptime || tel.downtime || tel.ipAddress) ? ' · ' : ''}
-              {`↑ ${formatBytesCompact(tel.uploadBytes)}`}
-              {ulRate ? ` (${ulRate})` : ''}
-              {' / '}
-              {`↓ ${formatBytesCompact(tel.downloadBytes)}`}
-              {dlRate ? ` (${dlRate})` : ''}
+              {`Network Speed ${totalSpeed}`}
             </span>
           )}
         </p>

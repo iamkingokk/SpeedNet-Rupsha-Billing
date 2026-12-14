@@ -1744,7 +1744,7 @@ export function CustomersView({
                   />
                 </div>
                 <div className="sm:col-span-2 rounded-lg bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-800/60 px-3 py-1.5 text-[11px] text-sky-900 dark:text-sky-200">
-                  <strong>Auto Sync:</strong> Customer ID (যেমন <code>15000</code>) বা PPPoE ID (যেমন <code>bakkar15000@sp</code>) দিয়ে MikroTik থেকে Online/Offline, Uptime/Downtime, Remote Address এবং Upload/Download অটো-সিঙ্ক হয়।
+                  <strong>Auto Sync:</strong> Customer ID (যেমন <code>15000</code>) বা PPPoE ID (যেমন <code>bakkar15000@sp</code>) দিয়ে MikroTik থেকে Online/Offline, Uptime/Downtime, Remote Address এবং combined Network Speed অটো-সিঙ্ক হয়।
                 </div>
               </div>
 

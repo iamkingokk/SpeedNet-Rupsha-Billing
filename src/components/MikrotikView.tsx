@@ -29,7 +29,7 @@ import {
 import { api } from '../api/client';
 import {
   buildPortalMikrotikCustomerRows,
-  formatBpsRate,
+  formatCombinedBpsRate,
   formatDowntimeDuration,
 } from '../utils/network';
 import type {
@@ -1386,9 +1386,8 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {filteredPortalCustomerRows.map(
                   ({ customer: matchedCustomer, session: s, connectionState }) => {
-                  const totalSpeed = formatBpsRate(
-                    (s?.uploadRateBps || 0) + (s?.downloadRateBps || 0)
-                  ) || '--';
+                  const totalSpeed =
+                    formatCombinedBpsRate(s?.uploadRateBps, s?.downloadRateBps) || '--';
                   const downtimeText =
                     s && !s.online
                       ? s.downtime || formatDowntimeDuration(s.offlineSince, s.lastLog)

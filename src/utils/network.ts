@@ -294,6 +294,14 @@ export function formatBpsRate(bps: number | null | undefined): string {
   return `${Math.round(bps)} bps`;
 }
 
+export function formatCombinedBpsRate(
+  uploadBps: number | null | undefined,
+  downloadBps: number | null | undefined
+): string {
+  if (uploadBps == null && downloadBps == null) return '';
+  return formatBpsRate((uploadBps ?? 0) + (downloadBps ?? 0));
+}
+
 /**
  * Checks whether a MikroTik PPPoE username (e.g. "bakkar15000@sp" or "15000") matches
  * a portal Customer's pppoeUsername or custId ("15000").

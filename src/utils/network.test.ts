@@ -7,6 +7,7 @@ import {
   classifyOpticalSignal,
   createMikrotikSessionIndex,
   formatDbm,
+  formatCombinedBpsRate,
   formatDistanceMeters,
   getCustomerLiveLinkState,
   getCustomerNetworkTelemetry,
@@ -47,6 +48,12 @@ test('formatDbm and formatDistanceMeters format optical values cleanly', () => {
   assert.equal(formatDistanceMeters(1280), '1,280 m (1.28 km)');
   assert.equal(formatDistanceMeters(null), '—');
   assert.equal(normalizeMacAddress('e067.b311.2233'), 'E0:67:B3:11:22:33');
+});
+
+test('formatCombinedBpsRate adds upload and download rates and handles missing measurements', () => {
+  assert.equal(formatCombinedBpsRate(750_000, 250_000), '1.00 Mbps');
+  assert.equal(formatCombinedBpsRate(null, 640), '640 bps');
+  assert.equal(formatCombinedBpsRate(null, null), '');
 });
 
 test('parseMikrotikSessionsPayload parses RouterOS REST API fields', () => {
