@@ -7,6 +7,7 @@ export type NavSection =
   | 'pon'
   | 'networkDiagram'
   | 'mikrotik'
+  | 'olt'
   | 'dataUpload'
   | 'appsScript'
   | 'discord'
@@ -22,6 +23,7 @@ export interface SectionPermissions {
   pon: boolean;
   networkDiagram: boolean;
   mikrotik: boolean;
+  olt: boolean;
   dataUpload: boolean;
   appsScript: boolean;
   discord: boolean;
@@ -269,6 +271,8 @@ export interface VsolOnuRecord {
   status: OnuLinkStatus;
   /** ONU Optical Rx power (dBm) — "ONU er dB" */
   onuRxDbm: number | null;
+  /** Last valid ONU Optical Rx power observed before an outage/LOS event */
+  lastKnownOnuRxDbm?: number | null;
   /** OLT Optical Rx / Laser power (dBm) — "Laser koto pacche" */
   oltRxDbm: number | null;
   /** Optional ONU Tx bias/laser power (dBm) */

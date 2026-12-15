@@ -4,6 +4,7 @@ import type {
   VsolOnuRecord,
 } from '../types/portal';
 import {
+  classifyOltOnuDiagnostic,
   classifyOpticalSignal,
   formatCombinedBpsRate,
   formatDbm,
@@ -38,10 +39,24 @@ export function CustomerTelemetryInline({
     Number.isFinite(customer.manualPowerDbm)
       ? customer.manualPowerDbm
       : null;
-  const manualSignal = classifyOpticalSignal(manualPowerDbm);
+  const liveOnuDbm =
+    tel.onuRxDbm !== undefined && tel.onuRxDbm !== null && Number.isFinite(tel.onuRxDbm)
+      ? tel.onuRxDbm
+      : null;
+  const effectivePowerDbm = liveOnuDbm ?? manualPowerDbm;
+  const signal = classifyOpticalSignal(effectivePowerDbm);
+  const onuDiagnostic =
+    tel.hasOltMatch && tel.onuStatus
+      ? classifyOltOnuDiagnostic({
+          status: tel.onuStatus,
+          onuRxDbm: tel.onuRxDbm,
+          powerStatus: tel.onuStatus === 'DyingGasp' ? 'DyingGasp' : undefined,
+        })
+      : null;
+
   const coreInfo = resolveCoreColorInfo(customer.fiberCoreColor);
-  const hasDistanceData =
-    tel.totalOltDistanceMeters !== null || tel.tjDistanceMeters !== null;
+  const effectiveDistance = tel.distanceMeters ?? tel.totalOltDistanceMeters;
+  const hasDistanceData = effectiveDistance !== null || tel.tjDistanceMeters !== null;
   const hasTrafficData =
     tel.uploadBytes !== null ||
     tel.downloadBytes !== null ||
@@ -50,19 +65,20 @@ export function CustomerTelemetryInline({
 
   if (
     !tel.hasMikrotikMatch &&
+    !tel.hasOltMatch &&
     !hasDistanceData &&
-    manualPowerDbm === null &&
+    effectivePowerDbm === null &&
     !coreInfo
   ) {
     return null;
   }
 
   const signalColor =
-    manualSignal.level === 'good'
+    signal.level === 'good'
       ? 'text-emerald-700 dark:text-emerald-300'
-      : manualSignal.level === 'weak'
+      : signal.level === 'weak'
         ? 'text-amber-700 dark:text-amber-300'
-        : manualSignal.level === 'critical' || manualSignal.level === 'high'
+        : signal.level === 'critical' || signal.level === 'high'
           ? 'text-rose-600 dark:text-rose-400'
           : 'text-slate-600 dark:text-slate-400';
 
@@ -97,16 +113,53 @@ export function CustomerTelemetryInline({
         </p>
       )}
 
-      {(manualPowerDbm !== null || coreInfo || hasDistanceData || tel.tjNumber) && (
+      {(effectivePowerDbm !== null ||
+        onuDiagnostic !== null ||
+        tel.hasOltMatch ||
+        coreInfo ||
+        hasDistanceData ||
+        tel.tjNumber) && (
         <p className="truncate sm:whitespace-normal flex flex-wrap items-center gap-x-1.5">
-          {manualPowerDbm !== null && (
+          {effectivePowerDbm !== null && (
             <span className={`font-mono-num font-bold ${signalColor}`}>
-              Power {formatDbm(manualPowerDbm)}
+              {liveOnuDbm !== null ? 'ONU ' : 'Power '}
+              {formatDbm(effectivePowerDbm)}
+            </span>
+          )}
+          {onuDiagnostic &&
+            (onuDiagnostic.bucket === 'loss_high_db' || onuDiagnostic.bucket === 'normal_off') && (
+              <span
+                className={`font-semibold ${
+                  onuDiagnostic.bucket === 'loss_high_db'
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {effectivePowerDbm !== null ? '· ' : ''}
+                {onuDiagnostic.bucket === 'loss_high_db' ? 'LOS (High dB)' : 'User Off'}
+              </span>
+            )}
+          {tel.hasOltMatch && tel.ponPort && (
+            <span className="font-mono-num font-semibold text-teal-700 dark:text-teal-300">
+              {(effectivePowerDbm !== null || onuDiagnostic) ? '· ' : ''}
+              {tel.ponPort}
+              {tel.onuId ? `/${tel.onuId}` : ''}
+            </span>
+          )}
+          {effectiveDistance !== null && (
+            <span className="font-mono-num font-bold text-sky-700 dark:text-sky-300">
+              {(effectivePowerDbm !== null || onuDiagnostic || tel.hasOltMatch) ? '· ' : ''}
+              {formatDistanceMeters(effectiveDistance)}
             </span>
           )}
           {coreInfo && (
             <span className="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300">
-              {manualPowerDbm !== null ? '· ' : ''}
+              {(effectivePowerDbm !== null ||
+                onuDiagnostic ||
+                tel.hasOltMatch ||
+                effectiveDistance !== null)
+                ? '· '
+                : ''}
               <span
                 className="inline-block h-2 w-2 rounded-full border border-slate-400/60"
                 style={{ backgroundColor: coreInfo.hex }}
@@ -114,15 +167,15 @@ export function CustomerTelemetryInline({
               {coreInfo.shortLabel} ({coreInfo.name})
             </span>
           )}
-          {tel.totalOltDistanceMeters !== null && (
-            <span className="font-mono-num font-bold text-sky-700 dark:text-sky-300">
-              {(manualPowerDbm !== null || coreInfo) ? '· ' : ''}
-              {formatDistanceMeters(tel.totalOltDistanceMeters)}
-            </span>
-          )}
           {(tel.tjNumber || tel.oltToTjMeters !== null || tel.tjDistanceMeters !== null) && (
             <span className="font-mono-num font-semibold text-indigo-700 dark:text-indigo-300">
-              {(manualPowerDbm !== null || coreInfo || tel.totalOltDistanceMeters !== null) ? '· ' : ''}
+              {(effectivePowerDbm !== null ||
+                onuDiagnostic ||
+                tel.hasOltMatch ||
+                effectiveDistance !== null ||
+                coreInfo)
+                ? '· '
+                : ''}
               {[
                 tel.tjNumber || 'TJ',
                 tel.oltToTjMeters !== null ? `OLT→TJ ${formatDistanceMeters(tel.oltToTjMeters)}` : null,

@@ -1627,7 +1627,16 @@ export function mergeIncomingVsolOnus(
     : prevList;
 
   if (relevantPrev.length === 0) {
-    return [...otherOltOnus, ...incomingOnus];
+    return [
+      ...otherOltOnus,
+      ...incomingOnus.map((inc) => ({
+        ...inc,
+        lastKnownOnuRxDbm:
+          inc.onuRxDbm !== null && inc.onuRxDbm !== undefined
+            ? inc.onuRxDbm
+            : inc.lastKnownOnuRxDbm ?? null,
+      })),
+    ];
   }
 
   const prevByMac = new Map<string, VsolOnuRecord>();
@@ -1651,7 +1660,24 @@ export function mergeIncomingVsolOnus(
       (mac && !mac.startsWith('ONU-') ? prevByMac.get(mac) : undefined) ||
       prevByPortOnu.get(portKey) ||
       prevById.get(inc.id);
-    if (!prev) return inc;
+    if (!prev) {
+      return {
+        ...inc,
+        lastKnownOnuRxDbm:
+          inc.onuRxDbm !== null && inc.onuRxDbm !== undefined
+            ? inc.onuRxDbm
+            : inc.lastKnownOnuRxDbm ?? null,
+      };
+    }
+
+    const lastKnownOnuRxDbm =
+      inc.onuRxDbm !== null && inc.onuRxDbm !== undefined
+        ? inc.onuRxDbm
+        : inc.lastKnownOnuRxDbm !== null && inc.lastKnownOnuRxDbm !== undefined
+          ? inc.lastKnownOnuRxDbm
+          : prev.onuRxDbm !== null && prev.onuRxDbm !== undefined
+            ? prev.onuRxDbm
+            : prev.lastKnownOnuRxDbm ?? null;
 
     return {
       ...inc,
@@ -1665,6 +1691,7 @@ export function mergeIncomingVsolOnus(
       custId: inc.custId || prev.custId,
       pppoeUsername: inc.pppoeUsername || prev.pppoeUsername,
       tjNumber: inc.tjNumber || prev.tjNumber,
+      lastKnownOnuRxDbm,
       oltToTjMeters:
         inc.oltToTjMeters !== undefined && inc.oltToTjMeters !== null
           ? inc.oltToTjMeters
@@ -1947,36 +1974,42 @@ export function correlateOltOnusWithMikrotikAndCustomers(params: {
   const updatedOnus = onus.map((onu) => {
     const macs = getOnuAllMacs(onu);
     let matchedMac = '';
+    let matchedCustomer: Customer | undefined;
     let matchedSession: MikrotikSession | undefined;
 
-    // 1. Primary correlation: OLT ONU MAC -> MikroTik caller-id -> PPPoE ID
+    // 1. Direct Google Sheet ONU MAC correlation (exact customer.onuMac match takes priority)
     for (const m of macs) {
-      const s = sessionByMac.get(m);
-      if (s) {
-        matchedSession = s;
+      const c = customerByMac.get(m);
+      if (c) {
+        matchedCustomer = c;
         matchedMac = m;
         break;
       }
     }
 
-    // 2. Existing PPPoE / Customer fallback correlation (using smart PPPoE <-> Cust ID matching)
-    let matchedCustomer: Customer | undefined;
-    if (matchedSession) {
+    // 2. MikroTik caller-id MAC correlation -> PPPoE ID
+    for (const m of macs) {
+      const s = sessionByMac.get(m);
+      if (s) {
+        matchedSession = s;
+        if (!matchedMac) matchedMac = m;
+        break;
+      }
+    }
+
+    // 3. Cross-fill Customer <-> MikroTik Session and fallback by PPPoE / Cust ID
+    if (matchedCustomer) {
+      if (!matchedSession) {
+        matchedSession = findMatchingSessionForCustomer(matchedCustomer, mikrotikSessions);
+      }
+    } else if (matchedSession) {
       matchedCustomer =
         findMatchingCustomerForSession(matchedSession, customers) ||
         (matchedMac ? customerByMac.get(matchedMac) : undefined);
     } else {
       const onuPppoeKey = onu.pppoeUsername?.trim().toLowerCase() || '';
       const onuCustKey = onu.custId?.trim().toLowerCase() || '';
-      for (const m of macs) {
-        const c = customerByMac.get(m);
-        if (c) {
-          matchedCustomer = c;
-          matchedMac = m;
-          break;
-        }
-      }
-      if (!matchedCustomer && onuPppoeKey) {
+      if (onuPppoeKey) {
         matchedCustomer =
           customerByPppoe.get(onuPppoeKey) ||
           customerByCustId.get(onuPppoeKey) ||

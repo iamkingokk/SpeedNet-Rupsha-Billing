@@ -178,6 +178,212 @@ export function classifyOpticalSignal(rxDbm: number | null | undefined): SignalH
   return { level: 'critical', label: 'Critical / LOS', labelBn: 'খুবই কম (LOS)' };
 }
 
+export type OltOpticalBucket =
+  | 'good_db'
+  | 'weak_db'
+  | 'loss_high_db'
+  | 'normal_off'
+  | 'unknown';
+
+export interface OltOpticalDiagnostic {
+  bucket: OltOpticalBucket;
+  label: string;
+  labelBn: string;
+  reason: string;
+  effectiveDbm: number | null;
+  isHighDbLoss: boolean;
+  isNormalUserOff: boolean;
+}
+
+export interface OltOpticalHealthSummary {
+  total: number;
+  online: number;
+  offlineTotal: number;
+  goodDbCount: number;
+  weakDbCount: number;
+  lossHighDbCount: number;
+  lossOfflineHighDbCount: number;
+  criticalOnlineHighDbCount: number;
+  normalOffCount: number;
+  unknownCount: number;
+  avgOnuRxDbm: number | null;
+}
+
+export function classifyOltOnuDiagnostic(
+  onu: Pick<
+    VsolOnuRecord,
+    'status' | 'onuRxDbm' | 'lastKnownOnuRxDbm' | 'powerStatus' | 'lastLog'
+  >,
+  highLossThresholdDbm = -28
+): OltOpticalDiagnostic {
+  const liveDbm =
+    onu.onuRxDbm !== null && onu.onuRxDbm !== undefined && Number.isFinite(onu.onuRxDbm)
+      ? onu.onuRxDbm
+      : null;
+  const lastDbm =
+    onu.lastKnownOnuRxDbm !== null &&
+    onu.lastKnownOnuRxDbm !== undefined &&
+    Number.isFinite(onu.lastKnownOnuRxDbm)
+      ? onu.lastKnownOnuRxDbm
+      : null;
+  const effectiveDbm = liveDbm ?? lastDbm;
+  const causeText = `${onu.powerStatus || ''} ${onu.lastLog || ''}`.toLowerCase();
+
+  const isDyingGasp =
+    onu.status === 'DyingGasp' ||
+    /dying[\s_-]*gasp|power[\s_-]*off|user[\s_-]*off|manual[\s_-]*off/.test(causeText);
+  const isExplicitLos =
+    onu.status === 'LOS' ||
+    /\blos\b|no optical|fiber[\s_-]*cut|fiber[\s_-]*loss|rx[\s_-]*loss|high[\s_-]*db|high[\s_-]*loss|attenuation|optical[\s_-]*loss|link[\s_-]*down/.test(
+      causeText
+    );
+  const hasHighDbReading =
+    effectiveDbm !== null && (effectiveDbm <= highLossThresholdDbm || effectiveDbm > -7);
+
+  if (onu.status === 'Online') {
+    if (hasHighDbReading && effectiveDbm !== null) {
+      return {
+        bucket: 'loss_high_db',
+        label: effectiveDbm > -7 ? 'High Power Overload' : 'High dB Loss (Critical)',
+        labelBn: effectiveDbm > -7 ? 'অতিরিক্ত পাওয়ার (হাই dB)' : 'হাই dB লস (ক্রিটিক্যাল)',
+        reason:
+          effectiveDbm > -7
+            ? `Laser overload (${effectiveDbm.toFixed(2)} dBm)`
+            : `High dB attenuation (${effectiveDbm.toFixed(2)} dBm — LOS ঝুঁকি)`,
+        effectiveDbm,
+        isHighDbLoss: true,
+        isNormalUserOff: false,
+      };
+    }
+    if (effectiveDbm !== null && effectiveDbm < -24.9) {
+      return {
+        bucket: 'weak_db',
+        label: 'Weak dB',
+        labelBn: 'দুর্বল dB সিগন্যাল',
+        reason: `Weak Rx power (${effectiveDbm.toFixed(2)} dBm)`,
+        effectiveDbm,
+        isHighDbLoss: false,
+        isNormalUserOff: false,
+      };
+    }
+    if (effectiveDbm !== null) {
+      return {
+        bucket: 'good_db',
+        label: 'Good dB',
+        labelBn: 'ভালো dB সিগন্যাল',
+        reason: `Healthy optical signal (${effectiveDbm.toFixed(2)} dBm)`,
+        effectiveDbm,
+        isHighDbLoss: false,
+        isNormalUserOff: false,
+      };
+    }
+    return {
+      bucket: 'unknown',
+      label: 'Online (No dBm)',
+      labelBn: 'অনলাইন (dBm নেই)',
+      reason: 'Optical power pending from OLT',
+      effectiveDbm: null,
+      isHighDbLoss: false,
+      isNormalUserOff: false,
+    };
+  }
+
+  if (isDyingGasp && !isExplicitLos && !hasHighDbReading) {
+    return {
+      bucket: 'normal_off',
+      label: 'Normal Off (User Off)',
+      labelBn: 'সাধারণ অফ (ইউজার অফ)',
+      reason:
+        effectiveDbm !== null
+          ? `Power Off / DyingGasp (শেষ dBm: ${effectiveDbm.toFixed(2)} স্বাভাবিক)`
+          : 'Power Off / DyingGasp (ইউজার ONU বন্ধ করেছে)',
+      effectiveDbm,
+      isHighDbLoss: false,
+      isNormalUserOff: true,
+    };
+  }
+
+  if (isExplicitLos || hasHighDbReading) {
+    return {
+      bucket: 'loss_high_db',
+      label: 'Loss Signal (High dB)',
+      labelBn: 'হাই dB-র কারণে লস সিগন্যাল',
+      reason:
+        hasHighDbReading && effectiveDbm !== null
+          ? `High dB Signal Loss (${effectiveDbm.toFixed(2)} dBm — হাই dB / ফাইবার লস)`
+          : 'LOS / Fiber Signal Loss (হাই dB / অপটিক্যাল সিগন্যাল বিচ্ছিন্ন)',
+      effectiveDbm,
+      isHighDbLoss: true,
+      isNormalUserOff: false,
+    };
+  }
+
+  return {
+    bucket: 'normal_off',
+    label: 'Normal Off (User Off)',
+    labelBn: 'সাধারণ অফ (ইউজার অফ)',
+    reason:
+      effectiveDbm !== null
+        ? `Normal Offline (শেষ dBm: ${effectiveDbm.toFixed(2)} — ইউজার অফ)`
+        : 'Normal Offline (ইউজার নিজে বন্ধ রেখেছে)',
+    effectiveDbm,
+    isHighDbLoss: false,
+    isNormalUserOff: true,
+  };
+}
+
+export function summarizeOltOpticalHealth(
+  onus: VsolOnuRecord[],
+  highLossThresholdDbm = -28
+): OltOpticalHealthSummary {
+  let online = 0;
+  let offlineTotal = 0;
+  let goodDbCount = 0;
+  let weakDbCount = 0;
+  let lossHighDbCount = 0;
+  let lossOfflineHighDbCount = 0;
+  let criticalOnlineHighDbCount = 0;
+  let normalOffCount = 0;
+  let unknownCount = 0;
+  let dbmSum = 0;
+  let dbmCount = 0;
+
+  for (const onu of onus) {
+    const isOnline = onu.status === 'Online';
+    if (isOnline) online += 1;
+    else offlineTotal += 1;
+
+    if (onu.onuRxDbm !== null && onu.onuRxDbm !== undefined && Number.isFinite(onu.onuRxDbm)) {
+      dbmSum += onu.onuRxDbm;
+      dbmCount += 1;
+    }
+
+    const diag = classifyOltOnuDiagnostic(onu, highLossThresholdDbm);
+    if (diag.bucket === 'good_db') goodDbCount += 1;
+    else if (diag.bucket === 'weak_db') weakDbCount += 1;
+    else if (diag.bucket === 'loss_high_db') {
+      lossHighDbCount += 1;
+      if (isOnline) criticalOnlineHighDbCount += 1;
+      else lossOfflineHighDbCount += 1;
+    } else if (diag.bucket === 'normal_off') normalOffCount += 1;
+    else unknownCount += 1;
+  }
+
+  return {
+    total: onus.length,
+    online,
+    offlineTotal,
+    goodDbCount,
+    weakDbCount,
+    lossHighDbCount,
+    lossOfflineHighDbCount,
+    criticalOnlineHighDbCount,
+    normalOffCount,
+    unknownCount,
+    avgOnuRxDbm: dbmCount > 0 ? Number((dbmSum / dbmCount).toFixed(2)) : null,
+  };
+}
+
 export function formatDbm(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   return `${value.toFixed(2)} dBm`;

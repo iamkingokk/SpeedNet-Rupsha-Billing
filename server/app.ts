@@ -54,17 +54,24 @@ import {
   buildDemoMikrotikSessions,
   buildMikrotikPublicSnapshot,
   buildNetworkConnectionSummary,
+  buildVsolOltPublicSnapshot,
+  correlateOltOnusWithMikrotikAndCustomers,
   DEFAULT_SYSLOG_TOPICS,
   generateIngestToken,
   hasAnyMikrotikEnvConfig,
+  mergeIncomingVsolOnus,
+  pollStoredOltDevice,
   pullMikrotikSessionsByConfig,
   reconcileMikrotikSessionHistory,
   resolveEffectiveMikrotikConfig,
+  resolveStoredOlts,
   syncCustomerStatusesFromMikrotik,
   validateExternalHardwareUrl,
   verifyConstantTimeSecret,
   type StoredMikrotikConfig,
+  type StoredOltDevice,
 } from './networkApi.js';
+import { registerOltRoutes } from './oltRoutes.js';
 import {
   buildSingleWebhookSessionUpdate,
   testMikrotikConnection,
@@ -116,6 +123,7 @@ import type {
   PonTjBox,
   PushDevicePublic,
   SectionPermissions,
+  VsolOnuRecord,
 } from '../src/types/portal';
 import {
   addDaysToISO,
@@ -481,13 +489,32 @@ export function getNetworkStreamViewerCount(): number {
   return networkStreamClients.size;
 }
 
+function getCurrentOltSnapshot() {
+  return buildVsolOltPublicSnapshot(
+    IS_SERVERLESS ? undefined : db.oltConfig,
+    IS_SERVERLESS ? [] : db.oltOnus || [],
+    IS_SERVERLESS ? [] : db.olts || [],
+    { allowPrivateLan: ALLOW_PRIVATE_LAN }
+  );
+}
+
+function getCurrentNetworkSummary() {
+  return buildNetworkConnectionSummary(
+    getMikrotikConfigForRuntime(),
+    IS_SERVERLESS ? undefined : db.oltConfig,
+    IS_SERVERLESS ? [] : db.olts || [],
+    IS_SERVERLESS ? [] : db.oltOnus || []
+  );
+}
+
 function buildLiveNetworkStreamPayload(reason: string): string {
   return JSON.stringify({
     reason,
     updatedAt: new Date().toISOString(),
     mikrotikSessions: IS_SERVERLESS ? [] : db.mikrotikSessions || [],
+    oltOnus: IS_SERVERLESS ? [] : db.oltOnus || [],
     networkEvents: recentNetworkEvents.slice(0, 50),
-    networkSummary: buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), undefined, [], []),
+    networkSummary: getCurrentNetworkSummary(),
   });
 }
 
@@ -652,13 +679,18 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       discordExpiredWebhook: db.discordExpiredWebhook,
       mikrotikConfig: IS_SERVERLESS ? undefined : db.mikrotikConfig,
       mikrotikSessions: IS_SERVERLESS ? [] : db.mikrotikSessions || [],
+      oltConfig: IS_SERVERLESS ? undefined : db.oltConfig,
+      olts: IS_SERVERLESS ? [] : db.olts || [],
       customers: mergedCustomers,
       receipts: Array.isArray(remote.receipts) ? remote.receipts : [],
       employees: remote.employees,
       pons: Array.isArray(remote.pons) ? remote.pons : db.pons || createDefaultPonGroups(),
       areas: Array.isArray(remote.areas) ? remote.areas : db.areas || [],
       tjBoxes: Array.isArray(remote.tjBoxes) ? remote.tjBoxes : db.tjBoxes || [],
-      oltOnus: Array.isArray(remote.oltOnus) ? remote.oltOnus : db.oltOnus || [],
+      oltOnus:
+        Array.isArray(remote.oltOnus) && remote.oltOnus.length > 0
+          ? remote.oltOnus
+          : db.oltOnus || [],
       networkDiagram: remote.networkDiagram || db.networkDiagram,
       pushVapidKeys: remote.pushVapidKeys || db.pushVapidKeys,
       pushSubscriptions:
@@ -941,6 +973,7 @@ function sanitizePermissions(input: unknown): SectionPermissions {
     pon: Boolean(obj.pon),
     networkDiagram: Boolean(obj.networkDiagram),
     mikrotik: Boolean(obj.mikrotik),
+    olt: obj.olt === undefined ? Boolean(obj.mikrotik) : Boolean(obj.olt),
     dataUpload: Boolean(obj.dataUpload),
     appsScript: Boolean(obj.appsScript),
     discord: Boolean(obj.discord),
@@ -1064,6 +1097,7 @@ function getResolvedAutoPushConfig(): AutoPushConfig {
 
 let lastScheduledNetworkSyncAt = 0;
 let lastMikrotikPollAt = 0;
+let lastOltPollAt = 0;
 let recentNetworkEvents: NetworkNotificationEvent[] = [];
 let recentMikrotikLogs: MikrotikLiveLogItem[] = [];
 let serverOutageTrackingInitialized = false;
@@ -1645,11 +1679,16 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
 function recordServerNetworkTransitions(params: {
   prevSessions?: typeof db.mikrotikSessions;
   nextSessions?: typeof db.mikrotikSessions;
+  prevOnus?: VsolOnuRecord[];
+  nextOnus?: VsolOnuRecord[];
 }): void {
-  const nextSessions = params.nextSessions || [];
+  const nextSessions = params.nextSessions || db.mikrotikSessions || [];
+  const prevSessions = params.prevSessions || db.mikrotikSessions || [];
+  const prevOnus = params.prevOnus || db.oltOnus || [];
+  const nextOnus = params.nextOnus || db.oltOnus || [];
   if (!serverOutageTrackingInitialized) {
     serverOutageTrackingInitialized = true;
-    for (const s of params.prevSessions || []) {
+    for (const s of prevSessions) {
       if (s && !s.online && s.offlineSince) {
         serverNotifiedOutageKeys.add(buildSessionOutageKey(s.username, s.offlineSince));
       }
@@ -1669,9 +1708,9 @@ function recordServerNetworkTransitions(params: {
   }
   const autoCfg = getResolvedAutoPushConfig();
   const detected = detectNetworkTransitionEvents({
-    prevOnus: [],
-    nextOnus: [],
-    prevSessions: params.prevSessions || [],
+    prevOnus,
+    nextOnus,
+    prevSessions,
     nextSessions,
     customers: db.customers,
     alreadyNotifiedOutageKeys: serverNotifiedOutageKeys,
@@ -1680,8 +1719,8 @@ function recordServerNetworkTransitions(params: {
       enabled: true,
       notifyConnectionDown: autoCfg.notifyConnectionDown,
       notifyConnectionOnline: autoCfg.notifyConnectionOnline,
-      notifyHighDb: false,
-      includeWeakDb: false,
+      notifyHighDb: Boolean(autoCfg.notifyHighDb),
+      includeWeakDb: Boolean(autoCfg.includeWeakDb),
       highLossThresholdDbm: autoCfg.highLossThresholdDbm,
       linkDownScope: autoCfg.linkDownScope || 'all',
       offlineNotifyDelaySec: autoCfg.offlineNotifyDelaySec ?? 0,
@@ -1703,6 +1742,81 @@ function recordServerNetworkTransitions(params: {
   void dispatchAutoNetworkPushEvents(fresh).catch((err) => {
     console.warn('[Auto Network Push] Warning:', err instanceof Error ? err.message : String(err));
   });
+}
+
+async function syncSingleStoredOlt(device: StoredOltDevice): Promise<{
+  ok: boolean;
+  count: number;
+  matchedPppoeCount: number;
+  customersChanged: boolean;
+  error?: string;
+}> {
+  const pollRes = await pollStoredOltDevice(device, { allowPrivateLan: ALLOW_PRIVATE_LAN });
+  const nowIso = new Date().toISOString();
+  const storedList = resolveStoredOlts(db.oltConfig, db.olts);
+  const idx = storedList.findIndex((o) => o.id === device.id);
+
+  if (!pollRes.ok) {
+    if (idx >= 0) {
+      storedList[idx] = {
+        ...storedList[idx],
+        lastError: pollRes.error,
+      };
+      db.olts = storedList;
+      if (db.oltConfig && storedList.length === 1) {
+        db.oltConfig.lastError = pollRes.error;
+      }
+    }
+    return {
+      ok: false,
+      count: 0,
+      matchedPppoeCount: 0,
+      customersChanged: false,
+      error: pollRes.error,
+    };
+  }
+
+  const prevOnus = db.oltOnus || [];
+  const taggedIncoming = pollRes.onus.map((o) => ({
+    ...o,
+    oltId: device.id,
+    oltName: device.name,
+    vendor: device.vendor,
+    clientOwner: device.clientOwner,
+  }));
+  const mergedOnus = mergeIncomingVsolOnus(prevOnus, taggedIncoming, device.id);
+  const correlated = correlateOltOnusWithMikrotikAndCustomers({
+    onus: mergedOnus,
+    mikrotikSessions: db.mikrotikSessions || [],
+    customers: db.customers,
+  });
+  db.oltOnus = correlated.onus;
+  recordServerNetworkTransitions({ prevOnus, nextOnus: correlated.onus });
+
+  if (idx >= 0) {
+    storedList[idx] = {
+      ...storedList[idx],
+      lastSyncAt: nowIso,
+      lastError: undefined,
+      isDemoPreview: false,
+    };
+    db.olts = storedList;
+    if (db.oltConfig && storedList.length === 1) {
+      db.oltConfig = {
+        ...db.oltConfig,
+        lastSyncAt: nowIso,
+        lastError: undefined,
+        isDemoPreview: false,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    count: taggedIncoming.length,
+    matchedPppoeCount: correlated.matchedPppoeCount,
+    customersChanged: correlated.customersChanged,
+  };
 }
 
 export async function runScheduledNetworkSync(force = false): Promise<{
@@ -1735,58 +1849,96 @@ export async function runScheduledNetworkSync(force = false): Promise<{
       (force || now - lastMikrotikPollAt >= mkPollMs)
   );
 
-  if (!mkEnabled) {
+  const storedOlts = IS_SERVERLESS ? [] : resolveStoredOlts(db.oltConfig, db.olts);
+  const pollableOlts = storedOlts.filter(
+    (olt) => olt.enabled && Boolean(olt.ipHost) && (olt.mode === 'snmp' || olt.mode === 'api')
+  );
+  const oltPollMs = networkStreamClients.size > 0 ? 15_000 : 30_000;
+  const oltEnabled = Boolean(
+    pollableOlts.length > 0 && (force || now - lastOltPollAt >= oltPollMs)
+  );
+
+  if (!mkEnabled && !oltEnabled) {
     return { mikrotikSynced: false, oltSynced: false, errors: [] };
   }
 
   networkSyncInFlight = true;
   lastScheduledNetworkSyncAt = now;
   let mikrotikSynced = false;
+  let oltSynced = false;
   let customersChanged = false;
   const errors: string[] = [];
 
   try {
     const today = getLocalISODate();
-    lastMikrotikPollAt = Date.now();
-    const mkRes = await pullMikrotikSessionsByConfig({
-      ...effectiveCfg,
-      password: String(effectiveCfg.password || ''),
-      allowPrivateLan: ALLOW_PRIVATE_LAN,
-    });
-    if (mkRes.ok) {
-      const nowIso = new Date().toISOString();
-      const prevSessions = db.mikrotikSessions || [];
-      const nextSessions = reconcileMikrotikSessionHistory(prevSessions, mkRes.sessions, nowIso);
-      db.mikrotikSessions = nextSessions;
-      recordServerNetworkTransitions({ prevSessions, nextSessions });
-      if (db.mikrotikConfig) {
-        db.mikrotikConfig.lastSyncAt = nowIso;
-        db.mikrotikConfig.lastError = undefined;
-        db.mikrotikConfig.isDemoPreview = false;
-        if (mkRes.latencyMs !== undefined) {
-          db.mikrotikConfig.lastPingMs = mkRes.latencyMs;
+    if (mkEnabled) {
+      lastMikrotikPollAt = Date.now();
+      const mkRes = await pullMikrotikSessionsByConfig({
+        ...effectiveCfg,
+        password: String(effectiveCfg.password || ''),
+        allowPrivateLan: ALLOW_PRIVATE_LAN,
+      });
+      if (mkRes.ok) {
+        const nowIso = new Date().toISOString();
+        const prevSessions = db.mikrotikSessions || [];
+        const nextSessions = reconcileMikrotikSessionHistory(prevSessions, mkRes.sessions, nowIso);
+        db.mikrotikSessions = nextSessions;
+        recordServerNetworkTransitions({ prevSessions, nextSessions });
+        if (db.mikrotikConfig) {
+          db.mikrotikConfig.lastSyncAt = nowIso;
+          db.mikrotikConfig.lastError = undefined;
+          db.mikrotikConfig.isDemoPreview = false;
+          if (mkRes.latencyMs !== undefined) {
+            db.mikrotikConfig.lastPingMs = mkRes.latencyMs;
+          }
+          if (mkRes.routerInfo) {
+            db.mikrotikConfig.routerInfo = mkRes.routerInfo;
+          }
         }
-        if (mkRes.routerInfo) {
-          db.mikrotikConfig.routerInfo = mkRes.routerInfo;
+        if (syncCustomerStatusesFromMikrotik(db.customers, nextSessions, today)) {
+          customersChanged = true;
+        }
+        if ((db.oltOnus || []).length > 0) {
+          const reCorrelated = correlateOltOnusWithMikrotikAndCustomers({
+            onus: db.oltOnus || [],
+            mikrotikSessions: nextSessions,
+            customers: db.customers,
+          });
+          db.oltOnus = reCorrelated.onus;
+          if (reCorrelated.customersChanged) {
+            customersChanged = true;
+          }
+        }
+        mikrotikSynced = true;
+      } else {
+        errors.push(mkRes.error);
+        if (db.mikrotikConfig) {
+          db.mikrotikConfig.lastError = mkRes.error;
         }
       }
-      if (syncCustomerStatusesFromMikrotik(db.customers, nextSessions, today)) {
-        customersChanged = true;
-      }
-      mikrotikSynced = true;
-    } else {
-      errors.push(mkRes.error);
-      if (db.mikrotikConfig) {
-        db.mikrotikConfig.lastError = mkRes.error;
+    }
+
+    if (oltEnabled) {
+      lastOltPollAt = Date.now();
+      for (const olt of pollableOlts) {
+        const res = await syncSingleStoredOlt(olt);
+        if (res.ok) {
+          oltSynced = true;
+          if (res.customersChanged) {
+            customersChanged = true;
+          }
+        } else if (res.error) {
+          errors.push(`${olt.name}: ${res.error}`);
+        }
       }
     }
 
     if (customersChanged) {
       await persistDatabase(db);
-    } else if (mikrotikSynced || errors.length > 0) {
+    } else if (mikrotikSynced || oltSynced || errors.length > 0) {
       saveDatabase(db);
     }
-    if (mikrotikSynced) {
+    if (mikrotikSynced || oltSynced) {
       broadcastNetworkLiveUpdate('scheduled-poll');
     }
   } catch (err) {
@@ -1795,7 +1947,7 @@ export async function runScheduledNetworkSync(force = false): Promise<{
     networkSyncInFlight = false;
   }
 
-  return { mikrotikSynced, oltSynced: false, errors };
+  return { mikrotikSynced, oltSynced, errors };
 }
 
 export async function runScheduledDiscordCheck(): Promise<void> {
@@ -1983,7 +2135,9 @@ export function createApiApp(): express.Express {
         "worker-src 'self' blob:",
         "object-src 'none'",
         "base-uri 'self'",
-        IS_SERVERLESS ? "frame-ancestors 'self'" : "frame-ancestors 'self' vscode-webview: http://localhost:* http://127.0.0.1:*",
+        IS_SERVERLESS
+          ? "frame-ancestors 'self'"
+          : "frame-ancestors 'self' https://aistudio.google.com https://*.aistudio.google.com https://*.google.com https://*.usercontent.goog https://*.googleusercontent.com vscode-webview: http://localhost:* http://127.0.0.1:*",
       ].join('; ')
     );
     if (req.path.startsWith('/api/')) {
@@ -2351,16 +2505,19 @@ export function createApiApp(): express.Express {
     const canSeeCustomers =
       canSeeFinancials ||
       emp.permissions.pon ||
-      emp.permissions.networkDiagram;
+      emp.permissions.networkDiagram ||
+      emp.permissions.olt;
     const canSeeReceipts =
       emp.permissions.dashboard || emp.permissions.accounts || emp.permissions.paidCustomers;
-    const canSeePon = canSeeCustomers || emp.permissions.pon || emp.permissions.networkDiagram;
+    const canSeePon =
+      canSeeCustomers || emp.permissions.pon || emp.permissions.networkDiagram || emp.permissions.olt;
     const canSeeTelemetry =
       emp.permissions.dashboard ||
       emp.permissions.customers ||
       emp.permissions.pon ||
       emp.permissions.networkDiagram ||
-      emp.permissions.mikrotik;
+      emp.permissions.mikrotik ||
+      emp.permissions.olt;
 
     const scopedCustomers = !canSeeCustomers
       ? []
@@ -2387,18 +2544,16 @@ export function createApiApp(): express.Express {
       tjBoxes: canSeePon ? db.tjBoxes || [] : [],
       networkDiagram: canSeePon ? db.networkDiagram || { positions: {} } : undefined,
       mikrotikSessions: canSeeTelemetry && !IS_SERVERLESS ? db.mikrotikSessions || [] : [],
-      oltOnus: [],
+      oltOnus: canSeeTelemetry && !IS_SERVERLESS ? db.oltOnus || [] : [],
       networkEvents: canSeeTelemetry ? recentNetworkEvents.slice(0, 50) : [],
       broadcasts: getVisibleBroadcastsForEmployee(emp),
       autoPushConfig: getResolvedAutoPushConfig(),
-      networkSummary: canSeeTelemetry
-        ? buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), undefined, [], [])
-        : undefined,
+      networkSummary: canSeeTelemetry ? getCurrentNetworkSummary() : undefined,
       referenceDate: getLocalISODate(),
     });
   });
 
-  // Real-Time 0s Server-Sent Events stream for MikroTik live status & outages
+  // Real-Time 0s Server-Sent Events stream for MikroTik & OLT live status & outages
   app.get('/api/network/stream', requireAuth, (req: AuthedRequest, res) => {
     const emp = req.employee!;
     const canSeeTelemetry =
@@ -2406,7 +2561,8 @@ export function createApiApp(): express.Express {
       emp.permissions.customers ||
       emp.permissions.pon ||
       emp.permissions.networkDiagram ||
-      emp.permissions.mikrotik;
+      emp.permissions.mikrotik ||
+      emp.permissions.olt;
     if (!canSeeTelemetry) {
       res.status(403).json({ error: 'Permission denied for live network stream.' });
       return;
@@ -5529,34 +5685,57 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Unified MikroTik / Network Sync & Demo Preview endpoints
+  // OLT SNMP / Web / Telnet Management & Optical Telemetry Routes
+  registerOltRoutes(app, {
+    getDb: () => db,
+    allowPrivateLan: ALLOW_PRIVATE_LAN,
+    requireAuth,
+    requirePermission,
+    getAuthenticatedEmployee,
+    verifyCsrfForCookieMutation,
+    persistDatabase,
+    saveDatabase,
+    getCurrentOltSnapshot,
+    getCurrentNetworkSummary,
+    broadcastNetworkLiveUpdate,
+    recordServerNetworkTransitions,
+    syncSingleStoredOlt,
+  });
+
+  // Unified MikroTik / OLT / Network Sync & Demo Preview endpoints
   app.post('/api/network/sync-now', requireAuth, async (req: AuthedRequest, res) => {
     const emp = req.employee!;
-    if (!emp.permissions.networkDiagram && !emp.permissions.mikrotik) {
+    if (!emp.permissions.networkDiagram && !emp.permissions.mikrotik && !emp.permissions.olt) {
       res.status(403).json({ error: 'Permission denied for network sync.' });
       return;
     }
 
     const syncRes = await runScheduledNetworkSync(true);
+    const syncedLabels: string[] = [];
+    if (syncRes.mikrotikSynced) syncedLabels.push('MikroTik');
+    if (syncRes.oltSynced) syncedLabels.push('OLT');
     res.json({
       ok: syncRes.errors.length === 0,
       mikrotikSynced: syncRes.mikrotikSynced,
+      oltSynced: syncRes.oltSynced,
       errors: syncRes.errors,
-      message: syncRes.mikrotikSynced
-        ? 'MikroTik লাইভ স্ট্যাটাস সফলভাবে সিঙ্ক হয়েছে।'
-        : syncRes.errors.length > 0
-          ? syncRes.errors.join(' | ')
-          : 'কোনো Enabled MikroTik কানেকশন পাওয়া যায়নি।',
+      message:
+        syncedLabels.length > 0
+          ? `${syncedLabels.join(' ও ')} লাইভ স্ট্যাটাস সফলভাবে সিঙ্ক হয়েছে।`
+          : syncRes.errors.length > 0
+            ? syncRes.errors.join(' | ')
+            : 'কোনো Enabled MikroTik বা OLT কানেকশন পাওয়া যায়নি।',
       customers: db.customers,
       mikrotikSessions: db.mikrotikSessions || [],
+      oltOnus: db.oltOnus || [],
       networkEvents: recentNetworkEvents.slice(0, 50),
-      networkSummary: buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), undefined, [], []),
+      networkSummary: getCurrentNetworkSummary(),
     });
   });
 
   app.post('/api/network/demo-preview', requireAuth, async (req: AuthedRequest, res) => {
     const emp = req.employee!;
-    if (!emp.permissions.mikrotik && !emp.permissions.networkDiagram) {
+    if (!emp.permissions.mikrotik && !emp.permissions.networkDiagram && !emp.permissions.olt) {
       res.status(403).json({ error: 'Permission denied for network preview.' });
       return;
     }
@@ -5589,7 +5768,8 @@ export function createApiApp(): express.Express {
       ok: true,
       message: `${sessions.length}টি MikroTik PPPoE সেশনের স্যাম্পল প্রিভিউ লোড হয়েছে।`,
       mikrotikSessions: db.mikrotikSessions,
-      networkSummary: buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), undefined, [], []),
+      oltOnus: db.oltOnus || [],
+      networkSummary: getCurrentNetworkSummary(),
     });
   });
 

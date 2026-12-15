@@ -847,3 +847,79 @@ test('buildNetworkTopologyGraph cleanly removes unassigned customers from PONs a
   assert.equal(movedNode.parentId, 'pon::pon-2::port::1');
 });
 
+test('buildNetworkTopologyGraph auto-shows OLT ONU with live dBm via Sheet ONU MAC and allows later TJ assignment', () => {
+  const pons: PonGroup[] = [
+    { id: 'pon-1', name: 'EPON0/1', createdAt: '2026-12-01T00:00:00Z' },
+  ];
+  const tjBoxes: PonTjBox[] = [
+    { id: 'tj-1', ponId: 'pon-1', name: 'TJ-01', area: 'Bazar', createdAt: '2026-12-01T00:00:00Z' },
+  ];
+  const baseCust: Customer = {
+    id: 'c-auto',
+    custId: '15099',
+    name: 'Auto ONU User',
+    mobile: '01711009999',
+    packageName: '50 Mbps',
+    netBill: 800,
+    balance: 0,
+    expDate: '2026-12-30',
+    status: 'Active',
+    pppoeUsername: 'auto15099',
+    onuMac: 'E0:67:B3:99:88:77',
+    updatedAt: '2026-12-01T00:00:00Z',
+  };
+  const oltOnus: VsolOnuRecord[] = [
+    {
+      id: 'olt-onu-99',
+      oltId: 'olt-1',
+      ponPort: 'EPON0/1',
+      onuId: '5',
+      macOrSn: 'E0:67:B3:99:88:77',
+      status: 'Online',
+      onuRxDbm: -20.45,
+      oltRxDbm: -22.1,
+      distanceMeters: 710,
+      custId: '15099',
+      pppoeUsername: 'auto15099',
+    },
+  ];
+
+  // 1) Before manual TJ assignment: ONU appears automatically on the diagram with live ONU dBm & distance
+  const autoGraph = buildNetworkTopologyGraph({
+    customers: [baseCust],
+    pons,
+    tjBoxes,
+    oltOnus,
+    referenceDate: '2026-12-10',
+    showAllOnus: true,
+  });
+  const autoNode = autoGraph.nodes.find(
+    (n) => n.kind === 'onu' && n.onuData?.customer?.id === 'c-auto'
+  );
+  assert.ok(autoNode, 'OLT ONU matched by Sheet onuMac should auto-appear on Network Diagram');
+  assert.equal(autoNode.onuData?.onuRxDbm, -20.45);
+  assert.equal(autoNode.onuData?.totalOltToUserMeters, 710);
+  assert.ok(
+    (autoNode.meta || '').includes('-20.45 dBm') || (autoNode.subtitle || '').includes('-20.45'),
+    'Live ONU dBm should be visible on auto-displayed diagram node'
+  );
+
+  // 2) Later operator assigns the same customer to TJ-01 -> moves cleanly under TJ-01 while keeping live dBm & distance
+  const assignedGraph = buildNetworkTopologyGraph({
+    customers: [{ ...baseCust, ponId: 'pon-1', area: 'Bazar', tjNumber: 'TJ-01' }],
+    pons,
+    tjBoxes,
+    oltOnus,
+    referenceDate: '2026-12-10',
+    showAllOnus: true,
+  });
+  const assignedNode = assignedGraph.nodes.find(
+    (n) => n.kind === 'onu' && n.onuData?.customer?.id === 'c-auto'
+  );
+  assert.ok(assignedNode);
+  assert.match(assignedNode.parentId || '', /::tj::/);
+  assert.equal(assignedNode.onuData?.onuRxDbm, -20.45);
+  assert.equal(assignedNode.onuData?.totalOltToUserMeters, 710);
+});
+
+

@@ -15,6 +15,7 @@ import { MobileBottomNav } from './components/MobileBottomNav';
 import { NetworkDiagramView } from './components/NetworkDiagramView';
 import { NotificationCenter } from './components/NotificationCenter';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { OltView } from './components/OltView';
 import { PaidCustomersView } from './components/PaidCustomersView';
 import { PonView } from './components/PonView';
 import { NAV_ITEMS, Sidebar } from './components/Sidebar';
@@ -35,6 +36,7 @@ import type {
   PonTjBox,
   PushDevicePublic,
   UploadPreviewRow,
+  VsolOnuRecord,
 } from './types/portal';
 import { getDaysUntilExpiry, getLocalISODate } from './utils/billing';
 import { findMatchingCustomerForSession } from './utils/network';
@@ -84,6 +86,9 @@ export default function App() {
   const [tjBoxes, setTjBoxes] = useState<PonTjBox[]>([]);
   const [networkDiagram, setNetworkDiagram] = useState<NetworkDiagramConfig>({ positions: {} });
   const [mikrotikSessions, setMikrotikSessions] = useState<MikrotikSession[]>([]);
+  const [oltOnus, setOltOnus] = useState<VsolOnuRecord[]>([]);
+  const latestOltOnusRef = useRef<VsolOnuRecord[]>([]);
+  latestOltOnusRef.current = oltOnus;
   const [networkSummary, setNetworkSummary] = useState<NetworkConnectionSummary | undefined>(
     undefined
   );
@@ -199,11 +204,13 @@ export default function App() {
   const prevTelemetryRef = useRef<{
     initialized: boolean;
     sessions: MikrotikSession[];
+    onus: VsolOnuRecord[];
     seenEventIds: Set<string>;
     notifiedOutageKeys: Set<string>;
   }>({
     initialized: false,
     sessions: [],
+    onus: [],
     seenEventIds: new Set(notifEvents.map((e) => e.id)),
     notifiedOutageKeys: new Set<string>(),
   });
@@ -246,10 +253,12 @@ export default function App() {
   const processNetworkTelemetryUpdate = useCallback(
     (params: {
       nextSessions: MikrotikSession[];
+      nextOnus?: VsolOnuRecord[];
       nextCustomers: Customer[];
       serverEvents?: NetworkNotificationEvent[];
     }) => {
-      const { nextSessions, nextCustomers, serverEvents = [] } = params;
+      const { nextSessions, nextOnus = latestOltOnusRef.current, nextCustomers, serverEvents = [] } =
+        params;
       const state = prevTelemetryRef.current;
       const prefs = notifPrefsRef.current;
       const employeeRoutingEnabled = Boolean(
@@ -285,6 +294,7 @@ export default function App() {
       if (!state.initialized) {
         state.initialized = true;
         state.sessions = nextSessions;
+        state.onus = nextOnus;
         for (const s of nextSessions) {
           if (!s.online && s.offlineSince) {
             state.notifiedOutageKeys.add(buildSessionOutageKey(s.username, s.offlineSince));
@@ -323,8 +333,8 @@ export default function App() {
       }
 
       const localDetected = detectNetworkTransitionEvents({
-        prevOnus: [],
-        nextOnus: [],
+        prevOnus: state.onus,
+        nextOnus,
         prevSessions: state.sessions,
         nextSessions,
         customers: nextCustomers,
@@ -347,6 +357,7 @@ export default function App() {
       }
 
       state.sessions = nextSessions;
+      state.onus = nextOnus;
 
       const filteredServerEvents = portalServerEvents.filter((ev) => {
         if (ev.type === 'connection_down') {
@@ -437,6 +448,7 @@ export default function App() {
           }
         }
         setMikrotikSessions(data.mikrotikSessions || []);
+        setOltOnus(data.oltOnus || []);
         setNetworkSummary(data.networkSummary);
         setReferenceDate(data.referenceDate || getLocalISODate());
         if (Array.isArray(data.broadcasts)) {
@@ -444,6 +456,7 @@ export default function App() {
         }
         processNetworkTelemetryUpdate({
           nextSessions: data.mikrotikSessions || [],
+          nextOnus: data.oltOnus || [],
           nextCustomers: data.customers,
           serverEvents: data.networkEvents || [],
         });
@@ -532,6 +545,7 @@ export default function App() {
       setAreas([]);
       setTjBoxes([]);
       setMikrotikSessions([]);
+      setOltOnus([]);
       setNetworkSummary(undefined);
       clearSensitiveLocalCaches();
       void loadAuthStatus();
@@ -553,6 +567,7 @@ export default function App() {
     setPons([]);
     setAreas([]);
     setMikrotikSessions([]);
+    setOltOnus([]);
     setNetworkSummary(undefined);
     clearSensitiveLocalCaches();
     try {
@@ -592,10 +607,23 @@ export default function App() {
         (prevCust.ponId !== res.customer.ponId || prevCust.tjNumber !== res.customer.tjNumber)
       ) {
         const key = `cust::${res.customer.id}`;
+        const matchedOnuIds = latestOltOnusRef.current
+          .filter(
+            (o) =>
+              (o.custId &&
+                res.customer.custId &&
+                o.custId.trim().toLowerCase() === res.customer.custId.trim().toLowerCase()) ||
+              (o.pppoeUsername &&
+                res.customer.pppoeUsername &&
+                o.pppoeUsername.trim().toLowerCase() ===
+                  res.customer.pppoeUsername.trim().toLowerCase())
+          )
+          .map((o) => `onu::${o.id}`);
         setNetworkDiagram((prev) => {
-          if (!prev.positions?.[key]) return prev;
+          const keysToClear = [key, ...matchedOnuIds].filter((k) => Boolean(prev.positions?.[k]));
+          if (keysToClear.length === 0) return prev;
           const nextPositions = { ...prev.positions };
-          delete nextPositions[key];
+          for (const k of keysToClear) delete nextPositions[k];
           return { ...prev, positions: nextPositions };
         });
       }
@@ -1188,7 +1216,8 @@ export default function App() {
       employee.permissions.customers ||
       employee.permissions.pon ||
       employee.permissions.networkDiagram ||
-      employee.permissions.mikrotik;
+      employee.permissions.mikrotik ||
+      employee.permissions.olt;
     if (!canSeeTelemetry) return;
 
     let cancelled = false;
@@ -1210,12 +1239,19 @@ export default function App() {
             const nextSessions = Array.isArray(snap.mikrotikSessions)
               ? snap.mikrotikSessions
               : [];
+            const nextOnus = Array.isArray(snap.oltOnus)
+              ? snap.oltOnus
+              : latestOltOnusRef.current;
             setMikrotikSessions(nextSessions);
+            if (Array.isArray(snap.oltOnus)) {
+              setOltOnus(snap.oltOnus);
+            }
             if (snap.networkSummary) {
               setNetworkSummary(snap.networkSummary);
             }
             processNetworkTelemetryUpdate({
               nextSessions,
+              nextOnus,
               nextCustomers: latestCustomersRef.current,
               serverEvents: snap.networkEvents || [],
             });
@@ -1242,20 +1278,23 @@ export default function App() {
     };
   }, [employee, processNetworkTelemetryUpdate]);
 
-  // Auto-fetch live status periodically when MikroTik API is connected or Live Notifications are ON
+  // Auto-fetch live status periodically when MikroTik / OLT API is connected or Live Notifications are ON
   useEffect(() => {
     if (!employee) return;
     const hasPullApi =
-      networkSummary?.mikrotikConfigured &&
-      (networkSummary.mikrotikMode === 'rest' ||
-        networkSummary.mikrotikMode === 'native' ||
-        networkSummary.mikrotikMode === 'hybrid');
+      (networkSummary?.mikrotikConfigured &&
+        (networkSummary.mikrotikMode === 'rest' ||
+          networkSummary.mikrotikMode === 'native' ||
+          networkSummary.mikrotikMode === 'hybrid')) ||
+      Boolean(networkSummary?.oltConfigured);
     const shouldPoll =
       Boolean(notifPrefs.enabled) ||
       Boolean(autoPushConfig.employeeRoutingEnabled) ||
       Boolean(networkSummary?.mikrotikConfigured) ||
+      Boolean(networkSummary?.oltConfigured) ||
       activeSection === 'networkDiagram' ||
-      activeSection === 'mikrotik';
+      activeSection === 'mikrotik' ||
+      activeSection === 'olt';
     if (!shouldPoll) return;
 
     const baseIntervalMs =
@@ -1269,7 +1308,10 @@ export default function App() {
       ? Math.max(20_000, mkPollMs || 0, liveStreamConnected ? 25_000 : 0)
       : liveStreamConnected
         ? 25_000
-        : mkPollMs && (activeSection === 'mikrotik' || activeSection === 'networkDiagram')
+        : mkPollMs &&
+            (activeSection === 'mikrotik' ||
+              activeSection === 'networkDiagram' ||
+              activeSection === 'olt')
           ? Math.min(baseIntervalMs, mkPollMs)
           : baseIntervalMs;
     const timer = window.setInterval(async () => {
@@ -1280,6 +1322,7 @@ export default function App() {
         const data = await api.getPortalData(shouldRefreshNetwork);
         setCustomers(data.customers);
         setMikrotikSessions(data.mikrotikSessions || []);
+        setOltOnus(data.oltOnus || []);
         setNetworkSummary(data.networkSummary);
         if (data.autoPushConfig) {
           if (!sameAutoPushConfig(autoPushConfigRef.current, data.autoPushConfig)) {
@@ -1293,6 +1336,7 @@ export default function App() {
         }
         processNetworkTelemetryUpdate({
           nextSessions: data.mikrotikSessions || [],
+          nextOnus: data.oltOnus || [],
           nextCustomers: data.customers,
           serverEvents: data.networkEvents || [],
         });
@@ -1309,6 +1353,7 @@ export default function App() {
     networkSummary?.mikrotikConfigured,
     networkSummary?.mikrotikMode,
     networkSummary?.mikrotikPollingSec,
+    networkSummary?.oltConfigured,
     notifPrefs.enabled,
     autoPushConfig.employeeRoutingEnabled,
     processNetworkTelemetryUpdate,
@@ -1319,9 +1364,13 @@ export default function App() {
       const res = await api.syncNetworkDashboardNow();
       setCustomers(res.customers);
       setMikrotikSessions(res.mikrotikSessions);
+      if (Array.isArray(res.oltOnus)) {
+        setOltOnus(res.oltOnus);
+      }
       setNetworkSummary(res.networkSummary);
       processNetworkTelemetryUpdate({
         nextSessions: res.mikrotikSessions,
+        nextOnus: Array.isArray(res.oltOnus) ? res.oltOnus : latestOltOnusRef.current,
         nextCustomers: res.customers,
         serverEvents: res.networkEvents || [],
       });
@@ -1399,7 +1448,7 @@ export default function App() {
                   return next;
                 });
               }}
-              oltOnus={[]}
+              oltOnus={oltOnus}
               mikrotikSessions={mikrotikSessions}
               customers={customers}
               onToggleCustomerLinkDownAlert={handleToggleCustomerLinkDownAlert}
@@ -1530,6 +1579,7 @@ export default function App() {
                   areas={areas}
                   tjBoxes={tjBoxes}
                   mikrotikSessions={mikrotikSessions}
+                  oltOnus={oltOnus}
                   referenceDate={referenceDate}
                   autoPushConfig={autoPushConfig}
                   notifPrefs={notifPrefs}
@@ -1583,6 +1633,7 @@ export default function App() {
                   areas={areas}
                   tjBoxes={tjBoxes}
                   mikrotikSessions={mikrotikSessions}
+                  oltOnus={oltOnus}
                   networkDiagram={networkDiagram}
                   networkSummary={networkSummary}
                   liveStreamConnected={liveStreamConnected}
@@ -1638,6 +1689,24 @@ export default function App() {
                   onToggleCustomerLinkDownAlert={handleToggleCustomerLinkDownAlert}
                   onSessionsChange={setMikrotikSessions}
                   onNetworkUpdated={() => void loadPortalData(false)}
+                />
+              )}
+
+              {activeSection === 'olt' && (
+                <OltView
+                  customers={customers}
+                  mikrotikSessions={mikrotikSessions}
+                  oltOnus={oltOnus}
+                  onDataUpdated={(patch) => {
+                    if (patch.customers) setCustomers(patch.customers);
+                    if (patch.oltOnus) setOltOnus(patch.oltOnus);
+                    if (patch.networkSummary) setNetworkSummary(patch.networkSummary);
+                  }}
+                  onOpenNetworkDiagram={
+                    employee.permissions.networkDiagram
+                      ? () => selectSection('networkDiagram')
+                      : undefined
+                  }
                 />
               )}
 

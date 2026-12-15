@@ -54,10 +54,12 @@ import {
   sanitizePhoneForTel,
 } from '../utils/billing';
 import {
+  classifyOltOnuDiagnostic,
   createMikrotikSessionIndex,
   findMatchingSessionForCustomer,
   formatBytesCompact,
   formatDbm,
+  formatDistanceMeters,
 } from '../utils/network';
 import {
   buildNetworkTopologyGraph,
@@ -3316,23 +3318,78 @@ export function NetworkDiagramView({
                 {/* Optical & Session Telemetry */}
                 <div className="grid grid-cols-2 gap-2.5">
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-2.5 border border-slate-200/80 dark:border-slate-700/70">
-                    <p className="text-[10.5px] font-semibold text-slate-500">Manual Power (dBm)</p>
-                    <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white mt-0.5">
-                      {formatDbm(
-                        selectedNode.onuData.manualPowerDbm ?? selectedNode.onuData.onuRxDbm
-                      )}
-                    </p>
-                    <span
-                      className={`mt-1 inline-block rounded-full border px-2 py-0.5 text-[10px] font-bold ${
-                        selectedNode.status === 'online'
+                    {(() => {
+                      const d = selectedNode.onuData!;
+                      const hasLiveOlt = d.onuRxDbm !== null && d.onuRxDbm !== undefined;
+                      const effectiveDbm = hasLiveOlt ? d.onuRxDbm : d.manualPowerDbm;
+                      const diag =
+                        d.onuStatus && d.onuStatus !== 'Pending'
+                          ? classifyOltOnuDiagnostic({
+                              status: d.onuStatus,
+                              onuRxDbm: d.onuRxDbm,
+                              powerStatus: d.onuStatus === 'DyingGasp' ? 'DyingGasp' : undefined,
+                              lastLog: d.lastLog || undefined,
+                            })
+                          : null;
+                      const badgeTone = diag
+                        ? diag.bucket === 'good_db'
                           ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
-                          : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
-                      }`}
-                    >
-                      {selectedNode.status === 'online' ? 'Online' : 'Offline'}
-                    </span>
+                          : diag.bucket === 'weak_db'
+                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                            : diag.bucket === 'loss_high_db'
+                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
+                              : 'bg-slate-200/80 text-slate-700 dark:bg-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600'
+                        : selectedNode.status === 'online'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                          : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30';
+                      return (
+                        <>
+                          <p className="text-[10.5px] font-semibold text-slate-500">
+                            {hasLiveOlt ? 'ONU End dBm (Live OLT)' : 'Manual Power (dBm)'}
+                          </p>
+                          <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white mt-0.5">
+                            {formatDbm(effectiveDbm)}
+                          </p>
+                          {d.oltRxDbm !== null && d.oltRxDbm !== undefined && (
+                            <p className="text-[10px] font-mono-num text-slate-500 mt-0.5">
+                              OLT Laser: {formatDbm(d.oltRxDbm)}
+                            </p>
+                          )}
+                          <span
+                            className={`mt-1 inline-block rounded-full border px-2 py-0.5 text-[10px] font-bold ${badgeTone}`}
+                          >
+                            {diag
+                              ? diag.label
+                              : selectedNode.status === 'online'
+                                ? 'Online'
+                                : 'Offline'}
+                          </span>
+                          {diag && (
+                            <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400 leading-tight">
+                              {diag.reason}
+                            </p>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-2.5 border border-slate-200/80 dark:border-slate-700/70">
+                    {selectedNode.onuData.totalOltToUserMeters !== null &&
+                      selectedNode.onuData.totalOltToUserMeters !== undefined && (
+                        <div className="mb-1.5 pb-1.5 border-b border-slate-200/70 dark:border-slate-700/70">
+                          <p className="text-[10px] font-semibold text-slate-500">ONU Distance (OLT)</p>
+                          <p className="font-mono-num text-xs font-extrabold text-teal-700 dark:text-teal-300">
+                            {formatDistanceMeters(selectedNode.onuData.totalOltToUserMeters)}
+                          </p>
+                          {(selectedNode.onuData.macOrSn || selectedNode.onuData.onuId) && (
+                            <p className="text-[10px] font-mono text-slate-500 truncate mt-0.5">
+                              {selectedNode.onuData.onuId ? `ONU-${selectedNode.onuData.onuId}` : ''}
+                              {selectedNode.onuData.onuId && selectedNode.onuData.macOrSn ? ' · ' : ''}
+                              {selectedNode.onuData.macOrSn || ''}
+                            </p>
+                          )}
+                        </div>
+                      )}
                     <p className="text-[10.5px] font-semibold text-slate-500">Fiber Core Color</p>
                     {(() => {
                       const coreInfo = resolveCoreColorInfo(selectedNode.onuData.fiberCoreColor);

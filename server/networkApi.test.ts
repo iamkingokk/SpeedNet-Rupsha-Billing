@@ -715,3 +715,80 @@ test('resolveEffectiveMikrotikConfig and buildMikrotikPublicSnapshot persist con
     }
   }
 });
+
+test('correlateOltOnusWithMikrotikAndCustomers matches Google Sheet customer.onuMac directly and mergeIncomingVsolOnus preserves lastKnownOnuRxDbm', () => {
+  const sheetCustomers: Customer[] = [
+    {
+      id: 'sheet-c1',
+      custId: '15077',
+      name: 'Rupsha Fiber User',
+      mobile: '01711007777',
+      packageName: '40 Mbps',
+      netBill: 600,
+      balance: 0,
+      expDate: '2026-12-30',
+      status: 'Active',
+      pppoeUsername: 'rupsha15077',
+      onuMac: 'C4:70:0B:12:34:56',
+      updatedAt: '2026-12-01T00:00:00Z',
+    },
+  ];
+
+  // MikroTik router has a DIFFERENT WAN MAC on callerId, so Google Sheet onuMac must match directly
+  const mkSessions: MikrotikSession[] = [
+    {
+      id: 'mk-77',
+      username: 'rupsha15077',
+      online: true,
+      callerId: '99:88:77:66:55:44',
+      ipAddress: '10.10.77.2',
+    },
+  ];
+
+  const poll1Onus: VsolOnuRecord[] = [
+    {
+      id: 'onu-77',
+      oltId: 'olt-main',
+      ponPort: 'EPON0/1',
+      onuId: '4',
+      macOrSn: 'c470.0b12.3456',
+      status: 'Online',
+      onuRxDbm: -29.3,
+      oltRxDbm: -30.1,
+      distanceMeters: 845,
+    },
+  ];
+
+  const corr = correlateOltOnusWithMikrotikAndCustomers({
+    onus: poll1Onus,
+    mikrotikSessions: mkSessions,
+    customers: sheetCustomers,
+  });
+  assert.equal(corr.onus[0].custId, '15077');
+  assert.equal(corr.onus[0].pppoeUsername, 'rupsha15077');
+  assert.equal(corr.matchedPppoeCount, 1);
+
+  const mergedPoll1 = mergeIncomingVsolOnus([], corr.onus, 'olt-main');
+  assert.equal(mergedPoll1[0].lastKnownOnuRxDbm, -29.3);
+
+  // Next poll: ONU goes Offline with null live onuRxDbm -> lastKnownOnuRxDbm (-29.3) MUST be preserved
+  const poll2Onus: VsolOnuRecord[] = [
+    {
+      id: 'onu-77',
+      oltId: 'olt-main',
+      ponPort: 'EPON0/1',
+      onuId: '4',
+      macOrSn: 'C4:70:0B:12:34:56',
+      status: 'Offline',
+      onuRxDbm: null,
+      oltRxDbm: null,
+      distanceMeters: null,
+    },
+  ];
+
+  const mergedPoll2 = mergeIncomingVsolOnus(mergedPoll1, poll2Onus, 'olt-main');
+  assert.equal(mergedPoll2[0].onuRxDbm, null);
+  assert.equal(mergedPoll2[0].lastKnownOnuRxDbm, -29.3);
+  assert.equal(mergedPoll2[0].distanceMeters, 845);
+});
+

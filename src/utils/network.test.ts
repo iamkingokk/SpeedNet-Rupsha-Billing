@@ -4,6 +4,7 @@ import type { Customer } from '../types/portal';
 import {
   buildPortalMikrotikCustomerRows,
   buildOltDashboardSummary,
+  classifyOltOnuDiagnostic,
   classifyOpticalSignal,
   createMikrotikSessionIndex,
   formatDbm,
@@ -16,6 +17,7 @@ import {
   parseVsolOltOnuPayload,
   resolveFiberDistanceBreakdown,
   summarizeCustomerOnlineStats,
+  summarizeOltOpticalHealth,
 } from './network';
 
 const sampleCustomer: Customer = {
@@ -542,3 +544,92 @@ test('createMikrotikSessionIndex matches exact/base/suffix/mac precedence in O(1
   assert.equal(statsIndexed.onlineCount, 3);
   assert.equal(statsIndexed.offlineCount, 2);
 });
+
+test('classifyOltOnuDiagnostic and summarizeOltOpticalHealth distinguish Good dB, Weak dB, Loss Signal (High dB), and Normal Off (User Off)', () => {
+  const onus = parseVsolOltOnuPayload([
+    {
+      ponPort: 'EPON0/1',
+      onuId: '1',
+      macOrSn: 'AA:BB:CC:00:01:01',
+      status: 'Online',
+      onuRxDbm: -19.4,
+      oltRxDbm: -21.0,
+      distanceMeters: 410,
+    },
+    {
+      ponPort: 'EPON0/1',
+      onuId: '2',
+      macOrSn: 'AA:BB:CC:00:01:02',
+      status: 'Online',
+      onuRxDbm: -26.3,
+      oltRxDbm: -27.2,
+      distanceMeters: 920,
+    },
+    {
+      ponPort: 'EPON0/1',
+      onuId: '3',
+      macOrSn: 'AA:BB:CC:00:01:03',
+      status: 'Online',
+      onuRxDbm: -29.8,
+      oltRxDbm: -30.5,
+      distanceMeters: 1250,
+    },
+    {
+      ponPort: 'EPON0/2',
+      onuId: '1',
+      macOrSn: 'AA:BB:CC:00:02:01',
+      status: 'LOS',
+      onuRxDbm: null,
+      oltRxDbm: null,
+      distanceMeters: 800,
+    },
+    {
+      ponPort: 'EPON0/2',
+      onuId: '2',
+      macOrSn: 'AA:BB:CC:00:02:02',
+      status: 'DyingGasp',
+      onuRxDbm: null,
+      oltRxDbm: null,
+      distanceMeters: 510,
+      powerStatus: 'DyingGasp',
+    },
+    {
+      ponPort: 'EPON0/2',
+      onuId: '3',
+      macOrSn: 'AA:BB:CC:00:02:03',
+      status: 'Offline',
+      onuRxDbm: null,
+      oltRxDbm: null,
+      distanceMeters: 620,
+    },
+  ]);
+
+  // Attach lastKnownOnuRxDbm to verify High-dB drop vs healthy user-off distinction
+  onus[4].lastKnownOnuRxDbm = -18.9;
+  onus[5].lastKnownOnuRxDbm = -29.4; // Dropped right after High dB -> must be Loss Signal (High dB)
+
+  assert.equal(classifyOltOnuDiagnostic(onus[0]).bucket, 'good_db');
+  assert.equal(classifyOltOnuDiagnostic(onus[1]).bucket, 'weak_db');
+  assert.equal(classifyOltOnuDiagnostic(onus[2]).bucket, 'loss_high_db');
+  assert.equal(classifyOltOnuDiagnostic(onus[3]).bucket, 'loss_high_db');
+  assert.equal(classifyOltOnuDiagnostic(onus[4]).bucket, 'normal_off');
+  assert.equal(classifyOltOnuDiagnostic(onus[5]).bucket, 'loss_high_db');
+
+  // Normal offline with healthy lastKnownOnuRxDbm should be Normal Off (User Off)
+  const healthyUserOff = classifyOltOnuDiagnostic({
+    status: 'Offline',
+    onuRxDbm: null,
+    lastKnownOnuRxDbm: -20.2,
+  });
+  assert.equal(healthyUserOff.bucket, 'normal_off');
+
+  const summary = summarizeOltOpticalHealth(onus, -28);
+  assert.equal(summary.total, 6);
+  assert.equal(summary.goodDbCount, 1);
+  assert.equal(summary.weakDbCount, 1);
+  assert.equal(summary.lossHighDbCount, 3);
+  assert.equal(summary.normalOffCount, 1);
+  assert.equal(summary.criticalOnlineHighDbCount, 1);
+  assert.equal(summary.lossOfflineHighDbCount, 2);
+});
+
