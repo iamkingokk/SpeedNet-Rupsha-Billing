@@ -10,3 +10,15 @@ coverage/
 .env*
 !.env.example
 data/
+desktop/node_modules/
+desktop/backend/
+desktop/web-dist/
+desktop/resources/
+desktop/assets/
+desktop/release/
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+android/app/src/main/assets/public/
+*.apk

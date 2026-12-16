@@ -27,9 +27,14 @@ import type {
   SectionPermissions,
   UploadPreviewRow,
 } from '../types/portal';
+import {
+  loadPersistedNativeAuthToken,
+  resolveApiUrl,
+  savePersistedNativeAuthToken,
+} from '../utils/serverEndpoint';
 
-// In-memory Bearer token fallback alongside HttpOnly session cookie
-let authToken: string | null = null;
+// In-memory Bearer token fallback alongside HttpOnly session cookie (persisted only inside native APK / custom LAN server mode)
+let authToken: string | null = loadPersistedNativeAuthToken();
 let unauthorizedHandler: (() => void) | null = null;
 
 // Ephemeral in-memory ECDH P-256 + AES-256-GCM transport session (never persisted to storage)
@@ -81,7 +86,7 @@ async function ensureTransportSession(): Promise<ActiveTransportSession | null> 
       const rawClientPub = new Uint8Array(
         await window.crypto.subtle.exportKey('raw', keyPair.publicKey)
       );
-      const res = await fetch('/api/sec/handshake', {
+      const res = await fetch(resolveApiUrl('/api/sec/handshake'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -177,6 +182,12 @@ async function decryptEnvelopeWithSession(
 
 export function setAuthToken(token: string | null): void {
   authToken = token;
+  savePersistedNativeAuthToken(token);
+}
+
+export function resetTransportSession(): void {
+  transportSession = null;
+  handshakeInFlight = null;
 }
 
 export function getAuthToken(): string | null {
@@ -217,7 +228,7 @@ async function apiFetch<T>(
     }
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(resolveApiUrl(path), {
     ...options,
     body: bodyToSend,
     headers,
@@ -269,6 +280,7 @@ async function apiFetch<T>(
       !path.startsWith('/api/auth/status')
     ) {
       authToken = null;
+      savePersistedNativeAuthToken(null);
       unauthorizedHandler?.();
     }
     const errMsg = typeof data?.error === 'string' ? data.error : `Request failed (${res.status})`;
@@ -293,6 +305,16 @@ export const api = {
       sheetsConnected?: boolean;
       sheetsWarning?: string | null;
     }>('/api/auth/status'),
+
+  getAppRuntime: () =>
+    apiFetch<{
+      runtime: 'desktop' | 'node' | 'serverless';
+      port: number;
+      lanUrls: string[];
+      sheetsConfigured: boolean;
+      neonConfigured: boolean;
+      dataDir: string | null;
+    }>('/api/app-runtime'),
 
   setupAdmin: (payload: { name: string; mobile: string; pin: string }) =>
     apiFetch<{ token: string; employee: EmployeePublic }>('/api/auth/setup', {
@@ -1133,7 +1155,7 @@ export const api = {
       headers.set('Authorization', `Bearer ${authToken}`);
     }
     try {
-      const res = await fetch('/api/network/stream', {
+      const res = await fetch(resolveApiUrl('/api/network/stream'), {
         method: 'GET',
         credentials: 'include',
         headers,
@@ -1141,6 +1163,7 @@ export const api = {
       });
       if (res.status === 401) {
         authToken = null;
+        savePersistedNativeAuthToken(null);
         unauthorizedHandler?.();
         return;
       }

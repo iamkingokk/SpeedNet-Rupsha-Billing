@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">SpeedNet Rupsha</string>
+    <string name="title_activity_main">SpeedNet Rupsha</string>
+    <string name="package_name">com.speednetrupsha.billing</string>
+    <string name="custom_url_scheme">com.speednetrupsha.billing</string>
+</resources>

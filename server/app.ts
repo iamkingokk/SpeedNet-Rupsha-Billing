@@ -185,9 +185,11 @@ export const IS_SERVERLESS = Boolean(
 );
 const ALLOW_PRIVATE_LAN = !IS_SERVERLESS;
 
-const DATA_DIR = IS_SERVERLESS
-  ? path.resolve(os.tmpdir(), 'speednet-rupsha-data')
-  : path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.SPEEDNET_DATA_DIR
+  ? path.resolve(process.env.SPEEDNET_DATA_DIR)
+  : IS_SERVERLESS
+    ? path.resolve(os.tmpdir(), 'speednet-rupsha-data')
+    : path.resolve(process.cwd(), 'data');
 const DB_FILE = path.resolve(DATA_DIR, 'speednet-db.json');
 const DB_BACKUP_FILE = path.resolve(DATA_DIR, 'speednet-db.backup.json');
 
@@ -2465,8 +2467,56 @@ export function createApiApp(): express.Express {
   const loginFailureLimiter = createSlidingRateLimiter(8, 15 * 60 * 1000);
   const publicEndpointLimiter = createSlidingRateLimiter(300, 60 * 1000);
 
-  // Global security headers across all responses
+  const isAllowedNativeOrigin = (origin: string): boolean => {
+    const trimmed = origin.trim();
+    if (!trimmed) return false;
+    if (
+      trimmed === 'https://localhost' ||
+      trimmed === 'http://localhost' ||
+      trimmed === 'capacitor://localhost' ||
+      trimmed === 'ionic://localhost' ||
+      trimmed === 'https://speed-net-rupsha-billing.vercel.app'
+    ) {
+      return true;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'localhost' || host === '127.0.0.1') return true;
+      if (host.endsWith('.vercel.app')) return true;
+      if (!IS_SERVERLESS) {
+        if (
+          host.startsWith('192.168.') ||
+          host.startsWith('10.') ||
+          /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+
+  // Global security headers + CORS for Android Capacitor APK & Office LAN Desktop sync
   app.use((req, res, next) => {
+    const reqOrigin = String(req.get('origin') || '').trim();
+    if (reqOrigin && isAllowedNativeOrigin(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Requested-With, X-Sec-Session'
+      );
+      res.setHeader('Access-Control-Expose-Headers', 'X-Sec-Encrypted, X-Sec-Rehandshake');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
@@ -2482,7 +2532,9 @@ export function createApiApp(): express.Express {
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com data:",
         "img-src 'self' data: blob:",
-        "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com ws: wss:",
+        IS_SERVERLESS
+          ? "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com https://*.vercel.app http://localhost:* http://127.0.0.1:* ws: wss:"
+          : "connect-src 'self' https: http: ws: wss:",
         "worker-src 'self' blob:",
         "object-src 'none'",
         "base-uri 'self'",
@@ -2596,6 +2648,30 @@ export function createApiApp(): express.Express {
     } catch (err) {
       next(err);
     }
+  });
+
+  // Runtime & Office LAN info for PC Desktop App + Mobile APK connection helper
+  app.get('/api/app-runtime', requireAuth, (_req, res) => {
+    const port = Number(process.env.SPEEDNET_ACTIVE_PORT || process.env.PORT) || 3000;
+    const lanUrls: string[] = [];
+    if (!IS_SERVERLESS) {
+      const ifaces = os.networkInterfaces();
+      for (const list of Object.values(ifaces)) {
+        for (const addr of list || []) {
+          if (addr.family === 'IPv4' && !addr.internal && !addr.address.startsWith('169.254.')) {
+            lanUrls.push(`http://${addr.address}:${port}`);
+          }
+        }
+      }
+    }
+    res.json({
+      runtime: process.env.SPEEDNET_DESKTOP_APP === '1' ? 'desktop' : IS_SERVERLESS ? 'serverless' : 'node',
+      port,
+      lanUrls: Array.from(new Set(lanUrls)).slice(0, 4),
+      sheetsConfigured: isSheetsDatabaseConfigured(db.appsScriptUrl),
+      neonConfigured: isNeonPostgresConfigured(),
+      dataDir: IS_SERVERLESS ? null : DATA_DIR,
+    });
   });
 
   // Auth status (public) — responds fast from local cache when claimed, hydrating Sheets in background

@@ -1,0 +1,71 @@
+{
+  "name": "speednet-rupsha-desktop",
+  "version": "1.0.0",
+  "description": "SpeedNet Rupsha ISP Billing — Windows Local Desktop App with Online Google Sheets & Neon PostgreSQL Sync",
+  "author": "SpeedNet Rupsha",
+  "main": "main.cjs",
+  "private": true,
+  "scripts": {
+    "prepare-bundle": "node build-backend.mjs",
+    "start": "electron .",
+    "dist:win": "node build-backend.mjs && electron-builder --win --x64",
+    "dist:dir": "node build-backend.mjs && electron-builder --win --x64 --dir"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.speednetrupsha.billing",
+    "productName": "SpeedNet Rupsha Billing",
+    "copyright": "Copyright © 2026 SpeedNet Rupsha",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "backend/**/*",
+      "web-dist/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/google-apps-script",
+        "to": "google-apps-script"
+      }
+    ],
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "SpeedNet Rupsha Billing",
+      "deleteAppDataOnUninstall": true,
+      "artifactName": "SpeedNet-Rupsha-Windows-Setup.exe"
+    },
+    "portable": {
+      "artifactName": "SpeedNet-Rupsha-Windows-Portable.exe"
+    }
+  }
+}

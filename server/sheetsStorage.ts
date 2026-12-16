@@ -789,9 +789,16 @@ export async function pushDatabaseToSheets(
 }
 
 export function readAppsScriptTemplate(): string {
-  const templatePath = path.resolve(process.cwd(), 'google-apps-script', 'Code.gs');
-  if (fs.existsSync(templatePath)) {
-    return fs.readFileSync(templatePath, 'utf-8');
+  const candidates = [
+    process.env.SPEEDNET_RESOURCES_DIR
+      ? path.resolve(process.env.SPEEDNET_RESOURCES_DIR, 'google-apps-script', 'Code.gs')
+      : '',
+    path.resolve(process.cwd(), 'google-apps-script', 'Code.gs'),
+  ].filter(Boolean);
+  for (const templatePath of candidates) {
+    if (fs.existsSync(templatePath)) {
+      return fs.readFileSync(templatePath, 'utf-8');
+    }
   }
   return '';
 }

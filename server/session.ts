@@ -21,7 +21,9 @@ function getOrCreateLocalPersistentKey(): Buffer {
   if (cachedFallbackKey) return cachedFallbackKey;
   if (!IS_SERVERLESS_RUNTIME) {
     try {
-      const dataDir = path.resolve(process.cwd(), 'data');
+      const dataDir = process.env.SPEEDNET_DATA_DIR
+        ? path.resolve(process.env.SPEEDNET_DATA_DIR)
+        : path.resolve(process.cwd(), 'data');
       const keyFile = path.resolve(dataDir, '.session-secret');
       if (keyFile.startsWith(dataDir + path.sep)) {
         if (fs.existsSync(keyFile)) {

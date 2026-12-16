@@ -1,0 +1,107 @@
+name: Build PC (.exe) & Android (.apk) App Packs
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    name: Build Windows Desktop Software (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install root dependencies & build frontend
+        run: |
+          npm install
+          npm run build
+
+      - name: Install Electron desktop builder & bundle backend
+        run: |
+          npm --prefix desktop install
+          npm --prefix desktop run dist:win
+
+      - name: Upload Windows Installer & Portable artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpeedNet-Rupsha-Windows-Pack
+          path: |
+            desktop/release/SpeedNet-Rupsha-Windows-Setup.exe
+            desktop/release/SpeedNet-Rupsha-Windows-Portable.exe
+          if-no-files-found: error
+
+  build-android-apk:
+    name: Build Android Mobile App (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 21 (for Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies, build web bundle & sync Capacitor Android
+        run: |
+          npm install
+          npm run build
+          npx cap sync android
+
+      - name: Build Android APK (Debug installable APK)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Copy & rename installable APK
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk SpeedNet-Rupsha-Android.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpeedNet-Rupsha-Android-APK
+          path: SpeedNet-Rupsha-Android.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Latest PC + Mobile App Pack Release
+    needs: [build-windows-exe, build-android-apk]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all built app packs
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Create or update latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="app-pack-latest"
+          gh release delete "$TAG" --yes --cleanup-tag || true
+          gh release create "$TAG" \
+            release-artifacts/SpeedNet-Rupsha-Windows-Pack/SpeedNet-Rupsha-Windows-Setup.exe \
+            release-artifacts/SpeedNet-Rupsha-Windows-Pack/SpeedNet-Rupsha-Windows-Portable.exe \
+            release-artifacts/SpeedNet-Rupsha-Android-APK/SpeedNet-Rupsha-Android.apk \
+            --title "SpeedNet Rupsha — PC (.exe) & Android (.apk) App Pack" \
+            --notes "Installable Windows Desktop Software (with built-in 0s local MikroTik server + Online Google Sheets & Neon PostgreSQL) and Android Mobile App (.apk with Online Cloud + Office WiFi LAN Server Switcher)." \
+            --latest
