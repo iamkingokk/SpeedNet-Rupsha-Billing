@@ -105,8 +105,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="app-pack-latest"
-          gh release delete "$TAG" --yes --cleanup-tag || true
+          REPO="${{ github.repository }}"
+          gh release delete "$TAG" --repo "$REPO" --yes --cleanup-tag || true
           gh release create "$TAG" \
+            --repo "$REPO" \
+            --target "${{ github.sha }}" \
             release-artifacts/SpeedNet-Rupsha-Windows-Pack/SpeedNet-Rupsha-Windows-Setup.exe \
             release-artifacts/SpeedNet-Rupsha-Windows-Pack/SpeedNet-Rupsha-Windows-Portable.exe \
             release-artifacts/SpeedNet-Rupsha-Android-APK/SpeedNet-Rupsha-Android.apk \
