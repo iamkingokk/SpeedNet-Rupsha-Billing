@@ -14,18 +14,24 @@ import {
 
 test('parseNeonConnectionUrl validates postgres URLs and masks credentials cleanly', () => {
   const parsed = parseNeonConnectionUrl(
-    'postgresql://speednet:supersecret@ep-bold-river-123456.ap-southeast-1.aws.neon.tech/neondb?sslmode=require'
+    'postgresql://speednet:supersecret@ep-bold-river-123456-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require'
   );
   assert.ok(parsed);
-  assert.equal(parsed.host, 'ep-bold-river-123456.ap-southeast-1.aws.neon.tech');
+  assert.equal(parsed.host, 'ep-bold-river-123456-pooler.ap-southeast-1.aws.neon.tech');
   assert.equal(parsed.database, 'neondb');
   assert.equal(
     parsed.sqlEndpoint,
-    'https://ep-bold-river-123456.ap-southeast-1.aws.neon.tech/sql'
+    'https://ep-bold-river-123456-pooler.ap-southeast-1.aws.neon.tech/sql'
   );
   assert.equal(
+    parsed.fallbackSqlEndpoint,
+    'https://ep-bold-river-123456.ap-southeast-1.aws.neon.tech/sql'
+  );
+  assert.equal(parsed.connectionString.includes('channel_binding'), false);
+  assert.equal(parsed.connectionString.includes('sslmode=require'), true);
+  assert.equal(
     maskNeonConnectionUrl(parsed.connectionString),
-    'postgresql://••••••@ep-bold-river-123456.ap-southeast-1.aws.neon.tech/neondb'
+    'postgresql://••••••@ep-bold-river-123456-pooler.ap-southeast-1.aws.neon.tech/neondb'
   );
   assert.equal(parseNeonConnectionUrl('postgresql://u:p@127.0.0.1/db'), null);
   assert.equal(parseNeonConnectionUrl('https://not-postgres.example.com/db'), null);

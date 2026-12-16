@@ -56,6 +56,8 @@ import type {
 
 export interface MikrotikViewProps {
   customers?: Customer[];
+  cachedSnapshot?: MikrotikStatusSnapshot | null;
+  onSnapshotChange?: (snapshot: MikrotikStatusSnapshot, allowEmptyReset?: boolean) => void;
   onToggleCustomerLinkDownAlert?: (
     customerId: string,
     payload: boolean | { enabled?: boolean; muted?: boolean }
@@ -90,12 +92,14 @@ function formatDateTimeShort(iso?: string | null): string {
 
 export const MikrotikView: React.FC<MikrotikViewProps> = ({
   customers = [],
+  cachedSnapshot = null,
+  onSnapshotChange,
   onToggleCustomerLinkDownAlert,
   onSessionsChange,
   onNetworkUpdated,
 }) => {
-  const [status, setStatus] = useState<MikrotikStatusSnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [status, setStatus] = useState<MikrotikStatusSnapshot | null>(cachedSnapshot);
+  const [loading, setLoading] = useState(!cachedSnapshot);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -163,48 +167,60 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
 
   const vaultStatusRef = useRef(vaultStatus);
   vaultStatusRef.current = vaultStatus;
+  const statusRef = useRef(status);
+  statusRef.current = status;
 
   const hydrateFromSnapshot = useCallback(
     (data: MikrotikStatusSnapshot, syncFormFields = true, allowEmptyReset = false) => {
+      const prev = statusRef.current;
       let resolved: MikrotikStatusSnapshot = data;
-      setStatus((prev) => {
-        // On multi-lambda Vercel serverless, never let a cold/partial container status downgrade
-        // live connected state, erase Last Sync/Ping, or wipe cached sessions
-        if (!allowEmptyReset && prev && !data.paused) {
-          const isColdDowngrade =
-            !data.configured &&
-            data.sessions.length === 0 &&
-            (prev.configured || prev.sessions.length > 0 || vaultStatusRef.current.hasCredentials);
-          const missingSyncMetadata =
-            (!data.lastSyncAt && Boolean(prev.lastSyncAt)) ||
-            (data.sessions.length === 0 && prev.sessions.length > 0);
-          if (isColdDowngrade || missingSyncMetadata) {
-            resolved = {
-              ...data,
-              configured: data.configured || prev.configured || vaultStatusRef.current.hasCredentials,
-              apiUrl: data.apiUrl || prev.apiUrl,
-              apiPort: data.apiUrl ? data.apiPort : prev.apiPort ?? data.apiPort,
-              useSsl: data.apiUrl ? data.useSsl : prev.useSsl,
-              username: data.username || prev.username,
-              routerName: data.routerName || prev.routerName,
-              mode: data.apiUrl ? data.mode : prev.mode || data.mode,
-              autoSyncEnabled: data.apiUrl ? data.autoSyncEnabled : prev.autoSyncEnabled,
-              pollingIntervalSec: data.apiUrl ? data.pollingIntervalSec : prev.pollingIntervalSec,
-              lastSyncAt: data.lastSyncAt || prev.lastSyncAt,
-              lastWebhookAt: data.lastWebhookAt || prev.lastWebhookAt,
-              lastPingMs: data.lastPingMs ?? prev.lastPingMs,
-              routerInfo: data.routerInfo || prev.routerInfo,
-              sessions: data.sessions.length > 0 ? data.sessions : prev.sessions,
-            };
-            return resolved;
-          }
+      // Compute merged snapshot synchronously (React 19 setState updaters are batched asynchronously)
+      // so cold serverless responses never erase Last Sync/Ping, mode, Auto Sync, or cached sessions.
+      if (!allowEmptyReset && prev && !data.paused) {
+        const isColdDowngrade =
+          !data.configured &&
+          data.sessions.length === 0 &&
+          (prev.configured || prev.sessions.length > 0 || vaultStatusRef.current.hasCredentials);
+        const missingSyncMetadata =
+          (!data.lastSyncAt && Boolean(prev.lastSyncAt)) ||
+          (data.sessions.length === 0 && prev.sessions.length > 0);
+        const isOlderTimestamp =
+          Boolean(prev.lastSyncAt) &&
+          Boolean(data.lastSyncAt) &&
+          Date.parse(data.lastSyncAt!) < Date.parse(prev.lastSyncAt!);
+        if (isColdDowngrade || missingSyncMetadata || isOlderTimestamp) {
+          resolved = {
+            ...data,
+            configured: data.configured || prev.configured || vaultStatusRef.current.hasCredentials,
+            apiUrl: data.apiUrl || prev.apiUrl,
+            apiPort: data.apiUrl ? data.apiPort : prev.apiPort ?? data.apiPort,
+            useSsl: data.apiUrl ? data.useSsl : prev.useSsl,
+            username: data.username || prev.username,
+            routerName: data.routerName || prev.routerName,
+            mode: data.apiUrl ? data.mode : prev.mode || data.mode,
+            autoSyncEnabled: data.apiUrl ? data.autoSyncEnabled : prev.autoSyncEnabled,
+            pollingIntervalSec: data.apiUrl ? data.pollingIntervalSec : prev.pollingIntervalSec,
+            lastSyncAt: isOlderTimestamp ? prev.lastSyncAt : data.lastSyncAt || prev.lastSyncAt,
+            lastWebhookAt: data.lastWebhookAt || prev.lastWebhookAt,
+            lastPingMs: isOlderTimestamp ? prev.lastPingMs : data.lastPingMs ?? prev.lastPingMs,
+            routerInfo: data.routerInfo || prev.routerInfo,
+            recentLogs:
+              data.recentLogs && data.recentLogs.length > 0 ? data.recentLogs : prev.recentLogs,
+            sessions:
+              isOlderTimestamp && prev.sessions.length > 0
+                ? prev.sessions
+                : data.sessions.length > 0
+                  ? data.sessions
+                  : prev.sessions,
+          };
         }
-        resolved = data;
-        return data;
-      });
+      }
+      statusRef.current = resolved;
+      setStatus(resolved);
       if (allowEmptyReset || resolved.sessions.length > 0) {
         onSessionsChange(resolved.sessions);
       }
+      onSnapshotChange?.(resolved, allowEmptyReset);
       if (syncFormFields) {
         setMode(resolved.mode || 'hybrid');
         setRouterName(resolved.routerName || 'SpeedNet Core MikroTik');
@@ -237,8 +253,53 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
         });
       }
     },
-    [onSessionsChange]
+    [onSessionsChange, onSnapshotChange]
   );
+
+  // Reflect live updates pushed continuously by App's top-level sync loop (even after navigating back from other pages!)
+  useEffect(() => {
+    if (!cachedSnapshot) return;
+    setLoading(false);
+    setStatus((prev) => {
+      if (!prev) return cachedSnapshot;
+      if (
+        !cachedSnapshot.paused &&
+        prev.lastSyncAt &&
+        (!cachedSnapshot.lastSyncAt ||
+          Date.parse(cachedSnapshot.lastSyncAt) < Date.parse(prev.lastSyncAt))
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        ...cachedSnapshot,
+        apiUrl: cachedSnapshot.apiUrl || prev.apiUrl,
+        username: cachedSnapshot.username || prev.username,
+        routerName: cachedSnapshot.routerName || prev.routerName,
+        mode: cachedSnapshot.apiUrl ? cachedSnapshot.mode : prev.mode || cachedSnapshot.mode,
+        lastSyncAt: cachedSnapshot.lastSyncAt || prev.lastSyncAt,
+        lastWebhookAt: cachedSnapshot.lastWebhookAt || prev.lastWebhookAt,
+        lastPingMs: cachedSnapshot.lastPingMs ?? prev.lastPingMs,
+        routerInfo: cachedSnapshot.routerInfo || prev.routerInfo,
+        sessions: cachedSnapshot.sessions.length > 0 ? cachedSnapshot.sessions : prev.sessions,
+      };
+    });
+    if (
+      cachedSnapshot.routerInfo &&
+      cachedSnapshot.lastPingMs !== null &&
+      cachedSnapshot.lastPingMs !== undefined
+    ) {
+      setLiveTestInfo({
+        ok: !cachedSnapshot.lastError,
+        latencyMs: cachedSnapshot.lastPingMs,
+        routerInfo: cachedSnapshot.routerInfo,
+        testedAt:
+          cachedSnapshot.routerInfo.checkedAt ||
+          cachedSnapshot.lastSyncAt ||
+          new Date().toISOString(),
+      });
+    }
+  }, [cachedSnapshot]);
 
   const loadStatus = useCallback(
     async (syncFormFields = true) => {
@@ -382,9 +443,9 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     vaultStatus.hasCredentials,
   ]);
 
-  // Keep live logs, stream state, ping latency, and sessions fresh in real time (localhost + Vercel serverless)
+  // Keep live logs, stream state, ping latency, and sessions fresh when rendered standalone (App drives continuous sync globally)
   useEffect(() => {
-    if (loading) return;
+    if (loading || onSnapshotChange) return;
     const minPollMs = status?.isServerless ? 6000 : 3000;
     const pollMs = Math.max(minPollMs, Math.min(30000, (status?.pollingIntervalSec || 10) * 1000));
     const timer = window.setInterval(() => {
@@ -392,7 +453,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
       void runLivePollTick();
     }, pollMs);
     return () => window.clearInterval(timer);
-  }, [busy, loading, runLivePollTick, status?.isServerless, status?.pollingIntervalSec]);
+  }, [busy, loading, onSnapshotChange, runLivePollTick, status?.isServerless, status?.pollingIntervalSec]);
 
   const portalOrigin = typeof window !== 'undefined' ? window.location.origin : '';
   const detectedHostIp = typeof window !== 'undefined' ? window.location.hostname : '192.168.88.10';
@@ -1109,6 +1170,16 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 ? `Connected Host: ${neonStatus.host} / ${neonStatus.database} — লাইভ MikroTik সেশন, Webhook ও 2nd Still-Offline রিমাইন্ডার সরাসরি Neon PostgreSQL-এ ট্রান্সফার হচ্ছে।`
                 : 'Vercel-এ লাইভ MikroTik ও Discord Webhook ডেটা ট্রান্সফারের জন্য NEON_DATABASE_URL এনভায়রনমেন্ট ভ্যারিয়েবল সেট করুন।'}
             </p>
+            {neonStatus?.lastError && (
+              <p className="text-[10.5px] font-semibold text-rose-600 dark:text-rose-400 break-all">
+                Neon Notice: {neonStatus.lastError}
+              </p>
+            )}
+            {neonStatus?.lastSyncAt && !neonStatus?.lastError && (
+              <p className="text-[10.5px] font-mono text-emerald-700 dark:text-emerald-300">
+                Neon Live Sync: {formatDateTimeShort(neonStatus.lastSyncAt)}
+              </p>
+            )}
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"

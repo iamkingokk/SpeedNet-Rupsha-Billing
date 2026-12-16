@@ -43,6 +43,8 @@ export interface NeonLiveStatePayload {
 export interface NeonConnectionConfig {
   connectionString: string;
   sqlEndpoint: string;
+  fallbackSqlEndpoint?: string;
+  fallbackConnectionString?: string;
   host: string;
   database: string;
   source: 'env' | 'none';
@@ -51,8 +53,19 @@ export interface NeonConnectionConfig {
 const BLOCKED_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '0.0.0.0', '169.254.169.254']);
 
 let schemaReadyForEndpoint: string | null = null;
+let preferredEndpointOverride: string | null = null;
 let lastNeonSyncAt: string | null = null;
 let lastNeonError: string | null = null;
+
+function sanitizeHttpConnectionString(parsed: URL, overrideHost?: string): string {
+  const clone = new URL(parsed.toString());
+  if (overrideHost) {
+    clone.hostname = overrideHost;
+  }
+  // Neon's SQL-over-HTTP proxy authenticates over HTTPS; TCP-only channel_binding=require can fail on /sql
+  clone.searchParams.delete('channel_binding');
+  return clone.toString();
+}
 
 export function parseNeonConnectionUrl(
   rawUrl: string | undefined,
@@ -75,10 +88,18 @@ export function parseNeonConnectionUrl(
   const database = parsed.pathname.replace(/^\/+/, '').trim() || 'neondb';
   const override = String(options?.sqlEndpointOverride || process.env.NEON_SQL_ENDPOINT || '').trim();
   const sqlEndpoint = override || `https://${host}/sql`;
+  const cleanConn = sanitizeHttpConnectionString(parsed);
+  const directHost = !override && host.includes('-pooler.') ? host.replace('-pooler.', '.') : '';
 
   return {
-    connectionString: trimmed,
+    connectionString: cleanConn,
     sqlEndpoint,
+    ...(directHost
+      ? {
+          fallbackSqlEndpoint: `https://${directHost}/sql`,
+          fallbackConnectionString: sanitizeHttpConnectionString(parsed, directHost),
+        }
+      : {}),
     host,
     database,
     source: 'env',
@@ -126,22 +147,19 @@ export function getNeonStatusSnapshot(): NeonPostgresStatusSnapshot {
   };
 }
 
-export async function neonQuery<T = Record<string, unknown>>(
+async function executeNeonHttpRequest<T>(
+  endpoint: string,
+  connectionString: string,
   query: string,
-  params: unknown[] = [],
-  configOverride?: NeonConnectionConfig | null
-): Promise<NeonQueryResult<T>> {
-  const cfg = configOverride !== undefined ? configOverride : getResolvedNeonConfig();
-  if (!cfg) {
-    throw new Error('Neon PostgreSQL is not configured (set NEON_DATABASE_URL or DATABASE_URL).');
-  }
-
-  const response = await fetch(cfg.sqlEndpoint, {
+  params: unknown[]
+): Promise<{ ok: true; rows: T[]; rowCount: number } | { ok: false; status: number; errMsg: string }> {
+  const response = await fetch(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'Neon-Connection-String': cfg.connectionString,
-      'Neon-Raw-Text-Output': 'false',
+      'Neon-Connection-String': connectionString,
+      // Official @neondatabase/serverless header: avoids Neon proxy JSONB conversion 500s
+      'Neon-Raw-Text-Output': 'true',
       'Neon-Array-Mode': 'false',
     },
     body: JSON.stringify({ query, params }),
@@ -154,17 +172,20 @@ export async function neonQuery<T = Record<string, unknown>>(
     parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
   } catch {
     if (!response.ok) {
-      const errMsg = `Neon HTTP ${response.status}: ${text.slice(0, 180)}`;
-      lastNeonError = errMsg;
-      throw new Error(errMsg);
+      return {
+        ok: false,
+        status: response.status,
+        errMsg: `Neon HTTP ${response.status}: ${text.slice(0, 180)}`,
+      };
     }
   }
 
   if (!response.ok) {
-    const errMsg =
-      String(parsed.message || parsed.error || `Neon HTTP ${response.status}`).slice(0, 220);
-    lastNeonError = errMsg;
-    throw new Error(errMsg);
+    return {
+      ok: false,
+      status: response.status,
+      errMsg: String(parsed.message || parsed.error || `Neon HTTP ${response.status}`).slice(0, 220),
+    };
   }
 
   const rows = Array.isArray(parsed.rows) ? (parsed.rows as T[]) : [];
@@ -172,9 +193,61 @@ export async function neonQuery<T = Record<string, unknown>>(
     typeof parsed.rowCount === 'number' && Number.isFinite(parsed.rowCount)
       ? parsed.rowCount
       : rows.length;
+  return { ok: true, rows, rowCount };
+}
+
+export async function neonQuery<T = Record<string, unknown>>(
+  query: string,
+  params: unknown[] = [],
+  configOverride?: NeonConnectionConfig | null
+): Promise<NeonQueryResult<T>> {
+  const cfg = configOverride !== undefined ? configOverride : getResolvedNeonConfig();
+  if (!cfg) {
+    throw new Error('Neon PostgreSQL is not configured (set NEON_DATABASE_URL or DATABASE_URL).');
+  }
+
+  const useFallbackFirst = Boolean(
+    preferredEndpointOverride &&
+      cfg.fallbackSqlEndpoint &&
+      preferredEndpointOverride === cfg.fallbackSqlEndpoint &&
+      cfg.fallbackConnectionString
+  );
+  const firstEndpoint = useFallbackFirst ? cfg.fallbackSqlEndpoint! : cfg.sqlEndpoint;
+  const firstConn = useFallbackFirst ? cfg.fallbackConnectionString! : cfg.connectionString;
+
+  let res = await executeNeonHttpRequest<T>(firstEndpoint, firstConn, query, params);
+  if (
+    !res.ok &&
+    !useFallbackFirst &&
+    cfg.fallbackSqlEndpoint &&
+    cfg.fallbackConnectionString &&
+    !/does not exist/i.test(res.errMsg)
+  ) {
+    const retryRes = await executeNeonHttpRequest<T>(
+      cfg.fallbackSqlEndpoint,
+      cfg.fallbackConnectionString,
+      query,
+      params
+    );
+    if (retryRes.ok) {
+      preferredEndpointOverride = cfg.fallbackSqlEndpoint;
+      res = retryRes;
+    }
+  }
+
+  if (!res.ok) {
+    lastNeonError = res.errMsg;
+    throw new Error(res.errMsg);
+  }
+
   lastNeonError = null;
   lastNeonSyncAt = new Date().toISOString();
-  return { rows, rowCount };
+  return { rows: res.rows, rowCount: res.rowCount };
+}
+
+function isMissingRelationError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /42P01|does not exist/i.test(msg);
 }
 
 export async function ensureNeonSchema(
@@ -221,6 +294,7 @@ export async function ensureNeonSchema(
 
 export function resetNeonSchemaCacheForTest(): void {
   schemaReadyForEndpoint = null;
+  preferredEndpointOverride = null;
   lastNeonSyncAt = null;
   lastNeonError = null;
 }
@@ -232,9 +306,8 @@ export async function saveNeonLiveKv(
 ): Promise<boolean> {
   const cfg = configOverride !== undefined ? configOverride : getResolvedNeonConfig();
   if (!cfg) return false;
-  try {
-    await ensureNeonSchema(cfg);
-    await neonQuery(
+  const runInsert = () =>
+    neonQuery(
       `INSERT INTO speednet_live_kv (key, payload, updated_at)
        VALUES ($1, $2::jsonb, NOW())
        ON CONFLICT (key) DO UPDATE
@@ -242,8 +315,21 @@ export async function saveNeonLiveKv(
       [key, JSON.stringify(payload ?? null)],
       cfg
     );
+  try {
+    await runInsert();
+    schemaReadyForEndpoint = cfg.sqlEndpoint;
     return true;
   } catch (err) {
+    if (isMissingRelationError(err)) {
+      try {
+        await ensureNeonSchema(cfg);
+        await runInsert();
+        return true;
+      } catch (retryErr) {
+        lastNeonError = retryErr instanceof Error ? retryErr.message : String(retryErr);
+        return false;
+      }
+    }
     lastNeonError = err instanceof Error ? err.message : String(err);
     return false;
   }
@@ -291,13 +377,25 @@ export async function loadNeonLiveState(
   const cfg = configOverride !== undefined ? configOverride : getResolvedNeonConfig();
   if (!cfg) return null;
   try {
-    await ensureNeonSchema(cfg);
-    const kvRes = await neonQuery<{ key: string; payload: unknown }>(
-      `SELECT key, payload FROM speednet_live_kv
-       WHERE key IN ('mikrotik_sessions', 'mikrotik_telemetry', 'discord_network_webhook', 'auto_push_config', 'pending_network_alerts', 'push_subscriptions')`,
-      [],
-      cfg
-    );
+    const queryKv = () =>
+      neonQuery<{ key: string; payload: unknown }>(
+        `SELECT key, payload FROM speednet_live_kv
+         WHERE key IN ('mikrotik_sessions', 'mikrotik_telemetry', 'discord_network_webhook', 'auto_push_config', 'pending_network_alerts', 'push_subscriptions')`,
+        [],
+        cfg
+      );
+    let kvRes: NeonQueryResult<{ key: string; payload: unknown }>;
+    try {
+      kvRes = await queryKv();
+      schemaReadyForEndpoint = cfg.sqlEndpoint;
+    } catch (err) {
+      if (isMissingRelationError(err)) {
+        await ensureNeonSchema(cfg);
+        kvRes = await queryKv();
+      } else {
+        throw err;
+      }
+    }
     const out: NeonLiveStatePayload = {};
     for (const row of kvRes.rows) {
       const value =
@@ -329,7 +427,7 @@ export async function loadNeonLiveState(
       `SELECT payload FROM speednet_network_events ORDER BY created_at DESC LIMIT 60`,
       [],
       cfg
-    );
+    ).catch(() => ({ rows: [], rowCount: 0 }));
     const events: NetworkNotificationEventItem[] = [];
     for (const row of evRes.rows) {
       const item =
