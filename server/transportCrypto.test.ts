@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
+  clearTransportSessionCacheForTest,
   createTransportHandshake,
   decryptTransportPayload,
   encryptTransportPayload,
   getTransportSessionKey,
+  TRANSPORT_SESSION_TTL_MS,
 } from './transportCrypto';
 import { createApiApp } from './app';
 
@@ -191,4 +193,35 @@ test('API enforces auth, hides health internals, adds security headers, rate-lim
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test('stateless transport session tickets survive cold containers/restarts and reject tampered or expired tickets', async () => {
+  const subtle = globalThis.crypto.subtle;
+  const pair = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+  const clientPubB64 = Buffer.from(
+    new Uint8Array(await subtle.exportKey('raw', pair.publicKey))
+  ).toString('base64');
+
+  const nowMs = Date.now();
+  const hs = createTransportHandshake(clientPubB64, nowMs);
+  assert.ok(hs);
+  assert.ok(hs.sid.startsWith('st1.'));
+
+  const originalKey = getTransportSessionKey(hs.sid, nowMs);
+  assert.ok(originalKey);
+
+  // Simulate a completely different Vercel serverless container or restarted server process
+  clearTransportSessionCacheForTest();
+
+  const recoveredKey = getTransportSessionKey(hs.sid, nowMs + 60_000);
+  assert.ok(recoveredKey);
+  assert.deepEqual(recoveredKey, originalKey);
+
+  // Tampered ticket must be rejected
+  const tamperedSid = `${hs.sid.slice(0, -2)}AA`;
+  assert.equal(getTransportSessionKey(tamperedSid, nowMs), null);
+
+  // Expired ticket must be rejected
+  clearTransportSessionCacheForTest();
+  assert.equal(getTransportSessionKey(hs.sid, nowMs + TRANSPORT_SESSION_TTL_MS + 1000), null);
 });

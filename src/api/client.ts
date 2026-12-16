@@ -190,9 +190,10 @@ export function setOnUnauthorized(handler: (() => void) | null): void {
 async function apiFetch<T>(
   path: string,
   options: RequestInit = {},
-  attempt = 0
+  attempt = 0,
+  bypassTransportEnvelope = false
 ): Promise<T> {
-  const activeSec = await ensureTransportSession();
+  const activeSec = bypassTransportEnvelope ? null : await ensureTransportSession();
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
@@ -223,12 +224,18 @@ async function apiFetch<T>(
     credentials: 'include',
   });
 
-  if (
-    (res.status === 428 || res.headers.get('x-sec-rehandshake') === '1') &&
-    attempt === 0
-  ) {
-    transportSession = null;
-    return apiFetch<T>(path, options, 1);
+  if (res.status === 428 || res.headers.get('x-sec-rehandshake') === '1') {
+    // Only clear transportSession if another concurrent request hasn't already refreshed it
+    if (!activeSec || transportSession?.sid === activeSec.sid) {
+      transportSession = null;
+    }
+    if (attempt < 2) {
+      return apiFetch<T>(path, options, attempt + 1, false);
+    }
+    // Final fallback over HTTPS/TLS if re-handshake still collided across edge nodes
+    if (!bypassTransportEnvelope) {
+      return apiFetch<T>(path, options, attempt + 1, true);
+    }
   }
 
   let data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -244,9 +251,11 @@ async function apiFetch<T>(
         unknown
       >;
     } catch {
-      if (attempt === 0) {
-        transportSession = null;
-        return apiFetch<T>(path, options, 1);
+      if (attempt < 2) {
+        if (transportSession?.sid === activeSec.sid) {
+          transportSession = null;
+        }
+        return apiFetch<T>(path, options, attempt + 1, false);
       }
       throw new Error('Secure response verification failed.');
     }

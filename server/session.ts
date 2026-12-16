@@ -115,6 +115,17 @@ function getSigningKey(): Buffer {
   return getOrCreateLocalPersistentKey();
 }
 
+/**
+ * Derives a dedicated 32-byte AES-256-GCM wrapping key for stateless transport session tickets
+ * so encrypted API sessions survive Vercel multi-lambda routing and local server restarts.
+ */
+export function getTransportTicketKey(): Buffer {
+  return crypto
+    .createHmac('sha256', getSigningKey())
+    .update('speednet-transport-ticket-v1')
+    .digest();
+}
+
 function signEncodedPayload(encodedPayload: string): string {
   return crypto
     .createHmac('sha256', getSigningKey())

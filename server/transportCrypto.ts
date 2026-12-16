@@ -1,8 +1,10 @@
 import crypto from 'crypto';
+import { getTransportTicketKey } from './session.js';
 
-export const TRANSPORT_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+export const TRANSPORT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const MAX_TRANSPORT_SESSIONS = 3000;
 const HKDF_INFO = Buffer.from('speednet-transport-v1', 'utf-8');
+const TICKET_PREFIX = 'st1.';
 
 interface TransportSessionEntry {
   key: Buffer;
@@ -10,6 +12,51 @@ interface TransportSessionEntry {
 }
 
 const transportSessions = new Map<string, TransportSessionEntry>();
+
+export function clearTransportSessionCacheForTest(): void {
+  transportSessions.clear();
+}
+
+function sealTransportSessionTicket(key: Buffer, exp: number): string {
+  const wrapKey = getTransportTicketKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', wrapKey, iv);
+  const expBuf = Buffer.allocUnsafe(8);
+  expBuf.writeDoubleBE(exp, 0);
+  const plaintext = Buffer.concat([key, expBuf]);
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const combined = Buffer.concat([encrypted, tag]);
+  return `${TICKET_PREFIX}${iv.toString('base64url')}.${combined.toString('base64url')}`;
+}
+
+function unsealTransportSessionTicket(
+  sid: string,
+  nowMs: number
+): TransportSessionEntry | null {
+  if (!sid.startsWith(TICKET_PREFIX)) return null;
+  const rest = sid.slice(TICKET_PREFIX.length);
+  const parts = rest.split('.');
+  if (parts.length !== 2) return null;
+  try {
+    const iv = Buffer.from(parts[0], 'base64url');
+    const combined = Buffer.from(parts[1], 'base64url');
+    // Plaintext is 32-byte AES key + 8-byte exp timestamp = 40 bytes, plus 16-byte GCM tag = 56 bytes
+    if (iv.length !== 12 || combined.length !== 56) return null;
+    const ciphertext = combined.subarray(0, 40);
+    const tag = combined.subarray(40);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getTransportTicketKey(), iv);
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    if (plain.length !== 40) return null;
+    const key = Buffer.from(plain.subarray(0, 32));
+    const exp = plain.readDoubleBE(32);
+    if (!Number.isFinite(exp) || exp <= nowMs) return null;
+    return { key, exp };
+  } catch {
+    return null;
+  }
+}
 
 function pruneExpiredSessions(nowMs: number): void {
   if (transportSessions.size === 0) return;
@@ -46,10 +93,13 @@ export function createTransportHandshake(
     );
 
     pruneExpiredSessions(nowMs);
-    const sid = crypto.randomBytes(16).toString('hex');
+    const exp = nowMs + TRANSPORT_SESSION_TTL_MS;
+    // Stateless authenticated session ticket (RFC 5077 style) so any serverless container
+    // or restarted local server can immediately recover the ECDH session key without 428 resets.
+    const sid = sealTransportSessionTicket(derivedKey, exp);
     transportSessions.set(sid, {
       key: derivedKey,
-      exp: nowMs + TRANSPORT_SESSION_TTL_MS,
+      exp,
     });
 
     return {
@@ -69,12 +119,18 @@ export function getTransportSessionKey(
   const cleaned = String(sid || '').trim();
   if (!cleaned) return null;
   const entry = transportSessions.get(cleaned);
-  if (!entry) return null;
-  if (entry.exp <= nowMs) {
-    transportSessions.delete(cleaned);
-    return null;
+  if (entry) {
+    if (entry.exp <= nowMs) {
+      transportSessions.delete(cleaned);
+      return null;
+    }
+    return entry.key;
   }
-  return entry.key;
+  const unsealed = unsealTransportSessionTicket(cleaned, nowMs);
+  if (!unsealed) return null;
+  pruneExpiredSessions(nowMs);
+  transportSessions.set(cleaned, unsealed);
+  return unsealed.key;
 }
 
 export function encryptTransportPayload(key: Buffer, payload: unknown): string {
