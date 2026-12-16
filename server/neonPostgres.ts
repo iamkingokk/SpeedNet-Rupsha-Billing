@@ -1,12 +1,29 @@
 import type {
   AutoPushConfig,
   DiscordNetworkWebhookConfig,
+  MikrotikConnectionMode,
+  MikrotikPollingIntervalSec,
+  MikrotikRouterInfo,
   MikrotikSession,
   NeonPostgresStatusSnapshot,
   NetworkNotificationEventItem,
 } from '../src/types/portal';
 import type { PendingNetworkAlertDelivery } from './seedData';
 import type { StoredPushSubscription } from './webPush';
+
+/** Non-secret live MikroTik telemetry cached in Neon across serverless instances */
+export interface NeonMikrotikTelemetry {
+  lastSyncAt?: string;
+  lastWebhookAt?: string;
+  lastPingMs?: number;
+  lastError?: string;
+  routerName?: string;
+  mode?: MikrotikConnectionMode;
+  pollingIntervalSec?: MikrotikPollingIntervalSec;
+  autoSyncEnabled?: boolean;
+  paused?: boolean;
+  routerInfo?: MikrotikRouterInfo;
+}
 
 export interface NeonQueryResult<T = Record<string, unknown>> {
   rows: T[];
@@ -15,6 +32,7 @@ export interface NeonQueryResult<T = Record<string, unknown>> {
 
 export interface NeonLiveStatePayload {
   mikrotikSessions?: MikrotikSession[];
+  mikrotikTelemetry?: NeonMikrotikTelemetry;
   discordNetworkWebhook?: DiscordNetworkWebhookConfig;
   autoPushConfig?: AutoPushConfig;
   pendingNetworkAlertDeliveries?: PendingNetworkAlertDelivery[];
@@ -276,7 +294,7 @@ export async function loadNeonLiveState(
     await ensureNeonSchema(cfg);
     const kvRes = await neonQuery<{ key: string; payload: unknown }>(
       `SELECT key, payload FROM speednet_live_kv
-       WHERE key IN ('mikrotik_sessions', 'discord_network_webhook', 'auto_push_config', 'pending_network_alerts', 'push_subscriptions')`,
+       WHERE key IN ('mikrotik_sessions', 'mikrotik_telemetry', 'discord_network_webhook', 'auto_push_config', 'pending_network_alerts', 'push_subscriptions')`,
       [],
       cfg
     );
@@ -294,6 +312,8 @@ export async function loadNeonLiveState(
           : row.payload;
       if (row.key === 'mikrotik_sessions' && Array.isArray(value)) {
         out.mikrotikSessions = value as MikrotikSession[];
+      } else if (row.key === 'mikrotik_telemetry' && value && typeof value === 'object') {
+        out.mikrotikTelemetry = value as NeonMikrotikTelemetry;
       } else if (row.key === 'discord_network_webhook' && value && typeof value === 'object') {
         out.discordNetworkWebhook = value as DiscordNetworkWebhookConfig;
       } else if (row.key === 'auto_push_config' && value && typeof value === 'object') {

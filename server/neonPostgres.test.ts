@@ -135,10 +135,24 @@ test('Neon HTTP SQL store creates schema, saves KV/events, and reloads live stat
     );
     assert.equal(savedSubs, true);
 
+    const savedTelemetry = await saveNeonLiveKv(
+      'mikrotik_telemetry',
+      {
+        lastSyncAt: '2026-12-17T03:37:00.000Z',
+        lastPingMs: 380,
+        routerName: 'Access-3',
+        mode: 'native',
+      },
+      cfg
+    );
+    assert.equal(savedTelemetry, true);
+
     const loaded = await loadNeonLiveState(cfg);
     assert.ok(loaded);
     assert.equal(loaded.mikrotikSessions?.length, 1);
     assert.equal(loaded.mikrotikSessions?.[0].username, 'rahim@sp');
+    assert.equal(loaded.mikrotikTelemetry?.lastSyncAt, '2026-12-17T03:37:00.000Z');
+    assert.equal(loaded.mikrotikTelemetry?.lastPingMs, 380);
     assert.equal(loaded.pushSubscriptions?.length, 1);
     assert.equal(loaded.pushSubscriptions?.[0].enabled, false);
     assert.equal(loaded.networkEvents?.length, 1);

@@ -38,6 +38,7 @@ import type {
   UploadPreviewRow,
 } from './types/portal';
 import { getDaysUntilExpiry, getLocalISODate, UPCOMING_EXPIRY_ALERT_DAYS } from './utils/billing';
+import { loadMikrotikVaultCredentials } from './utils/deviceVault';
 import { findMatchingCustomerForSession } from './utils/network';
 import {
   buildSessionOutageKey,
@@ -1386,6 +1387,7 @@ export default function App() {
       Boolean(notifPrefs.enabled) ||
       Boolean(autoPushConfig.employeeRoutingEnabled) ||
       Boolean(networkSummary?.mikrotikConfigured) ||
+      (Boolean(employee.permissions.mikrotik) && !networkSummary?.mikrotikPaused) ||
       activeSection === 'networkDiagram' ||
       activeSection === 'mikrotik';
     if (!shouldPoll) return;
@@ -1407,6 +1409,35 @@ export default function App() {
           : baseIntervalMs;
     const timer = window.setInterval(async () => {
       try {
+        // On Vercel serverless with Device-Vault credentials, keep live MikroTik sessions & ping fresh across pages
+        if (
+          employee.permissions.mikrotik &&
+          !networkSummary?.mikrotikPaused &&
+          activeSection !== 'mikrotik'
+        ) {
+          const vaultCreds = await loadMikrotikVaultCredentials().catch(() => null);
+          if (
+            vaultCreds &&
+            vaultCreds.apiUrl &&
+            vaultCreds.mode !== 'push' &&
+            vaultCreds.autoSyncEnabled !== false
+          ) {
+            await api
+              .syncMikrotikNow({
+                mode: vaultCreds.mode,
+                apiUrl: vaultCreds.apiUrl,
+                apiPort: vaultCreds.apiPort,
+                useSsl: vaultCreds.useSsl,
+                username: vaultCreds.username,
+                password: vaultCreds.password,
+                routerName: vaultCreds.routerName,
+                autoSyncEnabled: vaultCreds.autoSyncEnabled,
+                realTimePushEnabled: vaultCreds.realTimePushEnabled,
+                pollingIntervalSec: vaultCreds.pollingIntervalSec,
+              })
+              .catch(() => null);
+          }
+        }
         const shouldRefreshNetwork =
           Boolean(hasPullApi) &&
           (!liveStreamConnected || Boolean(autoPushConfig.employeeRoutingEnabled));
@@ -1441,6 +1472,7 @@ export default function App() {
     liveStreamConnected,
     networkSummary?.mikrotikConfigured,
     networkSummary?.mikrotikMode,
+    networkSummary?.mikrotikPaused,
     networkSummary?.mikrotikPollingSec,
     notifPrefs.enabled,
     autoPushConfig.employeeRoutingEnabled,
@@ -1449,6 +1481,25 @@ export default function App() {
 
   const handleSyncNetworkDashboard = useCallback(async () => {
     try {
+      if (employee?.permissions.mikrotik && !networkSummary?.mikrotikPaused) {
+        const vaultCreds = await loadMikrotikVaultCredentials().catch(() => null);
+        if (vaultCreds && vaultCreds.apiUrl && vaultCreds.mode !== 'push') {
+          await api
+            .syncMikrotikNow({
+              mode: vaultCreds.mode,
+              apiUrl: vaultCreds.apiUrl,
+              apiPort: vaultCreds.apiPort,
+              useSsl: vaultCreds.useSsl,
+              username: vaultCreds.username,
+              password: vaultCreds.password,
+              routerName: vaultCreds.routerName,
+              autoSyncEnabled: vaultCreds.autoSyncEnabled,
+              realTimePushEnabled: vaultCreds.realTimePushEnabled,
+              pollingIntervalSec: vaultCreds.pollingIntervalSec,
+            })
+            .catch(() => null);
+        }
+      }
       const res = await api.syncNetworkDashboardNow();
       setCustomers(res.customers);
       setMikrotikSessions(res.mikrotikSessions);
@@ -1462,7 +1513,7 @@ export default function App() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to sync network status.');
     }
-  }, [processNetworkTelemetryUpdate, showToast]);
+  }, [employee?.permissions.mikrotik, networkSummary?.mikrotikPaused, processNetworkTelemetryUpdate, showToast]);
 
   if (authLoading) {
     return (

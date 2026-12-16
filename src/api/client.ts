@@ -949,10 +949,24 @@ export const api = {
       { method: 'POST' }
     ),
 
-  syncMikrotikNow: () =>
+  syncMikrotikNow: (payload?: {
+    mode?: MikrotikConnectionMode;
+    apiUrl?: string;
+    apiPort?: number;
+    useSsl?: boolean;
+    username?: string;
+    password?: string;
+    routerName?: string;
+    autoSyncEnabled?: boolean;
+    realTimePushEnabled?: boolean;
+    pollingIntervalSec?: MikrotikPollingIntervalSec;
+  }) =>
     apiFetch<{ ok: boolean; count: number; message: string; snapshot: MikrotikStatusSnapshot }>(
       '/api/mikrotik/sync',
-      { method: 'POST' }
+      {
+        method: 'POST',
+        ...(payload ? { body: JSON.stringify(payload) } : {}),
+      }
     ),
 
   loadMikrotikDemoPreview: () =>

@@ -39,6 +39,7 @@ import {
   recordNeonNetworkEvents,
   saveNeonLiveKv,
   testNeonConnection,
+  type NeonMikrotikTelemetry,
 } from './neonPostgres.js';
 import {
   createSessionToken,
@@ -511,9 +512,40 @@ export function getNetworkStreamViewerCount(): number {
 }
 
 function getCurrentNetworkSummary() {
-  return buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), {
+  const summary = buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), {
     neonConfigured: isNeonPostgresConfigured(),
   });
+  if (latestMikrotikTelemetry) {
+    if (!summary.mikrotikLastSyncAt && latestMikrotikTelemetry.lastSyncAt) {
+      summary.mikrotikLastSyncAt = latestMikrotikTelemetry.lastSyncAt;
+    }
+    if (summary.mikrotikLastPingMs === null && latestMikrotikTelemetry.lastPingMs !== undefined) {
+      summary.mikrotikLastPingMs = latestMikrotikTelemetry.lastPingMs;
+    }
+    if (
+      !summary.mikrotikConfigured &&
+      latestMikrotikTelemetry.lastSyncAt &&
+      (db.mikrotikSessions || []).length > 0
+    ) {
+      summary.mikrotikConfigured = true;
+      if (latestMikrotikTelemetry.routerName) {
+        summary.mikrotikRouterName = latestMikrotikTelemetry.routerName;
+      }
+      if (latestMikrotikTelemetry.mode) {
+        summary.mikrotikMode = latestMikrotikTelemetry.mode;
+      }
+      if (latestMikrotikTelemetry.pollingIntervalSec) {
+        summary.mikrotikPollingSec = latestMikrotikTelemetry.pollingIntervalSec;
+      }
+      if (latestMikrotikTelemetry.paused !== undefined) {
+        summary.mikrotikPaused = latestMikrotikTelemetry.paused;
+      }
+      if (latestMikrotikTelemetry.autoSyncEnabled !== undefined && !latestMikrotikTelemetry.paused) {
+        summary.mikrotikAutoSync = latestMikrotikTelemetry.autoSyncEnabled;
+      }
+    }
+  }
+  return summary;
 }
 
 function buildLiveNetworkStreamPayload(reason: string): string {
@@ -692,7 +724,7 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       discordWebhook: db.discordWebhook,
       discordExpiredWebhook: db.discordExpiredWebhook,
       discordNetworkWebhook: remote.discordNetworkWebhook || db.discordNetworkWebhook,
-      mikrotikConfig: IS_SERVERLESS ? undefined : db.mikrotikConfig,
+      mikrotikConfig: db.mikrotikConfig,
       mikrotikSessions: db.mikrotikSessions || [],
       customers: mergedCustomers,
       receipts: Array.isArray(remote.receipts) ? remote.receipts : [],
@@ -778,6 +810,9 @@ export async function ensureHydrated(options?: {
     if (neonState) {
       if (Array.isArray(neonState.mikrotikSessions) && neonState.mikrotikSessions.length > 0) {
         db.mikrotikSessions = neonState.mikrotikSessions;
+      }
+      if (neonState.mikrotikTelemetry) {
+        latestMikrotikTelemetry = neonState.mikrotikTelemetry;
       }
       if (neonState.discordNetworkWebhook) {
         db.discordNetworkWebhook = neonState.discordNetworkWebhook;
@@ -1182,6 +1217,7 @@ let lastScheduledNetworkSyncAt = 0;
 let lastMikrotikPollAt = 0;
 let recentNetworkEvents: NetworkNotificationEvent[] = [];
 let recentMikrotikLogs: MikrotikLiveLogItem[] = [];
+let latestMikrotikTelemetry: NeonMikrotikTelemetry | null = null;
 let serverOutageTrackingInitialized = false;
 const serverNotifiedOutageKeys = new Set<string>();
 
@@ -1313,9 +1349,42 @@ function getMikrotikConfigForRuntime() {
   return db.mikrotikConfig;
 }
 
+function buildNonSecretMikrotikTelemetry(): NeonMikrotikTelemetry {
+  const cfg = db.mikrotikConfig;
+  const prev = latestMikrotikTelemetry;
+  return {
+    ...(cfg?.lastSyncAt || prev?.lastSyncAt ? { lastSyncAt: cfg?.lastSyncAt || prev?.lastSyncAt } : {}),
+    ...(cfg?.lastWebhookAt || prev?.lastWebhookAt
+      ? { lastWebhookAt: cfg?.lastWebhookAt || prev?.lastWebhookAt }
+      : {}),
+    ...(cfg?.lastPingMs !== undefined
+      ? { lastPingMs: cfg.lastPingMs }
+      : prev?.lastPingMs !== undefined
+        ? { lastPingMs: prev.lastPingMs }
+        : {}),
+    ...(cfg?.lastError ? { lastError: cfg.lastError } : {}),
+    ...(cfg?.routerName || prev?.routerName ? { routerName: cfg?.routerName || prev?.routerName } : {}),
+    ...(cfg?.mode || prev?.mode ? { mode: cfg?.mode || prev?.mode } : {}),
+    ...(cfg?.pollingIntervalSec || prev?.pollingIntervalSec
+      ? { pollingIntervalSec: cfg?.pollingIntervalSec || prev?.pollingIntervalSec }
+      : {}),
+    ...(cfg?.autoSyncEnabled !== undefined
+      ? { autoSyncEnabled: cfg.autoSyncEnabled }
+      : prev?.autoSyncEnabled !== undefined
+        ? { autoSyncEnabled: prev.autoSyncEnabled }
+        : {}),
+    ...(cfg?.paused !== undefined
+      ? { paused: cfg.paused }
+      : prev?.paused !== undefined
+        ? { paused: prev.paused }
+        : {}),
+    ...(cfg?.routerInfo || prev?.routerInfo ? { routerInfo: cfg?.routerInfo || prev?.routerInfo } : {}),
+  };
+}
+
 function getCurrentMikrotikSnapshot() {
   const syslogState = mikrotikSyslogManager.getStatus();
-  return buildMikrotikPublicSnapshot(
+  const snap = buildMikrotikPublicSnapshot(
     getMikrotikConfigForRuntime(),
     IS_SERVERLESS && !isNeonPostgresConfigured() && !db.mikrotikSessions?.length
       ? []
@@ -1330,6 +1399,29 @@ function getCurrentMikrotikSnapshot() {
       neonConfigured: isNeonPostgresConfigured(),
     }
   );
+  if (latestMikrotikTelemetry) {
+    if (!snap.lastSyncAt && latestMikrotikTelemetry.lastSyncAt) {
+      snap.lastSyncAt = latestMikrotikTelemetry.lastSyncAt;
+    }
+    if (!snap.lastWebhookAt && latestMikrotikTelemetry.lastWebhookAt) {
+      snap.lastWebhookAt = latestMikrotikTelemetry.lastWebhookAt;
+    }
+    if (snap.lastPingMs === null && latestMikrotikTelemetry.lastPingMs !== undefined) {
+      snap.lastPingMs = latestMikrotikTelemetry.lastPingMs;
+    }
+    if (!snap.routerInfo && latestMikrotikTelemetry.routerInfo) {
+      snap.routerInfo = latestMikrotikTelemetry.routerInfo;
+    }
+    if (!snap.configured && latestMikrotikTelemetry.lastSyncAt && snap.sessions.length > 0) {
+      snap.configured = true;
+      if (latestMikrotikTelemetry.routerName) snap.routerName = latestMikrotikTelemetry.routerName;
+      if (latestMikrotikTelemetry.mode) snap.mode = latestMikrotikTelemetry.mode;
+      if (latestMikrotikTelemetry.pollingIntervalSec) {
+        snap.pollingIntervalSec = latestMikrotikTelemetry.pollingIntervalSec;
+      }
+    }
+  }
+  return snap;
 }
 
 function getResolvedDiscordNetworkConfig() {
@@ -2137,9 +2229,9 @@ export async function runScheduledNetworkSync(force = false): Promise<{
       saveDatabase(db);
     }
     if (mikrotikSynced) {
-      if (isNeonPostgresConfigured()) {
-        void saveNeonLiveKv('mikrotik_sessions', db.mikrotikSessions || []);
-      }
+      latestMikrotikTelemetry = buildNonSecretMikrotikTelemetry();
+      await persistNeonKvSafe('mikrotik_sessions', db.mikrotikSessions || []);
+      await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
       broadcastNetworkLiveUpdate('scheduled-poll');
     }
   } catch (err) {
@@ -5354,8 +5446,18 @@ export function createApiApp(): express.Express {
   };
 
   app.get('/api/mikrotik/status', requireAuth, requirePermission('mikrotik'), async (_req, res) => {
-    if (IS_SERVERLESS && !hasHydratedFromSheets && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
+    if (IS_SERVERLESS) {
       await ensureHydrated({ pushIfEmpty: false });
+      const effective = resolveEffectiveMikrotikConfig(getMikrotikConfigForRuntime());
+      if (
+        effective.apiUrl &&
+        effective.mode !== 'push' &&
+        !effective.paused &&
+        !effective.isDisconnected &&
+        effective.autoSyncEnabled !== false
+      ) {
+        await runScheduledNetworkSync(false).catch(() => {});
+      }
     }
     res.setHeader('Cache-Control', 'no-store');
     res.json(getCurrentMikrotikSnapshot());
@@ -5461,15 +5563,63 @@ export function createApiApp(): express.Express {
         paused: false,
       };
       initMikrotikRealtimeRuntime();
+      // Immediately run an initial live pull when pull-capable credentials were just saved
+      let initialSyncCount: number | null = null;
+      if (
+        (mode === 'rest' || mode === 'native' || mode === 'hybrid') &&
+        apiUrl &&
+        username &&
+        resolvedPassword
+      ) {
+        try {
+          const initialPull = await pullMikrotikSessionsByConfig({
+            ...db.mikrotikConfig,
+            password: String(resolvedPassword),
+            allowPrivateLan: ALLOW_PRIVATE_LAN,
+          });
+          if (initialPull.ok) {
+            const syncIso = new Date().toISOString();
+            const prevSessions = db.mikrotikSessions || [];
+            const nextSessions = reconcileMikrotikSessionHistory(
+              prevSessions,
+              initialPull.sessions,
+              syncIso
+            );
+            db.mikrotikSessions = nextSessions;
+            recordServerNetworkTransitions({ prevSessions, nextSessions });
+            db.mikrotikConfig.lastSyncAt = syncIso;
+            db.mikrotikConfig.lastError = undefined;
+            db.mikrotikConfig.isDemoPreview = false;
+            if (initialPull.latencyMs !== undefined) {
+              db.mikrotikConfig.lastPingMs = initialPull.latencyMs;
+            }
+            if (initialPull.routerInfo) {
+              db.mikrotikConfig.routerInfo = initialPull.routerInfo;
+            }
+            syncCustomerStatusesFromMikrotik(db.customers, nextSessions, getLocalISODate());
+            latestMikrotikTelemetry = buildNonSecretMikrotikTelemetry();
+            await persistNeonKvSafe('mikrotik_sessions', nextSessions);
+            await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
+            initialSyncCount = nextSessions.length;
+          } else {
+            db.mikrotikConfig.lastError = initialPull.error;
+          }
+        } catch {
+          // Keep config saved even if initial live pull timed out
+        }
+      }
+
       const persistRes =
         storageMode === 'device' && IS_SERVERLESS
           ? { ok: true }
           : await persistDatabase(db, { awaitSheets: true });
+      const syncSuffix =
+        initialSyncCount !== null ? ` (${initialSyncCount}টি লাইভ সেশন সিঙ্ক হয়েছে)` : '';
       const message =
         storageMode === 'device'
-          ? 'MikroTik API এই ডিভাইসের এনক্রিপ্টেড App Vault-এ নিরাপদে কানেক্ট হয়েছে (অ্যাপ আনইনস্টল করলে স্বয়ংক্রিয়ভাবে মুছে যাবে)।'
+          ? `MikroTik API এই ডিভাইসের এনক্রিপ্টেড App Vault-এ নিরাপদে কানেক্ট হয়েছে${syncSuffix}।`
           : persistRes.ok
-            ? 'MikroTik API কনফিগারেশন নিরাপদে সেভ ও কানেক্ট হয়েছে।'
+            ? `MikroTik API কনফিগারেশন নিরাপদে সেভ ও কানেক্ট হয়েছে${syncSuffix}।`
             : `MikroTik কনফিগারেশন local host-এ সেভ হয়েছে, তবে portal data sync ব্যর্থ: ${persistRes.error || 'Sync failed'}`;
 
       res.json({
@@ -5499,6 +5649,8 @@ export function createApiApp(): express.Express {
         lastError: undefined,
       };
       initMikrotikRealtimeRuntime();
+      latestMikrotikTelemetry = buildNonSecretMikrotikTelemetry();
+      await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
       if (!IS_SERVERLESS) {
         await persistDatabase(db, { awaitSheets: false });
       }
@@ -5537,7 +5689,9 @@ export function createApiApp(): express.Express {
     recentMikrotikLogs = [];
     initMikrotikRealtimeRuntime();
     if (isNeonPostgresConfigured()) {
-      void saveNeonLiveKv('mikrotik_sessions', []);
+      latestMikrotikTelemetry = null;
+      await persistNeonKvSafe('mikrotik_sessions', []);
+      await persistNeonKvSafe('mikrotik_telemetry', null);
     }
     const persistRes = IS_SERVERLESS
       ? { ok: true }
@@ -5687,7 +5841,58 @@ export function createApiApp(): express.Express {
     });
   });
 
-  app.post('/api/mikrotik/sync', requireAuth, requirePermission('mikrotik'), async (_req, res) => {
+  app.post('/api/mikrotik/sync', requireAuth, requirePermission('mikrotik'), async (req, res) => {
+    // Allow transient device-vault credentials on stateless Vercel serverless containers
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const bodyApiUrl = String(body.apiUrl ?? '').trim().slice(0, 500);
+    if (bodyApiUrl) {
+      const bodyMode = normalizeConnectionMode(body.mode ?? db.mikrotikConfig?.mode ?? 'native');
+      const bodyUseSsl = Boolean(body.useSsl);
+      const bodyPort = parseOptionalPort(body.apiPort, bodyUseSsl ? 8729 : 8728);
+      if (bodyPort === null) {
+        res.status(400).json({ error: 'API Port 1 থেকে 65535 এর মধ্যে হতে হবে।' });
+        return;
+      }
+      const check = await validateMikrotikTargetInput(bodyMode, bodyApiUrl);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      const prev = db.mikrotikConfig;
+      const bodyUsername = String(body.username ?? prev?.username ?? '').trim().slice(0, 80);
+      const bodyPassword =
+        body.password !== undefined && String(body.password).trim() !== ''
+          ? String(body.password).slice(0, 120)
+          : prev?.password || process.env.MIKROTIK_PASSWORD || '';
+      db.mikrotikConfig = {
+        ...(prev || {}),
+        apiUrl: bodyApiUrl,
+        apiPort: bodyPort,
+        useSsl: bodyUseSsl,
+        username: bodyUsername,
+        password: bodyPassword,
+        routerName: String(body.routerName ?? prev?.routerName ?? 'SpeedNet Core MikroTik')
+          .trim()
+          .slice(0, 80),
+        mode: bodyMode,
+        autoSyncEnabled:
+          body.autoSyncEnabled === undefined
+            ? prev?.autoSyncEnabled ?? true
+            : Boolean(body.autoSyncEnabled),
+        realTimePushEnabled:
+          body.realTimePushEnabled === undefined
+            ? prev?.realTimePushEnabled ?? true
+            : Boolean(body.realTimePushEnabled),
+        pollingIntervalSec: normalizePollingIntervalSec(
+          body.pollingIntervalSec ?? prev?.pollingIntervalSec
+        ),
+        ingestSecret:
+          prev?.ingestSecret || process.env.MIKROTIK_INGEST_SECRET || generateIngestToken('mk'),
+        isDisconnected: false,
+        paused: false,
+      };
+    }
+
     const effectiveCfg = resolveEffectiveMikrotikConfig(getMikrotikConfigForRuntime());
     const mode = effectiveCfg.mode;
     const apiUrl = effectiveCfg.apiUrl;
@@ -5735,6 +5940,7 @@ export function createApiApp(): express.Express {
       if (result.latencyMs !== undefined) db.mikrotikConfig.lastPingMs = result.latencyMs;
       if (result.routerInfo) db.mikrotikConfig.routerInfo = result.routerInfo;
     }
+    latestMikrotikTelemetry = buildNonSecretMikrotikTelemetry();
     syncCustomerStatusesFromMikrotik(
       db.customers,
       nextSessions,
@@ -5748,6 +5954,8 @@ export function createApiApp(): express.Express {
       message: `Synced ${nextSessions.length} PPPoE sessions${result.latencyMs !== undefined ? ` (${result.latencyMs}ms)` : ''}.`,
     });
     await persistDatabase(db);
+    await persistNeonKvSafe('mikrotik_sessions', nextSessions);
+    await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
     broadcastNetworkLiveUpdate('manual-sync');
 
     res.json({
@@ -6078,7 +6286,9 @@ export function createApiApp(): express.Express {
       } else {
         saveDatabase(db);
       }
+      latestMikrotikTelemetry = buildNonSecretMikrotikTelemetry();
       await persistNeonKvSafe('mikrotik_sessions', db.mikrotikSessions || []);
+      await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
       broadcastNetworkLiveUpdate('webhook-pppoe');
 
       res.json({

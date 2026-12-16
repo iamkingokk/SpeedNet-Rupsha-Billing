@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -222,21 +222,100 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     void api.getNeonStatus().then(setNeonStatus).catch(() => {});
   }, [loadStatus]);
 
-  // Keep live logs, stream state, ping latency, and sessions fresh without resetting unsaved form edits
+  const liveSyncInFlightRef = useRef(false);
+  const initialAutoSyncTriggeredRef = useRef(false);
+
+  const buildVaultSyncPayload = useCallback(async () => {
+    try {
+      const vaultCreds = await loadMikrotikVaultCredentials();
+      if (vaultCreds && vaultCreds.apiUrl && vaultCreds.mode !== 'push') {
+        return {
+          mode: vaultCreds.mode,
+          apiUrl: vaultCreds.apiUrl,
+          apiPort: vaultCreds.apiPort,
+          useSsl: vaultCreds.useSsl,
+          username: vaultCreds.username,
+          password: vaultCreds.password,
+          routerName: vaultCreds.routerName,
+          autoSyncEnabled: vaultCreds.autoSyncEnabled,
+          realTimePushEnabled: vaultCreds.realTimePushEnabled,
+          pollingIntervalSec: vaultCreds.pollingIntervalSec,
+        };
+      }
+    } catch {
+      // ignore IndexedDB access errors
+    }
+    return undefined;
+  }, []);
+
+  const runLivePollTick = useCallback(async () => {
+    if (liveSyncInFlightRef.current) return;
+    liveSyncInFlightRef.current = true;
+    try {
+      const paused = Boolean(status?.paused);
+      const isPullMode = status?.mode !== 'push';
+      const autoOn = status?.autoSyncEnabled !== false;
+      const shouldPullDirectly =
+        !paused &&
+        autoOn &&
+        (Boolean(status?.isServerless) ||
+          status?.persistedVia === 'device' ||
+          !status?.lastSyncAt);
+
+      if (shouldPullDirectly) {
+        const vaultPayload = await buildVaultSyncPayload();
+        if (vaultPayload && vaultPayload.autoSyncEnabled !== false) {
+          const synced = await api.syncMikrotikNow(vaultPayload);
+          hydrateFromSnapshot(synced.snapshot, false);
+          return;
+        }
+        if (status?.configured && isPullMode) {
+          const synced = await api.syncMikrotikNow();
+          hydrateFromSnapshot(synced.snapshot, false);
+          return;
+        }
+      }
+
+      const fresh = await api.getMikrotikStatus();
+      hydrateFromSnapshot(fresh, false);
+    } catch {
+      // keep existing live view on transient hiccup
+    } finally {
+      liveSyncInFlightRef.current = false;
+    }
+  }, [
+    buildVaultSyncPayload,
+    hydrateFromSnapshot,
+    status?.autoSyncEnabled,
+    status?.configured,
+    status?.isServerless,
+    status?.lastSyncAt,
+    status?.mode,
+    status?.paused,
+    status?.persistedVia,
+  ]);
+
+  // Trigger an immediate first live pull on Vercel when Vault credentials exist or Last Sync is empty
+  useEffect(() => {
+    if (loading || busy || initialAutoSyncTriggeredRef.current) return;
+    if (status?.paused) return;
+    if (!status?.lastSyncAt && (vaultStatus.hasCredentials || status?.configured)) {
+      initialAutoSyncTriggeredRef.current = true;
+      void runLivePollTick();
+    }
+  }, [busy, loading, runLivePollTick, status?.configured, status?.lastSyncAt, status?.paused, vaultStatus.hasCredentials]);
+
+  // Keep live logs, stream state, ping latency, and sessions fresh in real time (localhost + Vercel serverless)
   useEffect(() => {
     if (loading) return;
-    const pollMs = Math.max(3000, Math.min(15000, (status?.pollingIntervalSec || 10) * 1000));
+    const minPollMs = status?.isServerless ? 6000 : 3000;
+    const pollMs = Math.max(minPollMs, Math.min(30000, (status?.pollingIntervalSec || 10) * 1000));
     const timer = window.setInterval(() => {
       if (busy) return;
-      void api
-        .getMikrotikStatus()
-        .then((fresh) => {
-          hydrateFromSnapshot(fresh, false);
-        })
-        .catch(() => {});
+      void runLivePollTick();
     }, pollMs);
     return () => window.clearInterval(timer);
-  }, [busy, hydrateFromSnapshot, loading, status?.pollingIntervalSec]);
+  }, [busy, loading, runLivePollTick, status?.isServerless, status?.pollingIntervalSec]);
 
   const portalOrigin = typeof window !== 'undefined' ? window.location.origin : '';
   const detectedHostIp = typeof window !== 'undefined' ? window.location.hostname : '192.168.88.10';
@@ -459,7 +538,22 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     setBusy('sync');
     setFeedback(null);
     try {
-      const res = await api.syncMikrotikNow();
+      let syncPayload: Parameters<typeof api.syncMikrotikNow>[0] = await buildVaultSyncPayload();
+      if (!syncPayload && apiUrl.trim() && mode !== 'push') {
+        syncPayload = {
+          mode,
+          apiUrl: apiUrl.trim(),
+          apiPort: parsedApiPort,
+          useSsl,
+          username: username.trim(),
+          password: password || undefined,
+          routerName: routerName.trim() || 'SpeedNet Core MikroTik',
+          autoSyncEnabled,
+          realTimePushEnabled,
+          pollingIntervalSec,
+        };
+      }
+      const res = await api.syncMikrotikNow(syncPayload);
       hydrateFromSnapshot(res.snapshot, false);
       setFeedback({ type: 'ok', text: res.message });
       onNetworkUpdated?.();
