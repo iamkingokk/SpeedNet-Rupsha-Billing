@@ -32,7 +32,7 @@ import {
 } from '../utils/serverEndpoint';
 
 interface PWAInstallButtonProps {
-  variant?: 'header' | 'login';
+  variant?: 'header' | 'login' | 'menu';
 }
 
 type PackModalTab = 'packs' | 'server';
@@ -171,39 +171,63 @@ export function PWAInstallButton({ variant = 'header' }: PWAInstallButtonProps) 
   const buttonLabel = isDesktop
     ? 'Desktop Pack'
     : isNativeMobile
-      ? 'Server'
+      ? 'Connection'
       : isInstalled
         ? 'App Pack'
         : installing
           ? 'Installing...'
           : 'Install App';
 
+  // Keep Android APK in pure Mobile Mode: hide top-bar Server/Install button completely;
+  // only show a discreet WiFi/Connection link inside the More drawer (variant="menu").
+  if (isNativeMobile && variant !== 'menu') {
+    return null;
+  }
+  if (!isNativeMobile && variant === 'menu') {
+    return null;
+  }
+
   return (
     <>
-      <button
-        type="button"
-        onClick={() => {
-          setActiveTab(isNativeMobile ? 'server' : 'packs');
-          setShowGuideModal(true);
-        }}
-        disabled={installing}
-        aria-label="PC & Mobile Local App Pack and Server Settings"
-        title="Install Windows .exe / Android .apk or switch Online/LAN Server"
-        className={
-          variant === 'login'
-            ? 'glass-panel inline-flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300 hover:bg-white dark:hover:bg-slate-800/90 active:scale-95 transition-all whitespace-nowrap'
-            : 'inline-flex h-9 items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-50/85 dark:bg-emerald-950/50 px-2.5 sm:px-3 text-xs font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 active:scale-95 transition-all whitespace-nowrap shrink-0'
-        }
-      >
-        {isNativeMobile ? (
-          <Server className="h-3.5 w-3.5 shrink-0" />
-        ) : isDesktop ? (
-          <Laptop className="h-3.5 w-3.5 shrink-0" />
-        ) : (
-          <Download className="h-3.5 w-3.5 shrink-0" />
-        )}
-        <span className={variant === 'login' ? 'inline' : 'hidden sm:inline'}>{buttonLabel}</span>
-      </button>
+      {variant === 'menu' ? (
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('server');
+            setShowGuideModal(true);
+          }}
+          className="mb-2 w-full inline-flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-slate-700/70 bg-white/60 dark:bg-slate-800/60 px-3 py-2 text-[11.5px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 transition-colors"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Wifi className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+            Online / Office WiFi Sync
+          </span>
+          <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">Mobile</span>
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('packs');
+            setShowGuideModal(true);
+          }}
+          disabled={installing}
+          aria-label="PC & Mobile Local App Pack and Server Settings"
+          title="Install Windows .exe / Android .apk or manage Desktop App Pack"
+          className={
+            variant === 'login'
+              ? 'glass-panel inline-flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300 hover:bg-white dark:hover:bg-slate-800/90 active:scale-95 transition-all whitespace-nowrap'
+              : 'inline-flex h-9 items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-50/85 dark:bg-emerald-950/50 px-2.5 sm:px-3 text-xs font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 active:scale-95 transition-all whitespace-nowrap shrink-0'
+          }
+        >
+          {isDesktop ? (
+            <Laptop className="h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <Download className="h-3.5 w-3.5 shrink-0" />
+          )}
+          <span className={variant === 'login' ? 'inline' : 'hidden sm:inline'}>{buttonLabel}</span>
+        </button>
+      )}
 
       {!isInstalled &&
         !isDesktop &&

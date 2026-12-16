@@ -1806,6 +1806,7 @@ export default function App() {
           darkMode={darkMode}
           onToggleTheme={() => setDarkMode((d) => !d)}
           onAuthSuccess={handleAuthSuccess}
+          onOnlineDbConnected={loadAuthStatus}
         />
         <OfflineIndicator />
       </>

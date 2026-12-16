@@ -50,6 +50,39 @@ async function main() {
     fs.copyFileSync(iconSrc, path.join(assetsDir, 'icon.png'));
   }
 
+  // Optional build-time Online DB pre-connect (local PC build or GitHub Actions Repository Secret only —
+  // written into .gitignore'd desktop/backend/ so credentials are never committed to source control!)
+  const preconnect = {};
+  const envAppsUrl = String(process.env.GOOGLE_APPS_SCRIPT_URL || '').trim();
+  const envNeonUrl = String(process.env.NEON_DATABASE_URL || process.env.DATABASE_URL || '').trim();
+  if (envAppsUrl) preconnect.GOOGLE_APPS_SCRIPT_URL = envAppsUrl;
+  if (envNeonUrl) preconnect.NEON_DATABASE_URL = envNeonUrl;
+
+  if (!preconnect.GOOGLE_APPS_SCRIPT_URL) {
+    const localDbPath = path.join(rootDir, 'data', 'speednet-db.json');
+    if (fs.existsSync(localDbPath)) {
+      try {
+        const parsedDb = JSON.parse(fs.readFileSync(localDbPath, 'utf-8'));
+        if (parsedDb && typeof parsedDb.appsScriptUrl === 'string' && parsedDb.appsScriptUrl.trim()) {
+          preconnect.GOOGLE_APPS_SCRIPT_URL = parsedDb.appsScriptUrl.trim();
+        }
+      } catch {
+        // ignore local db read errors
+      }
+    }
+  }
+
+  const preconnectOut = path.join(backendOutDir, 'default-online-db.json');
+  if (Object.keys(preconnect).length > 0) {
+    fs.writeFileSync(preconnectOut, JSON.stringify(preconnect, null, 2), 'utf-8');
+    console.log(
+      '[desktop-build] Pre-connected Online DB keys for installer:',
+      Object.keys(preconnect).join(', ')
+    );
+  } else if (fs.existsSync(preconnectOut)) {
+    fs.rmSync(preconnectOut, { force: true });
+  }
+
   console.log('[desktop-build] Desktop backend & web assets ready!');
 }
 

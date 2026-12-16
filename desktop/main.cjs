@@ -41,31 +41,58 @@ function bootstrapDesktopEnv() {
   fs.mkdirSync(dataDir, { recursive: true });
 
   const envFilePath = path.join(userDataDir, 'speednet.env');
+  const defaultOnlineDbPath = path.join(__dirname, 'backend', 'default-online-db.json');
+  let bundledDefaults = {};
+  if (fs.existsSync(defaultOnlineDbPath)) {
+    try {
+      bundledDefaults = JSON.parse(fs.readFileSync(defaultOnlineDbPath, 'utf-8')) || {};
+    } catch {
+      bundledDefaults = {};
+    }
+  }
+
   if (!fs.existsSync(envFilePath)) {
     // Also check if a sibling .env exists during dev testing
     const devEnvPath = path.resolve(__dirname, '..', '.env');
     if (!app.isPackaged && fs.existsSync(devEnvPath)) {
       fs.copyFileSync(devEnvPath, envFilePath);
     } else {
-      fs.writeFileSync(
-        envFilePath,
-        [
-          '# SpeedNet Rupsha Billing — Online Database Config',
-          '# Put your Online Google Apps Script & Neon PostgreSQL URLs here (optional — you can also paste Google Apps Script URL directly inside the Apps Script tab).',
-          '# Restart the app after editing this file.',
-          '',
-          '# GOOGLE_APPS_SCRIPT_URL=https://script.google.com/macros/s/YOUR_DEPLOY_ID/exec',
-          '# NEON_DATABASE_URL=postgresql://user:pass@ep-xxxx.aws.neon.tech/neondb?sslmode=require',
-          '# PORT=3000',
-          '',
-        ].join('\n'),
-        'utf-8'
-      );
+      const initialLines = [
+        '# SpeedNet Rupsha Billing — Online Database Config',
+        '# Restart the app after editing this file manually.',
+        '',
+        bundledDefaults.GOOGLE_APPS_SCRIPT_URL
+          ? `GOOGLE_APPS_SCRIPT_URL=${bundledDefaults.GOOGLE_APPS_SCRIPT_URL}`
+          : '# GOOGLE_APPS_SCRIPT_URL=https://script.google.com/macros/s/YOUR_DEPLOY_ID/exec',
+        bundledDefaults.NEON_DATABASE_URL
+          ? `NEON_DATABASE_URL=${bundledDefaults.NEON_DATABASE_URL}`
+          : '# NEON_DATABASE_URL=postgresql://user:pass@ep-xxxx.aws.neon.tech/neondb?sslmode=require',
+        '# PORT=3000',
+        '',
+      ];
+      fs.writeFileSync(envFilePath, initialLines.join('\n'), 'utf-8');
     }
   }
 
   try {
     const loaded = parseEnvFile(fs.readFileSync(envFilePath, 'utf-8'));
+    // If an existing empty speednet.env has no GOOGLE_APPS_SCRIPT_URL yet but installer includes bundled default, apply it
+    if (!loaded.GOOGLE_APPS_SCRIPT_URL && bundledDefaults.GOOGLE_APPS_SCRIPT_URL) {
+      loaded.GOOGLE_APPS_SCRIPT_URL = bundledDefaults.GOOGLE_APPS_SCRIPT_URL;
+      fs.appendFileSync(
+        envFilePath,
+        `\nGOOGLE_APPS_SCRIPT_URL=${bundledDefaults.GOOGLE_APPS_SCRIPT_URL}\n`,
+        'utf-8'
+      );
+    }
+    if (!loaded.NEON_DATABASE_URL && bundledDefaults.NEON_DATABASE_URL) {
+      loaded.NEON_DATABASE_URL = bundledDefaults.NEON_DATABASE_URL;
+      fs.appendFileSync(
+        envFilePath,
+        `\nNEON_DATABASE_URL=${bundledDefaults.NEON_DATABASE_URL}\n`,
+        'utf-8'
+      );
+    }
     for (const [key, value] of Object.entries(loaded)) {
       if (value && !process.env[key]) {
         process.env[key] = value;
@@ -78,6 +105,7 @@ function bootstrapDesktopEnv() {
   process.env.NODE_ENV = 'production';
   process.env.SPEEDNET_DESKTOP_APP = '1';
   process.env.SPEEDNET_DATA_DIR = dataDir;
+  process.env.SPEEDNET_ENV_FILE = envFilePath;
   process.env.SPEEDNET_RESOURCES_DIR = app.isPackaged
     ? process.resourcesPath
     : path.resolve(__dirname, '..');

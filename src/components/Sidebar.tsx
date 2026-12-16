@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { EmployeePublic, NavSection } from '../types/portal';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface SidebarProps {
   activeSection: NavSection;
@@ -153,6 +154,7 @@ export function Sidebar({
       </nav>
 
       <div className="p-3 border-t border-slate-200/60 dark:border-slate-700/50">
+        <PWAInstallButton variant="menu" />
         <div className="rounded-2xl bg-white/55 dark:bg-slate-900/50 border border-white/70 dark:border-slate-700/60 px-3.5 py-2.5 text-xs">
           <p className="font-bold text-slate-900 dark:text-white truncate">{employee.name}</p>
           <p className="font-mono-num text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">

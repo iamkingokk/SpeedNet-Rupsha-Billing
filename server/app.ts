@@ -36,6 +36,7 @@ import {
   getNeonStatusSnapshot,
   isNeonPostgresConfigured,
   loadNeonLiveState,
+  parseNeonConnectionUrl,
   recordNeonNetworkEvents,
   saveNeonLiveKv,
   testNeonConnection,
@@ -2719,6 +2720,125 @@ export function createApiApp(): express.Express {
           : IS_SERVERLESS && !sheetsConfigured
             ? 'Vercel-এ GOOGLE_APPS_SCRIPT_URL এনভায়রনমেন্ট ভ্যারিয়েবল সেট করা নেই—তাই প্রতিবার রিলোড হলে নতুন সেটআপ দেখাতে পারে।'
             : null,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // First-run Online Database Connect (Google Apps Script + optional Neon PostgreSQL)
+  // Allows freshly installed Desktop/Local apps to attach to an existing Online Google Sheet
+  // without creating a duplicate Admin account. Locks permanently once claimed.
+  app.post('/api/auth/connect-online-db', async (req, res, next) => {
+    try {
+      const ip = getClientIp(req);
+      const rate = publicEndpointLimiter.check(`connect-db:${ip}`);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({
+          error: `অতিরিক্ত প্রচেষ্টা। ${rate.retryAfterSec} সেকেন্ড পরে আবার চেষ্টা করুন।`,
+        });
+        return;
+      }
+      publicEndpointLimiter.hit(`connect-db:${ip}`);
+
+      const envActive = isEnvAdminOverrideActive();
+      const hasConfiguredEmployee = db.employees.some(
+        (e) => e.active && Boolean(String(e.pinHash || '').trim())
+      );
+      if (envActive || db.adminClaimed || hasConfiguredEmployee) {
+        res.status(409).json({
+          error: 'এই পোর্টালে ইতিমধ্যেই ডাটাবেজ/অ্যাডমিন সেট করা আছে। লগইন করে Apps Script ট্যাব থেকে পরিবর্তন করুন।',
+        });
+        return;
+      }
+
+      const rawAppsUrl = String(req.body?.appsScriptUrl ?? '').trim();
+      const validAppsUrl = validateAppsScriptUrl(rawAppsUrl);
+      if (!validAppsUrl) {
+        res.status(400).json({
+          error:
+            'সঠিক Google Apps Script Web App URL দিন (https://script.google.com/macros/s/.../exec)।',
+        });
+        return;
+      }
+
+      const rawNeonUrl = String(req.body?.neonDatabaseUrl ?? '').trim();
+      let cleanNeonUrl = '';
+      if (rawNeonUrl && !IS_SERVERLESS) {
+        const parsedNeon = parseNeonConnectionUrl(rawNeonUrl);
+        if (!parsedNeon) {
+          res.status(400).json({
+            error: 'সঠিক Neon PostgreSQL URL দিন (postgresql://...neon.tech/neondb?sslmode=require)।',
+          });
+          return;
+        }
+        cleanNeonUrl = rawNeonUrl;
+      }
+
+      const prevUrl = db.appsScriptUrl;
+      db.appsScriptUrl = validAppsUrl.toString();
+
+      if (cleanNeonUrl && !IS_SERVERLESS) {
+        process.env.NEON_DATABASE_URL = cleanNeonUrl;
+      }
+
+      const hydrated = await hydrateFromSheets(false);
+      if (!hydrated && lastSheetsReadError) {
+        db.appsScriptUrl = prevUrl;
+        res.status(502).json({
+          error: `Google Apps Script কানেক্ট হয়নি: ${lastSheetsReadError}`,
+        });
+        return;
+      }
+
+      if (isNeonPostgresConfigured()) {
+        await hydrateNeonLiveOnly().catch(() => false);
+      }
+
+      saveDatabase(db);
+
+      // Persist to Desktop App's speednet.env if running inside Electron Desktop software
+      const envFile = process.env.SPEEDNET_ENV_FILE;
+      if (envFile && !IS_SERVERLESS) {
+        try {
+          const lines = fs.existsSync(envFile)
+            ? fs.readFileSync(envFile, 'utf-8').split(/\r?\n/)
+            : [];
+          const setEnvLine = (key: string, value: string) => {
+            const idx = lines.findIndex(
+              (l) => l.trim().startsWith(`${key}=`) || l.trim().startsWith(`# ${key}=`)
+            );
+            const entry = `${key}=${value}`;
+            if (idx >= 0) lines[idx] = entry;
+            else lines.push(entry);
+          };
+          setEnvLine('GOOGLE_APPS_SCRIPT_URL', validAppsUrl.toString());
+          if (cleanNeonUrl) {
+            setEnvLine('NEON_DATABASE_URL', cleanNeonUrl);
+          }
+          fs.writeFileSync(envFile, `${lines.join('\n').trim()}\n`, 'utf-8');
+        } catch {
+          // non-fatal; db.appsScriptUrl is already saved in speednet-db.json
+        }
+      }
+
+      const nowHasEmployee = db.employees.some(
+        (e) => e.active && Boolean(String(e.pinHash || '').trim())
+      );
+      const needsSetupNow = !(db.adminClaimed || nowHasEmployee);
+      res.json({
+        ok: true,
+        needsSetup: needsSetupNow,
+        neonConfigured: isNeonPostgresConfigured(),
+        counts: {
+          customers: db.customers.length,
+          employees: db.employees.length,
+          receipts: db.receipts.length,
+        },
+        message: needsSetupNow
+          ? 'অনলাইন Google Sheet কানেক্ট হয়েছে (শিটটি বর্তমানে খালি — এখন প্রথম অ্যাডমিন পিন তৈরি করুন)।'
+          : `অনলাইন ডাটাবেজ সফলভাবে কানেক্ট হয়েছে (${db.customers.length} গ্রাহক, ${db.employees.length} কর্মচারী লোড হয়েছে)। এখন আপনার আগের মোবাইল নম্বর ও পিন দিয়ে লগইন করুন!`,
       });
     } catch (err) {
       next(err);

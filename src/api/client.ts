@@ -322,6 +322,18 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  connectOnlineDatabase: (payload: { appsScriptUrl: string; neonDatabaseUrl?: string }) =>
+    apiFetch<{
+      ok: boolean;
+      needsSetup: boolean;
+      neonConfigured: boolean;
+      counts: { customers: number; employees: number; receipts: number };
+      message: string;
+    }>('/api/auth/connect-online-db', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   login: (payload: { mobile: string; pin: string }) =>
     apiFetch<{ token: string; employee: EmployeePublic }>('/api/auth/login', {
       method: 'POST',
