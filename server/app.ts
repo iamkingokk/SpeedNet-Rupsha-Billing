@@ -54,24 +54,17 @@ import {
   buildDemoMikrotikSessions,
   buildMikrotikPublicSnapshot,
   buildNetworkConnectionSummary,
-  buildVsolOltPublicSnapshot,
-  correlateOltOnusWithMikrotikAndCustomers,
   DEFAULT_SYSLOG_TOPICS,
   generateIngestToken,
   hasAnyMikrotikEnvConfig,
-  mergeIncomingVsolOnus,
-  pollStoredOltDevice,
   pullMikrotikSessionsByConfig,
   reconcileMikrotikSessionHistory,
   resolveEffectiveMikrotikConfig,
-  resolveStoredOlts,
   syncCustomerStatusesFromMikrotik,
   validateExternalHardwareUrl,
   verifyConstantTimeSecret,
   type StoredMikrotikConfig,
-  type StoredOltDevice,
 } from './networkApi.js';
-import { registerOltRoutes } from './oltRoutes.js';
 import {
   buildSingleWebhookSessionUpdate,
   testMikrotikConnection,
@@ -123,7 +116,6 @@ import type {
   PonTjBox,
   PushDevicePublic,
   SectionPermissions,
-  VsolOnuRecord,
 } from '../src/types/portal';
 import {
   addDaysToISO,
@@ -489,22 +481,23 @@ export function getNetworkStreamViewerCount(): number {
   return networkStreamClients.size;
 }
 
-function getCurrentOltSnapshot() {
-  return buildVsolOltPublicSnapshot(
-    IS_SERVERLESS ? undefined : db.oltConfig,
-    IS_SERVERLESS ? [] : db.oltOnus || [],
-    IS_SERVERLESS ? [] : db.olts || [],
-    { allowPrivateLan: ALLOW_PRIVATE_LAN }
-  );
-}
-
 function getCurrentNetworkSummary() {
-  return buildNetworkConnectionSummary(
-    getMikrotikConfigForRuntime(),
-    IS_SERVERLESS ? undefined : db.oltConfig,
-    IS_SERVERLESS ? [] : db.olts || [],
-    IS_SERVERLESS ? [] : db.oltOnus || []
-  );
+  const summary = buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), undefined, [], []);
+  return {
+    ...summary,
+    oltConfigured: false,
+    oltModel: '',
+    oltName: undefined,
+    oltVendor: undefined,
+    oltCount: 0,
+    oltEnabledCount: 0,
+    oltPonPortCount: undefined,
+    oltPonPorts: undefined,
+    oltAutoSync: false,
+    oltLastSyncAt: null,
+    oltLastError: null,
+    oltDemo: false,
+  };
 }
 
 function buildLiveNetworkStreamPayload(reason: string): string {
@@ -512,7 +505,7 @@ function buildLiveNetworkStreamPayload(reason: string): string {
     reason,
     updatedAt: new Date().toISOString(),
     mikrotikSessions: IS_SERVERLESS ? [] : db.mikrotikSessions || [],
-    oltOnus: IS_SERVERLESS ? [] : db.oltOnus || [],
+    oltOnus: [],
     networkEvents: recentNetworkEvents.slice(0, 50),
     networkSummary: getCurrentNetworkSummary(),
   });
@@ -1097,7 +1090,6 @@ function getResolvedAutoPushConfig(): AutoPushConfig {
 
 let lastScheduledNetworkSyncAt = 0;
 let lastMikrotikPollAt = 0;
-let lastOltPollAt = 0;
 let recentNetworkEvents: NetworkNotificationEvent[] = [];
 let recentMikrotikLogs: MikrotikLiveLogItem[] = [];
 let serverOutageTrackingInitialized = false;
@@ -1679,13 +1671,9 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
 function recordServerNetworkTransitions(params: {
   prevSessions?: typeof db.mikrotikSessions;
   nextSessions?: typeof db.mikrotikSessions;
-  prevOnus?: VsolOnuRecord[];
-  nextOnus?: VsolOnuRecord[];
 }): void {
   const nextSessions = params.nextSessions || db.mikrotikSessions || [];
   const prevSessions = params.prevSessions || db.mikrotikSessions || [];
-  const prevOnus = params.prevOnus || db.oltOnus || [];
-  const nextOnus = params.nextOnus || db.oltOnus || [];
   if (!serverOutageTrackingInitialized) {
     serverOutageTrackingInitialized = true;
     for (const s of prevSessions) {
@@ -1708,8 +1696,8 @@ function recordServerNetworkTransitions(params: {
   }
   const autoCfg = getResolvedAutoPushConfig();
   const detected = detectNetworkTransitionEvents({
-    prevOnus,
-    nextOnus,
+    prevOnus: [],
+    nextOnus: [],
     prevSessions,
     nextSessions,
     customers: db.customers,
@@ -1744,88 +1732,12 @@ function recordServerNetworkTransitions(params: {
   });
 }
 
-async function syncSingleStoredOlt(device: StoredOltDevice): Promise<{
-  ok: boolean;
-  count: number;
-  matchedPppoeCount: number;
-  customersChanged: boolean;
-  error?: string;
-}> {
-  const pollRes = await pollStoredOltDevice(device, { allowPrivateLan: ALLOW_PRIVATE_LAN });
-  const nowIso = new Date().toISOString();
-  const storedList = resolveStoredOlts(db.oltConfig, db.olts);
-  const idx = storedList.findIndex((o) => o.id === device.id);
-
-  if (!pollRes.ok) {
-    if (idx >= 0) {
-      storedList[idx] = {
-        ...storedList[idx],
-        lastError: pollRes.error,
-      };
-      db.olts = storedList;
-      if (db.oltConfig && storedList.length === 1) {
-        db.oltConfig.lastError = pollRes.error;
-      }
-    }
-    return {
-      ok: false,
-      count: 0,
-      matchedPppoeCount: 0,
-      customersChanged: false,
-      error: pollRes.error,
-    };
-  }
-
-  const prevOnus = db.oltOnus || [];
-  const taggedIncoming = pollRes.onus.map((o) => ({
-    ...o,
-    oltId: device.id,
-    oltName: device.name,
-    vendor: device.vendor,
-    clientOwner: device.clientOwner,
-  }));
-  const mergedOnus = mergeIncomingVsolOnus(prevOnus, taggedIncoming, device.id);
-  const correlated = correlateOltOnusWithMikrotikAndCustomers({
-    onus: mergedOnus,
-    mikrotikSessions: db.mikrotikSessions || [],
-    customers: db.customers,
-  });
-  db.oltOnus = correlated.onus;
-  recordServerNetworkTransitions({ prevOnus, nextOnus: correlated.onus });
-
-  if (idx >= 0) {
-    storedList[idx] = {
-      ...storedList[idx],
-      lastSyncAt: nowIso,
-      lastError: undefined,
-      isDemoPreview: false,
-    };
-    db.olts = storedList;
-    if (db.oltConfig && storedList.length === 1) {
-      db.oltConfig = {
-        ...db.oltConfig,
-        lastSyncAt: nowIso,
-        lastError: undefined,
-        isDemoPreview: false,
-      };
-    }
-  }
-
-  return {
-    ok: true,
-    count: taggedIncoming.length,
-    matchedPppoeCount: correlated.matchedPppoeCount,
-    customersChanged: correlated.customersChanged,
-  };
-}
-
 export async function runScheduledNetworkSync(force = false): Promise<{
   mikrotikSynced: boolean;
-  oltSynced: boolean;
   errors: string[];
 }> {
   if (networkSyncInFlight) {
-    return { mikrotikSynced: false, oltSynced: false, errors: [] };
+    return { mikrotikSynced: false, errors: [] };
   }
   if (!syslogRuntimeInitialized) {
     initMikrotikRealtimeRuntime();
@@ -1849,23 +1761,13 @@ export async function runScheduledNetworkSync(force = false): Promise<{
       (force || now - lastMikrotikPollAt >= mkPollMs)
   );
 
-  const storedOlts = IS_SERVERLESS ? [] : resolveStoredOlts(db.oltConfig, db.olts);
-  const pollableOlts = storedOlts.filter(
-    (olt) => olt.enabled && Boolean(olt.ipHost) && (olt.mode === 'snmp' || olt.mode === 'api')
-  );
-  const oltPollMs = networkStreamClients.size > 0 ? 15_000 : 30_000;
-  const oltEnabled = Boolean(
-    pollableOlts.length > 0 && (force || now - lastOltPollAt >= oltPollMs)
-  );
-
-  if (!mkEnabled && !oltEnabled) {
-    return { mikrotikSynced: false, oltSynced: false, errors: [] };
+  if (!mkEnabled) {
+    return { mikrotikSynced: false, errors: [] };
   }
 
   networkSyncInFlight = true;
   lastScheduledNetworkSyncAt = now;
   let mikrotikSynced = false;
-  let oltSynced = false;
   let customersChanged = false;
   const errors: string[] = [];
 
@@ -1898,17 +1800,6 @@ export async function runScheduledNetworkSync(force = false): Promise<{
         if (syncCustomerStatusesFromMikrotik(db.customers, nextSessions, today)) {
           customersChanged = true;
         }
-        if ((db.oltOnus || []).length > 0) {
-          const reCorrelated = correlateOltOnusWithMikrotikAndCustomers({
-            onus: db.oltOnus || [],
-            mikrotikSessions: nextSessions,
-            customers: db.customers,
-          });
-          db.oltOnus = reCorrelated.onus;
-          if (reCorrelated.customersChanged) {
-            customersChanged = true;
-          }
-        }
         mikrotikSynced = true;
       } else {
         errors.push(mkRes.error);
@@ -1918,27 +1809,12 @@ export async function runScheduledNetworkSync(force = false): Promise<{
       }
     }
 
-    if (oltEnabled) {
-      lastOltPollAt = Date.now();
-      for (const olt of pollableOlts) {
-        const res = await syncSingleStoredOlt(olt);
-        if (res.ok) {
-          oltSynced = true;
-          if (res.customersChanged) {
-            customersChanged = true;
-          }
-        } else if (res.error) {
-          errors.push(`${olt.name}: ${res.error}`);
-        }
-      }
-    }
-
     if (customersChanged) {
       await persistDatabase(db);
-    } else if (mikrotikSynced || oltSynced || errors.length > 0) {
+    } else if (mikrotikSynced || errors.length > 0) {
       saveDatabase(db);
     }
-    if (mikrotikSynced || oltSynced) {
+    if (mikrotikSynced) {
       broadcastNetworkLiveUpdate('scheduled-poll');
     }
   } catch (err) {
@@ -1947,7 +1823,7 @@ export async function runScheduledNetworkSync(force = false): Promise<{
     networkSyncInFlight = false;
   }
 
-  return { mikrotikSynced, oltSynced, errors };
+  return { mikrotikSynced, errors };
 }
 
 export async function runScheduledDiscordCheck(): Promise<void> {
@@ -2505,19 +2381,17 @@ export function createApiApp(): express.Express {
     const canSeeCustomers =
       canSeeFinancials ||
       emp.permissions.pon ||
-      emp.permissions.networkDiagram ||
-      emp.permissions.olt;
+      emp.permissions.networkDiagram;
     const canSeeReceipts =
       emp.permissions.dashboard || emp.permissions.accounts || emp.permissions.paidCustomers;
     const canSeePon =
-      canSeeCustomers || emp.permissions.pon || emp.permissions.networkDiagram || emp.permissions.olt;
+      canSeeCustomers || emp.permissions.pon || emp.permissions.networkDiagram;
     const canSeeTelemetry =
       emp.permissions.dashboard ||
       emp.permissions.customers ||
       emp.permissions.pon ||
       emp.permissions.networkDiagram ||
-      emp.permissions.mikrotik ||
-      emp.permissions.olt;
+      emp.permissions.mikrotik;
 
     const scopedCustomers = !canSeeCustomers
       ? []
@@ -2544,7 +2418,7 @@ export function createApiApp(): express.Express {
       tjBoxes: canSeePon ? db.tjBoxes || [] : [],
       networkDiagram: canSeePon ? db.networkDiagram || { positions: {} } : undefined,
       mikrotikSessions: canSeeTelemetry && !IS_SERVERLESS ? db.mikrotikSessions || [] : [],
-      oltOnus: canSeeTelemetry && !IS_SERVERLESS ? db.oltOnus || [] : [],
+      oltOnus: [],
       networkEvents: canSeeTelemetry ? recentNetworkEvents.slice(0, 50) : [],
       broadcasts: getVisibleBroadcastsForEmployee(emp),
       autoPushConfig: getResolvedAutoPushConfig(),
@@ -2553,7 +2427,7 @@ export function createApiApp(): express.Express {
     });
   });
 
-  // Real-Time 0s Server-Sent Events stream for MikroTik & OLT live status & outages
+  // Real-Time 0s Server-Sent Events stream for MikroTik live status & outages
   app.get('/api/network/stream', requireAuth, (req: AuthedRequest, res) => {
     const emp = req.employee!;
     const canSeeTelemetry =
@@ -2561,8 +2435,7 @@ export function createApiApp(): express.Express {
       emp.permissions.customers ||
       emp.permissions.pon ||
       emp.permissions.networkDiagram ||
-      emp.permissions.mikrotik ||
-      emp.permissions.olt;
+      emp.permissions.mikrotik;
     if (!canSeeTelemetry) {
       res.status(403).json({ error: 'Permission denied for live network stream.' });
       return;
@@ -5685,49 +5558,28 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // OLT SNMP / Web / Telnet Management & Optical Telemetry Routes
-  registerOltRoutes(app, {
-    getDb: () => db,
-    allowPrivateLan: ALLOW_PRIVATE_LAN,
-    requireAuth,
-    requirePermission,
-    getAuthenticatedEmployee,
-    verifyCsrfForCookieMutation,
-    persistDatabase,
-    saveDatabase,
-    getCurrentOltSnapshot,
-    getCurrentNetworkSummary,
-    broadcastNetworkLiveUpdate,
-    recordServerNetworkTransitions,
-    syncSingleStoredOlt,
-  });
-
-  // Unified MikroTik / OLT / Network Sync & Demo Preview endpoints
+  // Unified MikroTik / Network Sync & Demo Preview endpoints
   app.post('/api/network/sync-now', requireAuth, async (req: AuthedRequest, res) => {
     const emp = req.employee!;
-    if (!emp.permissions.networkDiagram && !emp.permissions.mikrotik && !emp.permissions.olt) {
+    if (!emp.permissions.networkDiagram && !emp.permissions.mikrotik) {
       res.status(403).json({ error: 'Permission denied for network sync.' });
       return;
     }
 
     const syncRes = await runScheduledNetworkSync(true);
-    const syncedLabels: string[] = [];
-    if (syncRes.mikrotikSynced) syncedLabels.push('MikroTik');
-    if (syncRes.oltSynced) syncedLabels.push('OLT');
     res.json({
       ok: syncRes.errors.length === 0,
       mikrotikSynced: syncRes.mikrotikSynced,
-      oltSynced: syncRes.oltSynced,
       errors: syncRes.errors,
       message:
-        syncedLabels.length > 0
-          ? `${syncedLabels.join(' ও ')} লাইভ স্ট্যাটাস সফলভাবে সিঙ্ক হয়েছে।`
+        syncRes.mikrotikSynced
+          ? 'MikroTik লাইভ স্ট্যাটাস সফলভাবে সিঙ্ক হয়েছে।'
           : syncRes.errors.length > 0
             ? syncRes.errors.join(' | ')
-            : 'কোনো Enabled MikroTik বা OLT কানেকশন পাওয়া যায়নি।',
+            : 'কোনো Enabled MikroTik কানেকশন পাওয়া যায়নি।',
       customers: db.customers,
       mikrotikSessions: db.mikrotikSessions || [],
-      oltOnus: db.oltOnus || [],
+      oltOnus: [],
       networkEvents: recentNetworkEvents.slice(0, 50),
       networkSummary: getCurrentNetworkSummary(),
     });
@@ -5735,7 +5587,7 @@ export function createApiApp(): express.Express {
 
   app.post('/api/network/demo-preview', requireAuth, async (req: AuthedRequest, res) => {
     const emp = req.employee!;
-    if (!emp.permissions.mikrotik && !emp.permissions.networkDiagram && !emp.permissions.olt) {
+    if (!emp.permissions.mikrotik && !emp.permissions.networkDiagram) {
       res.status(403).json({ error: 'Permission denied for network preview.' });
       return;
     }
@@ -5768,7 +5620,7 @@ export function createApiApp(): express.Express {
       ok: true,
       message: `${sessions.length}টি MikroTik PPPoE সেশনের স্যাম্পল প্রিভিউ লোড হয়েছে।`,
       mikrotikSessions: db.mikrotikSessions,
-      oltOnus: db.oltOnus || [],
+      oltOnus: [],
       networkSummary: getCurrentNetworkSummary(),
     });
   });

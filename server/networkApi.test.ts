@@ -571,7 +571,7 @@ test('resolveStoredOlts respects empty deleted olts array and strips repeated ve
   assert.equal(migrated[0].name, 'Rupsha Demo OLT');
 });
 
-test('resolveOltPonPorts & buildNetworkConnectionSummary track full OLT PON port layout', () => {
+test('resolveOltPonPorts & buildNetworkConnectionSummary use detected OLT ports, not a configured port-count guess', () => {
   const ports = resolveOltPonPorts(
     { snmpProfile: 'VSOL EPON', ponPortCount: 8, ponPorts: ['EPON0/1', 'EPON0/3'] },
     [
@@ -587,16 +587,22 @@ test('resolveOltPonPorts & buildNetworkConnectionSummary track full OLT PON port
       },
     ]
   );
-  assert.deepEqual(ports, [
-    'EPON0/1',
-    'EPON0/2',
-    'EPON0/3',
-    'EPON0/4',
-    'EPON0/5',
-    'EPON0/6',
-    'EPON0/7',
-    'EPON0/8',
-  ]);
+  assert.deepEqual(ports, ['EPON0/1', 'EPON0/3']);
+  assert.deepEqual(
+    resolveOltPonPorts({ snmpProfile: 'VSOL EPON', ponPortCount: 16, ponPorts: [] }, [
+      {
+        id: 'onu-live',
+        ponPort: 'EPON0/5',
+        onuId: '4',
+        macOrSn: 'AA:BB:CC:DD:EE:FF',
+        status: 'Online',
+        onuRxDbm: -19.8,
+        oltRxDbm: null,
+        distanceMeters: null,
+      },
+    ]),
+    ['EPON0/5']
+  );
 
   const summary = buildNetworkConnectionSummary(undefined, undefined, [
     {
@@ -618,9 +624,8 @@ test('resolveOltPonPorts & buildNetworkConnectionSummary track full OLT PON port
       updatedAt: '2026-12-10T00:00:00Z',
     },
   ]);
-  assert.equal(summary.oltPonPortCount, 8);
-  assert.equal(summary.oltPonPorts?.length, 8);
-  assert.equal(summary.oltPonPorts?.[7], 'EPON0/8');
+  assert.equal(summary.oltPonPortCount, 2);
+  assert.deepEqual(summary.oltPonPorts, ['EPON0/1', 'EPON0/3']);
 });
 
 test('resolveEffectiveMikrotikConfig and buildMikrotikPublicSnapshot persist config via MIKROTIK_* env vars', () => {

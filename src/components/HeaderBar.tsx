@@ -36,7 +36,7 @@ const SECTION_META: Record<NavSection, { title: string; mobileTitle?: string; su
   olt: {
     title: 'OLT Dashboard',
     mobileTitle: 'OLT',
-    subtitle: 'Good dB · Weak dB · High-dB Loss · User Off · SNMP & MAC Sync',
+    subtitle: 'OLT management is temporarily unavailable',
   },
   dataUpload: { title: 'Data Upload', subtitle: '২৯ কলাম এক্সেল ও সিএসভি' },
   appsScript: { title: 'Apps Script', subtitle: 'গুগল শিট ডাটাবেজ API' },

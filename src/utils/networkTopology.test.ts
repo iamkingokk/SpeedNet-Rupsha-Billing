@@ -374,7 +374,7 @@ test('buildNetworkTopologyGraph renders every OLT PON port with active signals a
   assert.equal(port8.badge, 'IDLE');
   assert.equal(port8.subtitle, '0 ONUs Connected');
 
-  // Also test configuring 16 ports via oltPonPortCount without explicit ponPorts array
+  // A configured port count must not invent physical ports without SNMP observations.
   const graph16 = buildNetworkTopologyGraph({
     customers: [],
     pons: [],
@@ -399,10 +399,8 @@ test('buildNetworkTopologyGraph renders every OLT PON port with active signals a
       oltDemo: false,
     },
   });
-  assert.equal(graph16.stats.ponCount, 16);
-  const gpon16 = graph16.nodes.find((n) => n.ponData?.ponPort === 'GPON0/16');
-  assert.ok(gpon16);
-  assert.equal(gpon16.badge, 'IDLE');
+  assert.equal(graph16.stats.ponCount, 0);
+  assert.equal(graph16.nodes.some((n) => n.ponData?.ponPort === 'GPON0/16'), false);
 });
 
 test('buildNetworkTopologyGraph builds standalone manual diagram with custom positions, manual dBm power, and fiber core colors', () => {

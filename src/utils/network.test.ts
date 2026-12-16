@@ -146,7 +146,13 @@ test('parseVsolOltOnuPayload parses VSOL JSON and HTML optical tables', () => {
 
 test('getCustomerNetworkTelemetry links MikroTik session and VSOL OLT ONU to customer', () => {
   const sessions = parseMikrotikSessionsPayload([
-    { name: 'jakir_15011', address: '10.10.20.15', uptime: '3h15m', 'caller-id': 'E0:67:B3:11:22:33' },
+    {
+      name: 'jakir_15011',
+      address: '10.10.20.15',
+      uptime: '3h15m',
+      profile: 'SpeedNet Main PoP',
+      'caller-id': 'E0:67:B3:11:22:33',
+    },
   ]);
   const onus = parseVsolOltOnuPayload([
     {
@@ -163,6 +169,7 @@ test('getCustomerNetworkTelemetry links MikroTik session and VSOL OLT ONU to cus
   const telemetry = getCustomerNetworkTelemetry(sampleCustomer, sessions, onus);
   assert.equal(telemetry.online, true);
   assert.equal(telemetry.uptime, '3h15m');
+  assert.equal(telemetry.profile, 'SpeedNet Main PoP');
   assert.equal(telemetry.onuRxDbm, -20.15);
   assert.equal(telemetry.oltRxDbm, -22.5);
   assert.equal(telemetry.distanceMeters, 640);

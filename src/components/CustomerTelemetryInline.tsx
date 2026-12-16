@@ -88,30 +88,31 @@ export function CustomerTelemetryInline({
     <div className="mt-1 space-y-0.5 text-[11px] leading-snug text-slate-600 dark:text-slate-400">
       {tel.hasMikrotikMatch &&
         (tel.uptime || tel.downtime || tel.ipAddress || hasTrafficData) && (
-        <p className="truncate sm:whitespace-normal">
-          {tel.online === true && tel.uptime && (
-            <span className="font-mono-num text-emerald-700/90 dark:text-emerald-300/90 font-semibold">
-              {`Up ${tel.uptime}`}
-            </span>
-          )}
-          {tel.online === false && tel.downtime && (
-            <span className="font-mono-num text-rose-600/90 dark:text-rose-400/90 font-semibold">
-              {`Down ${tel.downtime}`}
-            </span>
-          )}
-          {tel.ipAddress && (
-            <span className="font-mono-num font-semibold text-slate-700 dark:text-slate-300">
-              {(tel.uptime || tel.downtime) ? ` · IP ${tel.ipAddress}` : `IP ${tel.ipAddress}`}
-            </span>
-          )}
-          {hasTrafficData && (
-            <span className="font-mono-num font-semibold text-sky-700 dark:text-sky-300">
-              {(tel.uptime || tel.downtime || tel.ipAddress) ? ' · ' : ''}
-              {`Network Speed ${totalSpeed}`}
-            </span>
-          )}
-        </p>
-      )}
+          <>
+            {(tel.online === true && tel.uptime) ||
+            (tel.online === false && tel.downtime) ? (
+              <p
+                className={`truncate font-mono-num font-semibold ${
+                  tel.online === true
+                    ? 'text-emerald-700/90 dark:text-emerald-300/90'
+                    : 'text-rose-600/90 dark:text-rose-400/90'
+                }`}
+              >
+                {tel.online === true ? `Up ${tel.uptime}` : `Down ${tel.downtime}`}
+              </p>
+            ) : null}
+            {tel.ipAddress && (
+              <p className="truncate font-mono-num font-semibold text-slate-700 dark:text-slate-300">
+                IP {tel.ipAddress}
+              </p>
+            )}
+            {hasTrafficData && (
+              <p className="truncate font-mono-num font-semibold text-sky-700 dark:text-sky-300">
+                Network Speed {totalSpeed}
+              </p>
+            )}
+          </>
+        )}
 
       {(effectivePowerDbm !== null ||
         onuDiagnostic !== null ||

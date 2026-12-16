@@ -106,6 +106,7 @@ export function resolveFiberDistanceBreakdown(params: {
 export interface CustomerNetworkTelemetry {
   online: boolean | null;
   pppoeUsername?: string;
+  profile?: string;
   accountStatus?: CustomerStatus;
   mikrotikDisabled?: boolean;
   uptime?: string;
@@ -846,6 +847,7 @@ export function getCustomerNetworkTelemetry(
   return {
     online,
     pppoeUsername: matchedSession?.username || customer.pppoeUsername || matchedOnu?.pppoeUsername,
+    profile: matchedSession?.profile,
     accountStatus,
     mikrotikDisabled: Boolean(matchedSession?.disabled),
     uptime: matchedSession?.uptime || matchedOnu?.uptime,

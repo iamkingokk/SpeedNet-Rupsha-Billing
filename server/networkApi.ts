@@ -140,21 +140,6 @@ export function parseOltPonPortCount(value: unknown): number | undefined {
   return rounded;
 }
 
-function inferOltPonSlotPrefix(ports: string[], snmpProfile?: string): string {
-  for (const p of ports) {
-    const m = /^([a-z]+\d+(?:\/\d+)*\/)\d+$/i.exec(String(p || '').trim());
-    if (m) return m[1].toUpperCase();
-  }
-  return /gpon/i.test(String(snmpProfile || '')) ? 'GPON0/' : 'EPON0/';
-}
-
-function extractTrailingSlotNumber(portName: string): number | null {
-  const m = /(\d+)$/.exec(String(portName || '').trim());
-  if (!m) return null;
-  const n = Number(m[1]);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
-
 export function resolveOltPonPorts(
   device: Pick<StoredOltDevice, 'snmpProfile' | 'ponPortCount' | 'ponPorts'>,
   deviceOnus: VsolOnuRecord[] = []
@@ -167,22 +152,6 @@ export function resolveOltPonPorts(
   for (const onu of deviceOnus) {
     const clean = String(onu.ponPort || '').trim().toUpperCase();
     if (clean) portSet.add(clean);
-  }
-
-  const existing = Array.from(portSet);
-  const slotCount = parseOltPonPortCount(device.ponPortCount);
-  if (slotCount) {
-    const prefix = inferOltPonSlotPrefix(existing, device.snmpProfile);
-    const coveredIndices = new Set<number>();
-    for (const p of existing) {
-      const idx = extractTrailingSlotNumber(p);
-      if (idx !== null) coveredIndices.add(idx);
-    }
-    for (let i = 1; i <= slotCount; i += 1) {
-      if (!coveredIndices.has(i)) {
-        portSet.add(`${prefix}${i}`);
-      }
-    }
   }
 
   return Array.from(portSet).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
@@ -604,8 +573,7 @@ export function buildOltDevicePublic(
     (o) => o.oltId === device.id || (isSingleDevice && !o.oltId)
   );
   const ponPorts = resolveOltPonPorts(device, deviceOnus);
-  const ponPortCount =
-    parseOltPonPortCount(device.ponPortCount) ?? (ponPorts.length > 0 ? ponPorts.length : undefined);
+  const ponPortCount = ponPorts.length > 0 ? ponPorts.length : undefined;
   return {
     id: device.id,
     clientOwner: device.clientOwner || '',
@@ -740,10 +708,7 @@ export function buildNetworkConnectionSummary(
   const oltPonPorts = Array.from(resolvedPortSet).sort((a, b) =>
     a.localeCompare(b, undefined, { numeric: true })
   );
-  const oltPonPortCount =
-    oltPonPorts.length > 0
-      ? oltPonPorts.length
-      : parseOltPonPortCount(primaryOlt?.ponPortCount);
+  const oltPonPortCount = oltPonPorts.length || undefined;
 
   return {
     mikrotikConfigured: Boolean(mkApiUrl || mkSecret),

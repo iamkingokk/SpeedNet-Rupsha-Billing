@@ -15,9 +15,6 @@ import type {
   NetworkConnectionSummary,
   NetworkDiagramConfig,
   NetworkNotificationEventItem,
-  OltConnectionMode,
-  OltVendor,
-  OltWebProtocol,
   PaymentMethod,
   PaymentReceipt,
   PonArea,
@@ -27,7 +24,6 @@ import type {
   PushDevicePublic,
   SectionPermissions,
   UploadPreviewRow,
-  VsolOltStatusSnapshot,
   VsolOnuRecord,
 } from '../types/portal';
 
@@ -916,163 +912,10 @@ export const api = {
       }
     ),
 
-  // OLT SNMP / Web / Telnet Management APIs
-  getOltStatus: () => apiFetch<VsolOltStatusSnapshot>('/api/olt/status'),
-
-  saveOltDevice: (payload: {
-    id?: string;
-    clientOwner: string;
-    name: string;
-    ipHost: string;
-    vendor: OltVendor;
-    snmpCommunity: string;
-    snmpPort: number;
-    snmpProfile: string;
-    webTelnetUser?: string;
-    webPassword?: string;
-    webProtocol?: OltWebProtocol;
-    httpPort: number;
-    httpsPort?: number;
-    telnetPort?: number;
-    ponPortCount: number;
-    enabled: boolean;
-    mode?: OltConnectionMode;
-    opticalEndpointPath?: string;
-  }) =>
-    apiFetch<{
-      ok: boolean;
-      deviceId: string;
-      message: string;
-      snapshot: VsolOltStatusSnapshot;
-    }>('/api/olt/devices', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  toggleOltDevice: (id: string, enabled?: boolean) =>
-    apiFetch<{
-      ok: boolean;
-      enabled: boolean;
-      message: string;
-      snapshot: VsolOltStatusSnapshot;
-    }>(`/api/olt/devices/${encodeURIComponent(id)}/toggle`, {
-      method: 'PATCH',
-      body: JSON.stringify(enabled === undefined ? {} : { enabled }),
-    }),
-
-  deleteOltDevice: (id: string) =>
-    apiFetch<{
-      ok: boolean;
-      message: string;
-      snapshot: VsolOltStatusSnapshot;
-    }>(`/api/olt/devices/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
-
-  testOltConnection: (payload: {
-    id?: string;
-    ipHost?: string;
-    vendor?: OltVendor;
-    snmpCommunity?: string;
-    snmpPort?: number;
-    snmpProfile?: string;
-    webTelnetUser?: string;
-    webPassword?: string;
-    webProtocol?: OltWebProtocol;
-    httpPort?: number;
-    httpsPort?: number;
-    telnetPort?: number;
-    ponPortCount?: number;
-    mode?: OltConnectionMode;
-  }) =>
-    apiFetch<{
-      ok: boolean;
-      latencyMs?: number;
-      sysDescr?: string;
-      sysName?: string;
-      count?: number;
-      method?: string;
-      message: string;
-      error?: string;
-    }>('/api/olt/test', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  syncOltDevice: (id: string) =>
-    apiFetch<{
-      ok: boolean;
-      count: number;
-      matchedPppoeCount: number;
-      message: string;
-      error?: string;
-      customers: Customer[];
-      oltOnus: VsolOnuRecord[];
-      snapshot: VsolOltStatusSnapshot;
-      networkSummary: NetworkConnectionSummary;
-    }>(`/api/olt/devices/${encodeURIComponent(id)}/sync`, {
-      method: 'POST',
-    }),
-
-  syncAllOlts: () =>
-    apiFetch<{
-      ok: boolean;
-      syncedCount: number;
-      totalOnus: number;
-      errors: string[];
-      message: string;
-      customers: Customer[];
-      oltOnus: VsolOnuRecord[];
-      snapshot: VsolOltStatusSnapshot;
-      networkSummary: NetworkConnectionSummary;
-    }>('/api/olt/sync', {
-      method: 'POST',
-    }),
-
-  loadOltDemoPreview: () =>
-    apiFetch<{
-      ok: boolean;
-      count: number;
-      matchedPppoeCount: number;
-      message: string;
-      customers: Customer[];
-      oltOnus: VsolOnuRecord[];
-      snapshot: VsolOltStatusSnapshot;
-      networkSummary: NetworkConnectionSummary;
-    }>('/api/olt/demo-preview', {
-      method: 'POST',
-    }),
-
-  clearOltOnus: () =>
-    apiFetch<{
-      ok: boolean;
-      message: string;
-      oltOnus: VsolOnuRecord[];
-      snapshot: VsolOltStatusSnapshot;
-      networkSummary: NetworkConnectionSummary;
-    }>('/api/olt/onus', {
-      method: 'DELETE',
-    }),
-
-  ingestOltPayload: (payload: unknown, oltId?: string) =>
-    apiFetch<{
-      ok: boolean;
-      count: number;
-      matchedPppoeCount: number;
-      message: string;
-      oltOnus: VsolOnuRecord[];
-      snapshot: VsolOltStatusSnapshot;
-      networkSummary: NetworkConnectionSummary;
-    }>('/api/olt/ingest', {
-      method: 'POST',
-      body: JSON.stringify(oltId ? { oltId, onus: payload } : { onus: payload }),
-    }),
-
   syncNetworkDashboardNow: () =>
     apiFetch<{
       ok: boolean;
       mikrotikSynced: boolean;
-      oltSynced?: boolean;
       errors: string[];
       message: string;
       customers: Customer[];

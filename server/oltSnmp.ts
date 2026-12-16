@@ -452,6 +452,59 @@ export function buildOnusFromSnmpWalk(params: {
     return created;
   };
 
+  // VSOL V1600D keeps ONU state and optical readings in separate indexed tables.
+  if (target.vendor === 'VSOL') {
+    const authPrefix = '1.3.6.1.4.1.37950.1.1.5.12.1.12.1.';
+    const diagPrefix = '1.3.6.1.4.1.37950.1.1.5.12.2.1.13.1.';
+    const authColumns = new Map<string, Map<string, unknown>>();
+    const diagRxByPortOnu = new Map<string, unknown>();
+
+    for (const { oid, value } of entries) {
+      if (oid.startsWith(authPrefix)) {
+        const [column, ...rowParts] = oid.slice(authPrefix.length).split('.');
+        const rowIndex = rowParts.join('.');
+        if (!column || !rowIndex) continue;
+        const rows = authColumns.get(column) || new Map<string, unknown>();
+        rows.set(rowIndex, value);
+        authColumns.set(column, rows);
+      } else if (oid.startsWith(diagPrefix)) {
+        const [column, ...indexParts] = oid.slice(diagPrefix.length).split('.');
+        const index = indexParts.join('.');
+        if (column === '7' && index) diagRxByPortOnu.set(index, value);
+      }
+    }
+
+    const statuses = authColumns.get('5');
+    const ports = authColumns.get('2');
+    const onuIds = authColumns.get('3');
+    if (statuses && ports && onuIds) {
+      for (const [rowIndex, rawStatus] of statuses) {
+        const ponNumber = Number(ports.get(rowIndex));
+        const onuNumber = Number(onuIds.get(rowIndex));
+        if (
+          !Number.isInteger(ponNumber) ||
+          ponNumber < 1 ||
+          !Number.isInteger(onuNumber) ||
+          onuNumber < 1
+        ) {
+          continue;
+        }
+
+        const ponPort = `EPON0/${ponNumber}`;
+        const onuId = String(onuNumber);
+        const status = decodeOnuStatusValue(rawStatus);
+        const draft = ensureDraft(`vsol1600d:${ponPort}:${onuId}`, ponPort, onuId);
+        const mac = decodeSnmpMacValue(authColumns.get('6')?.get(rowIndex));
+        const name = normalizeSnmpText(authColumns.get('10')?.get(rowIndex));
+        const rx = diagRxByPortOnu.get(`${ponNumber}.${onuNumber}`);
+        if (mac) draft.macOrSn = mac;
+        if (name) draft.onuName = name;
+        draft.status = status;
+        if (status === 'Online') draft.onuRxDbm = decodeOpticalDbmValue(rx);
+      }
+    }
+  }
+
   // 1. Parse BDCOM / CTC EPON MIB (1.3.6.1.4.1.3320.101.*)
   for (const { oid, value } of entries) {
     if (!oid.startsWith('1.3.6.1.4.1.3320.101.')) continue;

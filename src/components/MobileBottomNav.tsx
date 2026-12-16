@@ -31,7 +31,6 @@ export function MobileBottomNav({
     activeSection === 'pon' ||
     activeSection === 'networkDiagram' ||
     activeSection === 'mikrotik' ||
-    activeSection === 'olt' ||
     activeSection === 'dataUpload' ||
     activeSection === 'appsScript' ||
     activeSection === 'discord' ||

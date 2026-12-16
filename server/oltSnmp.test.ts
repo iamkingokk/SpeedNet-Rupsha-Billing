@@ -173,6 +173,50 @@ test('buildOnusFromSnmpWalk parses C-Data, VSOL GPON, and HSGQ SNMP tables', () 
   assert.equal(hsgq[0].distanceMeters, 510);
 });
 
+test('buildOnusFromSnmpWalk parses VSOL EPON status, ONU identity, and optical diagnostics tables', () => {
+  const onus = buildOnusFromSnmpWalk({
+    target: {
+      id: 'olt-vsol-epon',
+      name: 'VSOL EPON',
+      ipHost: '192.168.10.6',
+      vendor: 'VSOL',
+      snmpCommunity: 'public',
+      snmpPort: 161,
+      snmpProfile: 'v2c',
+    },
+    entries: [
+      { oid: '1.3.6.1.4.1.37950.1.1.5.12.1.12.1.2.1', value: 3 },
+      { oid: '1.3.6.1.4.1.37950.1.1.5.12.1.12.1.3.1', value: 7 },
+      { oid: '1.3.6.1.4.1.37950.1.1.5.12.1.12.1.5.1', value: 1 },
+      {
+        oid: '1.3.6.1.4.1.37950.1.1.5.12.1.12.1.6.1',
+        value: Buffer.from([0xe0, 0x67, 0xb3, 0x11, 0x22, 0x33]),
+      },
+      { oid: '1.3.6.1.4.1.37950.1.1.5.12.1.12.1.10.1', value: 'Customer ONU' },
+      { oid: '1.3.6.1.4.1.37950.1.1.5.12.2.1.13.1.7.3.7', value: -2045 },
+      { oid: '1.3.6.1.4.1.37950.1.1.5.12.1.12.1.2.2', value: 3 },
+      { oid: '1.3.6.1.4.1.37950.1.1.5.12.1.12.1.3.2', value: 8 },
+      { oid: '1.3.6.1.4.1.37950.1.1.5.12.1.12.1.5.2', value: 2 },
+      {
+        oid: '1.3.6.1.4.1.37950.1.1.5.12.1.12.1.6.2',
+        value: Buffer.from([0xe0, 0x67, 0xb3, 0x11, 0x22, 0x34]),
+      },
+      { oid: '1.3.6.1.2.1.2.2.1.2.103', value: Buffer.from('EPON0/3') },
+    ],
+  });
+
+  assert.equal(onus.length, 2);
+  assert.equal(onus[0].ponPort, 'EPON0/3');
+  assert.equal(onus[0].onuId, '7');
+  assert.equal(onus[0].macOrSn, 'E0:67:B3:11:22:33');
+  assert.equal(onus[0].onuName, 'Customer ONU');
+  assert.equal(onus[0].status, 'Online');
+  assert.equal(onus[0].onuRxDbm, -20.45);
+  assert.equal(onus[1].ponPort, 'EPON0/3');
+  assert.equal(onus[1].onuId, '8');
+  assert.equal(onus[1].status, 'Offline');
+});
+
 test('parseTelnetOnuOutput parses BDCOM/VSOL CLI ONU tables and merges separate opm-diag lines', () => {
   const cliText = `
     EPON0/1:1   e067.b311.2233   online   -19.45 dBm   420m

@@ -299,11 +299,23 @@ const CustomerMobileCard = memo(function CustomerMobileCard({
               </span>
             )}
           </div>
-          {c.pppoeUsername && (
-            <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 truncate mt-0.5">
-              {c.pppoeUsername}
+          {telemetry.profile && (
+            <p className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 truncate mt-0.5">
+              {telemetry.profile}
             </p>
           )}
+          {(telemetry.pppoeUsername || c.pppoeUsername) && (
+            <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 truncate mt-0.5">
+              {telemetry.pppoeUsername || c.pppoeUsername}
+            </p>
+          )}
+          <CustomerTelemetryInline
+            customer={c}
+            mikrotikSessions={mikrotikSessions}
+            oltOnus={oltOnus}
+            sessionIndex={sessionIndex}
+            precomputedTelemetry={telemetry}
+          />
           <p className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400 truncate">
             ID: {c.custId} · {c.mobile} · {c.packageName}
           </p>
@@ -324,13 +336,6 @@ const CustomerMobileCard = memo(function CustomerMobileCard({
               )}
             </p>
           )}
-          <CustomerTelemetryInline
-            customer={c}
-            mikrotikSessions={mikrotikSessions}
-            oltOnus={oltOnus}
-            sessionIndex={sessionIndex}
-            precomputedTelemetry={telemetry}
-          />
         </div>
         <div className="text-right shrink-0">
           <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white whitespace-nowrap">
@@ -530,11 +535,23 @@ const CustomerDesktopRow = memo(function CustomerDesktopRow({
             </span>
           )}
         </div>
-        {c.pppoeUsername && (
-          <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5 truncate">
-            {c.pppoeUsername}
+        {telemetry.profile && (
+          <p className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 mt-0.5 truncate">
+            {telemetry.profile}
           </p>
         )}
+        {(telemetry.pppoeUsername || c.pppoeUsername) && (
+          <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5 truncate">
+            {telemetry.pppoeUsername || c.pppoeUsername}
+          </p>
+        )}
+        <CustomerTelemetryInline
+          customer={c}
+          mikrotikSessions={mikrotikSessions}
+          oltOnus={oltOnus}
+          sessionIndex={sessionIndex}
+          precomputedTelemetry={telemetry}
+        />
         {(ponName || areaName || tjLabel) && (
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
             {ponName && (
@@ -552,13 +569,6 @@ const CustomerDesktopRow = memo(function CustomerDesktopRow({
             )}
           </p>
         )}
-        <CustomerTelemetryInline
-          customer={c}
-          mikrotikSessions={mikrotikSessions}
-          oltOnus={oltOnus}
-          sessionIndex={sessionIndex}
-          precomputedTelemetry={telemetry}
-        />
       </td>
       <td className="py-3 px-2 font-mono-num text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
         {c.mobile}

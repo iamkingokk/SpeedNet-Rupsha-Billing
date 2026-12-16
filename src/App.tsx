@@ -15,7 +15,6 @@ import { MobileBottomNav } from './components/MobileBottomNav';
 import { NetworkDiagramView } from './components/NetworkDiagramView';
 import { NotificationCenter } from './components/NotificationCenter';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { OltView } from './components/OltView';
 import { PaidCustomersView } from './components/PaidCustomersView';
 import { PonView } from './components/PonView';
 import { NAV_ITEMS, Sidebar } from './components/Sidebar';
@@ -1216,8 +1215,7 @@ export default function App() {
       employee.permissions.customers ||
       employee.permissions.pon ||
       employee.permissions.networkDiagram ||
-      employee.permissions.mikrotik ||
-      employee.permissions.olt;
+      employee.permissions.mikrotik;
     if (!canSeeTelemetry) return;
 
     let cancelled = false;
@@ -1285,16 +1283,13 @@ export default function App() {
       (networkSummary?.mikrotikConfigured &&
         (networkSummary.mikrotikMode === 'rest' ||
           networkSummary.mikrotikMode === 'native' ||
-          networkSummary.mikrotikMode === 'hybrid')) ||
-      Boolean(networkSummary?.oltConfigured);
+          networkSummary.mikrotikMode === 'hybrid'));
     const shouldPoll =
       Boolean(notifPrefs.enabled) ||
       Boolean(autoPushConfig.employeeRoutingEnabled) ||
       Boolean(networkSummary?.mikrotikConfigured) ||
-      Boolean(networkSummary?.oltConfigured) ||
       activeSection === 'networkDiagram' ||
-      activeSection === 'mikrotik' ||
-      activeSection === 'olt';
+      activeSection === 'mikrotik';
     if (!shouldPoll) return;
 
     const baseIntervalMs =
@@ -1309,9 +1304,7 @@ export default function App() {
       : liveStreamConnected
         ? 25_000
         : mkPollMs &&
-            (activeSection === 'mikrotik' ||
-              activeSection === 'networkDiagram' ||
-              activeSection === 'olt')
+            (activeSection === 'mikrotik' || activeSection === 'networkDiagram')
           ? Math.min(baseIntervalMs, mkPollMs)
           : baseIntervalMs;
     const timer = window.setInterval(async () => {
@@ -1353,7 +1346,6 @@ export default function App() {
     networkSummary?.mikrotikConfigured,
     networkSummary?.mikrotikMode,
     networkSummary?.mikrotikPollingSec,
-    networkSummary?.oltConfigured,
     notifPrefs.enabled,
     autoPushConfig.employeeRoutingEnabled,
     processNetworkTelemetryUpdate,
@@ -1689,24 +1681,6 @@ export default function App() {
                   onToggleCustomerLinkDownAlert={handleToggleCustomerLinkDownAlert}
                   onSessionsChange={setMikrotikSessions}
                   onNetworkUpdated={() => void loadPortalData(false)}
-                />
-              )}
-
-              {activeSection === 'olt' && (
-                <OltView
-                  customers={customers}
-                  mikrotikSessions={mikrotikSessions}
-                  oltOnus={oltOnus}
-                  onDataUpdated={(patch) => {
-                    if (patch.customers) setCustomers(patch.customers);
-                    if (patch.oltOnus) setOltOnus(patch.oltOnus);
-                    if (patch.networkSummary) setNetworkSummary(patch.networkSummary);
-                  }}
-                  onOpenNetworkDiagram={
-                    employee.permissions.networkDiagram
-                      ? () => selectSection('networkDiagram')
-                      : undefined
-                  }
                 />
               )}
 

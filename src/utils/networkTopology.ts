@@ -814,7 +814,7 @@ export function buildNetworkTopologyGraph(
     return true;
   }
 
-  // Reconcile full OLT PON port list (SNMP-discovered + configured oltPonPortCount) so all physical OLT ports render
+  // Only render physical OLT ports reported by SNMP or observed ONU records.
   const hardwarePorts: string[] = [];
   const seenHwPorts = new Set<string>();
   const addHwPort = (rawPort: string) => {
@@ -826,30 +826,6 @@ export function buildNetworkTopologyGraph(
 
   for (const p of networkSummary?.oltPonPorts || []) {
     addHwPort(p);
-  }
-  const targetOltPortCount = Number(networkSummary?.oltPonPortCount || 0);
-  if (targetOltPortCount > hardwarePorts.length) {
-    const samplePort =
-      hardwarePorts[0] ||
-      summary.ponBreakdown[0]?.ponPort ||
-      branchBuckets.find((b) => b.ponPort)?.ponPort ||
-      '';
-    const slotPrefixMatch = /^([a-z]+\d+(?:\/\d+)*\/)\d+$/i.exec(samplePort.trim());
-    const prefix = slotPrefixMatch
-      ? slotPrefixMatch[1].toUpperCase()
-      : /gpon/i.test(String(networkSummary?.oltModel || ''))
-        ? 'GPON0/'
-        : 'EPON0/';
-    const coveredIndices = new Set<number>();
-    for (const p of hardwarePorts) {
-      const m = /(\d+)$/.exec(p);
-      if (m) coveredIndices.add(Number(m[1]));
-    }
-    for (let idx = 1; idx <= targetOltPortCount; idx += 1) {
-      if (!coveredIndices.has(idx)) {
-        addHwPort(`${prefix}${idx}`);
-      }
-    }
   }
 
   if (hardwarePorts.length > 0) {

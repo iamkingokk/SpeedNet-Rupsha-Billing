@@ -41,7 +41,6 @@ const SECTION_LABELS: Array<{ key: NavSection; label: string; desc: string }> = 
   { key: 'pon', label: 'PON & Area', desc: 'Manage PON groups, Areas & assignments' },
   { key: 'networkDiagram', label: 'Network Diagram', desc: 'Manual fiber topology, power dBm & core colors' },
   { key: 'mikrotik', label: 'MikroTik API', desc: 'RouterOS PPPoE online/offline, IP, uptime & bandwidth' },
-  { key: 'olt', label: 'OLT Dashboard', desc: 'SNMP OLT management, ONU dBm, distance & optical health' },
   { key: 'dataUpload', label: 'Data Upload', desc: 'Upload 29-col Excel/CSV & sync' },
   { key: 'appsScript', label: 'Apps Script', desc: 'Google Sheet API setup & live sync' },
   { key: 'discord', label: 'Discord', desc: 'Discord webhook & 10:00 AM auto-reminders' },

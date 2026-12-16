@@ -104,7 +104,7 @@ test('API enforces auth, hides health internals, adds security headers, rate-lim
     assert.deepEqual(healthJson, { ok: true, status: 'healthy' });
 
     // 2. Unauthenticated protected endpoints must reject with 401
-    for (const p of ['/api/portal-data', '/api/mikrotik/status', '/api/olt/status', '/api/diagram/config']) {
+    for (const p of ['/api/portal-data', '/api/mikrotik/status', '/api/diagram/config']) {
       const r = await fetch(`${baseUrl}${p}`);
       assert.equal(r.status, 401, `Expected 401 for ${p}`);
     }
