@@ -308,7 +308,7 @@ export const api = {
 
   getAppRuntime: () =>
     apiFetch<{
-      runtime: 'desktop' | 'node' | 'serverless';
+      runtime: 'desktop' | 'android-local' | 'node' | 'serverless';
       port: number;
       lanUrls: string[];
       sheetsConfigured: boolean;

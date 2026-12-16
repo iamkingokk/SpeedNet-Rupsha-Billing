@@ -61,17 +61,29 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Accept Android SDK licenses & ensure SDK ready
+      - name: Accept Android SDK licenses & ensure CMake/NDK ready
         run: |
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           if [ -n "$SDK_ROOT" ] && [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1" "ndk;27.2.12479018" >/dev/null || true
           fi
 
-      - name: Install dependencies, build web bundle & sync Capacitor Android
+      - name: Download & extract nodejs-mobile v18.20.4 (Android arm64-v8a & armeabi-v7a)
+        run: |
+          curl -fsSL -o /tmp/nodejs-mobile-android.zip \
+            "https://github.com/nodejs-mobile/nodejs-mobile/releases/download/v18.20.4/nodejs-mobile-v18.20.4-android.zip"
+          mkdir -p android/app/libnode android/app/src/main/jniLibs/arm64-v8a android/app/src/main/jniLibs/armeabi-v7a
+          unzip -q -o /tmp/nodejs-mobile-android.zip -d android/app/libnode
+          cp android/app/libnode/bin/arm64-v8a/libnode.so android/app/src/main/jniLibs/arm64-v8a/libnode.so
+          cp android/app/libnode/bin/armeabi-v7a/libnode.so android/app/src/main/jniLibs/armeabi-v7a/libnode.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libnode.so android/app/src/main/jniLibs/armeabi-v7a/libnode.so android/app/libnode/include/node/node.h
+
+      - name: Install dependencies, build web bundle, bundle local Node backend & sync Android
         run: |
           npm install --no-audit --no-fund --legacy-peer-deps || (sleep 5 && npm install --no-audit --no-fund --legacy-peer-deps)
           npm run build
+          node android/build-mobile-backend.mjs
           npx cap sync android
 
       - name: Build Android APK (Debug installable APK)

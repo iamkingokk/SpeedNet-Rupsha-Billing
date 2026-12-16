@@ -24,6 +24,7 @@ import {
   GITHUB_RELEASES_URL,
   getConfiguredServerBaseUrl,
   getDesktopBridge,
+  isAndroidLocalApp,
   isCapacitorNativeApp,
   isElectronDesktopApp,
   normalizeServerUrl,
@@ -48,6 +49,7 @@ export function PWAInstallButton({ variant = 'header' }: PWAInstallButtonProps) 
   } = usePWAInstall();
 
   const isDesktop = isElectronDesktopApp();
+  const isAndroidLocal = isAndroidLocalApp();
   const isNativeMobile = isCapacitorNativeApp();
   const desktopBridge = getDesktopBridge();
 
@@ -178,13 +180,25 @@ export function PWAInstallButton({ variant = 'header' }: PWAInstallButtonProps) 
           ? 'Installing...'
           : 'Install App';
 
-  // Keep Android APK in pure Mobile Mode: hide top-bar Server/Install button completely;
-  // only show a discreet WiFi/Connection link inside the More drawer (variant="menu").
+  // Keep Android APK in pure Mobile Mode: hide top-bar Server/Install button completely.
   if (isNativeMobile && variant !== 'menu') {
     return null;
   }
   if (!isNativeMobile && variant === 'menu') {
     return null;
+  }
+
+  // Inside the Embedded Node.js Android Local APK, show a clean read-only Mobile Local badge (no Server Switcher needed!)
+  if (isAndroidLocal && variant === 'menu') {
+    return (
+      <div className="mb-2 w-full inline-flex items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+        <span className="inline-flex items-center gap-1.5">
+          <Smartphone className="h-3.5 w-3.5" />
+          Mobile Local Engine
+        </span>
+        <span className="text-[10px] font-mono">0s Live</span>
+      </div>
+    );
   }
 
   return (

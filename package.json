@@ -12,7 +12,7 @@
     "lint": "tsc --noEmit",
     "desktop:prepare": "npm run build && npm --prefix desktop run prepare-bundle",
     "desktop:build": "npm run build && npm --prefix desktop run dist:win",
-    "android:sync": "npm run build && npx cap sync android"
+    "android:sync": "npm run build && node android/build-mobile-backend.mjs && npx cap sync android"
   },
   "dependencies": {
     "@capacitor/core": "^9.2.0",

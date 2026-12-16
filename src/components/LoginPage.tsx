@@ -17,7 +17,7 @@ import { useState } from 'react';
 import { api, setAuthToken } from '../api/client';
 import type { EmployeePublic } from '../types/portal';
 import { fromBengaliDigits, normalizeBdMobile } from '../utils/billing';
-import { isElectronDesktopApp } from '../utils/serverEndpoint';
+import { isAndroidLocalApp, isElectronDesktopApp } from '../utils/serverEndpoint';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface LoginPageProps {
@@ -37,7 +37,7 @@ export function LoginPage({
   onAuthSuccess,
   onOnlineDbConnected,
 }: LoginPageProps) {
-  const isDesktop = isElectronDesktopApp();
+  const isLocalRuntime = isElectronDesktopApp() || isAndroidLocalApp();
 
   // On fresh unclaimed installs, default to connecting an existing Online Google Sheet first
   const [setupMode, setSetupMode] = useState<'connect' | 'create'>('connect');
@@ -254,7 +254,7 @@ export function LoginPage({
                 </div>
               </div>
 
-              {isDesktop && (
+              {isLocalRuntime && (
                 <div>
                   <label
                     htmlFor="connect-neon-url"

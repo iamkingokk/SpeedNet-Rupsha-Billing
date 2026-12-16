@@ -32,6 +32,7 @@ function collectLanUrls(port: number): string[] {
 function listenWithFallback(
   server: http.Server,
   startPort: number,
+  bindHost = '0.0.0.0',
   maxAttempts = 16
 ): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -52,7 +53,7 @@ function listenWithFallback(
       };
       server.once('error', onError);
       server.once('listening', onListening);
-      server.listen(port, '0.0.0.0');
+      server.listen(port, bindHost);
     };
     tryListen(startPort);
   });
@@ -61,6 +62,7 @@ function listenWithFallback(
 export async function startDesktopBackend(options: {
   distDir: string;
   preferredPort?: number;
+  bindHost?: string;
 }): Promise<DesktopBackendHandle> {
   const app = createApiApp();
   const distDir = path.resolve(options.distDir);
@@ -100,7 +102,8 @@ export async function startDesktopBackend(options: {
   const httpServer = http.createServer(app);
   const activePort = await listenWithFallback(
     httpServer,
-    Number(options.preferredPort || process.env.PORT) || 3000
+    Number(options.preferredPort || process.env.PORT) || 3000,
+    options.bindHost || '0.0.0.0'
   );
   process.env.SPEEDNET_ACTIVE_PORT = String(activePort);
 

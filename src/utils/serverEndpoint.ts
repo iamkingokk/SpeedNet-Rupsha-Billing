@@ -37,8 +37,17 @@ export function isElectronDesktopApp(): boolean {
   return typeof window !== 'undefined' && Boolean(window.speednetDesktop?.isElectron);
 }
 
+export function isAndroidLocalApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname;
+  const hasPort = Boolean(window.location.port);
+  const isAndroidUa = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
+  return isAndroidUa && hasPort && (host === '127.0.0.1' || host === 'localhost');
+}
+
 export function isCapacitorNativeApp(): boolean {
   if (typeof window === 'undefined') return false;
+  if (isAndroidLocalApp()) return true;
   try {
     if (typeof window.Capacitor?.isNativePlatform === 'function') {
       return Boolean(window.Capacitor.isNativePlatform());
@@ -69,8 +78,8 @@ export function normalizeServerUrl(raw: string): string {
 
 export function getConfiguredServerBaseUrl(): string {
   if (typeof window === 'undefined') return '';
-  // Electron desktop app always talks to its built-in ultra-fast local Node server (same origin)
-  if (isElectronDesktopApp()) return '';
+  // Electron desktop app & Android embedded Node.js local app ALWAYS talk to their own local 127.0.0.1 server
+  if (isElectronDesktopApp() || isAndroidLocalApp()) return '';
   try {
     const saved = normalizeServerUrl(localStorage.getItem(SERVER_URL_STORAGE_KEY) || '');
     if (saved) return saved;

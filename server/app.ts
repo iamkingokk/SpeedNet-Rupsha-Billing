@@ -2666,7 +2666,14 @@ export function createApiApp(): express.Express {
       }
     }
     res.json({
-      runtime: process.env.SPEEDNET_DESKTOP_APP === '1' ? 'desktop' : IS_SERVERLESS ? 'serverless' : 'node',
+      runtime:
+        process.env.SPEEDNET_MOBILE_LOCAL === '1'
+          ? 'android-local'
+          : process.env.SPEEDNET_DESKTOP_APP === '1'
+            ? 'desktop'
+            : IS_SERVERLESS
+              ? 'serverless'
+              : 'node',
       port,
       lanUrls: Array.from(new Set(lanUrls)).slice(0, 4),
       sheetsConfigured: isSheetsDatabaseConfigured(db.appsScriptUrl),
