@@ -161,38 +161,72 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
   // Table search
   const [search, setSearch] = useState('');
 
+  const vaultStatusRef = useRef(vaultStatus);
+  vaultStatusRef.current = vaultStatus;
+
   const hydrateFromSnapshot = useCallback(
-    (data: MikrotikStatusSnapshot, syncFormFields = true) => {
-      setStatus(data);
-      onSessionsChange(data.sessions);
+    (data: MikrotikStatusSnapshot, syncFormFields = true, allowEmptyReset = false) => {
+      let resolved: MikrotikStatusSnapshot = data;
+      setStatus((prev) => {
+        // On multi-lambda Vercel serverless, never let an empty cold-container status downgrade a live connected state
+        if (
+          !allowEmptyReset &&
+          prev &&
+          !data.paused &&
+          !data.configured &&
+          data.sessions.length === 0 &&
+          (prev.configured || prev.sessions.length > 0 || vaultStatusRef.current.hasCredentials)
+        ) {
+          resolved = {
+            ...data,
+            configured: prev.configured || vaultStatusRef.current.hasCredentials,
+            apiUrl: data.apiUrl || prev.apiUrl,
+            username: data.username || prev.username,
+            routerName: data.routerName || prev.routerName,
+            mode: prev.mode || data.mode,
+            lastSyncAt: data.lastSyncAt || prev.lastSyncAt,
+            lastWebhookAt: data.lastWebhookAt || prev.lastWebhookAt,
+            lastPingMs: data.lastPingMs ?? prev.lastPingMs,
+            routerInfo: data.routerInfo || prev.routerInfo,
+            sessions: prev.sessions,
+          };
+          return resolved;
+        }
+        resolved = data;
+        return data;
+      });
+      if (allowEmptyReset || resolved.sessions.length > 0) {
+        onSessionsChange(resolved.sessions);
+      }
       if (syncFormFields) {
-        setMode(data.mode || 'hybrid');
-        setRouterName(data.routerName || 'SpeedNet Core MikroTik');
-        setApiUrl(data.apiUrl || '');
-        setApiPort(String(data.apiPort ?? (data.useSsl ? 8729 : 8728)));
-        setUseSsl(Boolean(data.useSsl));
-        setUsername(data.username || '');
-        setAutoSyncEnabled(data.autoSyncEnabled !== false);
-        setRealTimePushEnabled(data.realTimePushEnabled !== false);
-        setTriggerPppoeAlert(data.triggerPppoeAlert !== false);
-        setTriggerNetwatchAlert(data.triggerNetwatchAlert !== false);
-        setTriggerBandwidthTelemetry(data.triggerBandwidthTelemetry !== false);
-        setSyslogEnabled(Boolean(data.syslogEnabled));
-        setSyslogHost(data.syslogHost || '');
-        setSyslogPort(String(data.syslogPort ?? 514));
+        setMode(resolved.mode || 'hybrid');
+        setRouterName(resolved.routerName || 'SpeedNet Core MikroTik');
+        setApiUrl(resolved.apiUrl || '');
+        setApiPort(String(resolved.apiPort ?? (resolved.useSsl ? 8729 : 8728)));
+        setUseSsl(Boolean(resolved.useSsl));
+        setUsername(resolved.username || '');
+        setAutoSyncEnabled(resolved.autoSyncEnabled !== false);
+        setRealTimePushEnabled(resolved.realTimePushEnabled !== false);
+        setTriggerPppoeAlert(resolved.triggerPppoeAlert !== false);
+        setTriggerNetwatchAlert(resolved.triggerNetwatchAlert !== false);
+        setTriggerBandwidthTelemetry(resolved.triggerBandwidthTelemetry !== false);
+        setSyslogEnabled(Boolean(resolved.syslogEnabled));
+        setSyslogHost(resolved.syslogHost || '');
+        setSyslogPort(String(resolved.syslogPort ?? 514));
         setSyslogTopics(
-          data.syslogTopics && data.syslogTopics.length > 0
-            ? data.syslogTopics
+          resolved.syslogTopics && resolved.syslogTopics.length > 0
+            ? resolved.syslogTopics
             : ['info', 'error', 'warning', 'pppoe', 'critical']
         );
-        setPollingIntervalSec(data.pollingIntervalSec || 10);
+        setPollingIntervalSec(resolved.pollingIntervalSec || 10);
       }
-      if (data.routerInfo && data.lastPingMs !== null && data.lastPingMs !== undefined) {
+      if (resolved.routerInfo && resolved.lastPingMs !== null && resolved.lastPingMs !== undefined) {
         setLiveTestInfo({
-          ok: !data.lastError,
-          latencyMs: data.lastPingMs,
-          routerInfo: data.routerInfo,
-          testedAt: data.routerInfo.checkedAt || data.lastSyncAt || new Date().toISOString(),
+          ok: !resolved.lastError,
+          latencyMs: resolved.lastPingMs,
+          routerInfo: resolved.routerInfo,
+          testedAt:
+            resolved.routerInfo.checkedAt || resolved.lastSyncAt || new Date().toISOString(),
         });
       }
     },
@@ -255,10 +289,12 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
       const paused = Boolean(status?.paused);
       const isPullMode = status?.mode !== 'push';
       const autoOn = status?.autoSyncEnabled !== false;
+      const hasVault = vaultStatusRef.current.hasCredentials;
       const shouldPullDirectly =
         !paused &&
         autoOn &&
-        (Boolean(status?.isServerless) ||
+        (hasVault ||
+          Boolean(status?.isServerless) ||
           status?.persistedVia === 'device' ||
           !status?.lastSyncAt);
 
@@ -585,7 +621,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     setFeedback(null);
     try {
       const res = await api.clearMikrotikSessions();
-      hydrateFromSnapshot(res.snapshot, false);
+      hydrateFromSnapshot(res.snapshot, false, true);
       setFeedback({ type: 'ok', text: 'ক্যাশড MikroTik সেশন এবং লাইভ লগ ক্লিয়ার হয়েছে।' });
       onNetworkUpdated?.();
     } catch (err) {
@@ -603,8 +639,9 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
       await clearMikrotikVaultCredentials().catch(() => {});
       const nextVault = await getMikrotikVaultStatus().catch(() => vaultStatus);
       setVaultStatus(nextVault);
+      vaultStatusRef.current = nextVault;
       const res = await api.clearMikrotikConfig();
-      hydrateFromSnapshot(res.snapshot, true);
+      hydrateFromSnapshot(res.snapshot, true, true);
       setLiveTestInfo(null);
       setPassword('');
       setFeedback({
@@ -776,9 +813,16 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
   ).length;
 
   const isPaused = Boolean(status?.paused);
-  const isApiConnected = Boolean(
-    !isPaused && ((status?.configured && !status?.lastError) || (status?.sessions.length || 0) > 0)
+  const hasAnyMikrotikConfig = Boolean(
+    status?.configured ||
+      vaultStatus.hasCredentials ||
+      status?.lastSyncAt ||
+      (status?.sessions.length || 0) > 0
   );
+  const hasTransientSyncError = Boolean(
+    !isPaused && hasAnyMikrotikConfig && status?.lastError && (status?.sessions.length || 0) === 0
+  );
+  const isApiConnected = Boolean(!isPaused && hasAnyMikrotikConfig && !hasTransientSyncError);
   const isStreamListening = !isPaused && status?.streamStatus === 'listening';
   const activeRouterInfo = liveTestInfo?.routerInfo || status?.routerInfo || null;
   const activeLatencyMs = liveTestInfo?.latencyMs ?? status?.lastPingMs ?? null;
@@ -863,18 +907,22 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                   className={`text-xs font-bold ${
                     isPaused
                       ? 'text-amber-700 dark:text-amber-300'
-                      : isApiConnected
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-slate-600 dark:text-slate-300'
+                      : hasTransientSyncError
+                        ? 'text-rose-700 dark:text-rose-400'
+                        : isApiConnected
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-slate-600 dark:text-slate-300'
                   }`}
                 >
                   {isPaused
                     ? 'Turned Off (Disconnected)'
-                    : isApiConnected
-                      ? status?.isDemoPreview
-                        ? 'Connected (Sample Preview)'
-                        : 'Connected'
-                      : 'Not Configured'}
+                    : hasTransientSyncError
+                      ? 'Reconnecting (Sync Retrying...)'
+                      : isApiConnected
+                        ? status?.isDemoPreview
+                          ? 'Connected (Sample Preview)'
+                          : 'Connected'
+                        : 'Not Configured'}
                 </p>
               </div>
             </div>

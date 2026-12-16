@@ -117,6 +117,7 @@ import type {
   MikrotikConnectionMode,
   MikrotikLiveLogItem,
   MikrotikPollingIntervalSec,
+  MikrotikSession,
   MikrotikSyslogTopic,
   NavSection,
   NetworkDiagramConfig,
@@ -522,11 +523,10 @@ function getCurrentNetworkSummary() {
     if (summary.mikrotikLastPingMs === null && latestMikrotikTelemetry.lastPingMs !== undefined) {
       summary.mikrotikLastPingMs = latestMikrotikTelemetry.lastPingMs;
     }
-    if (
-      !summary.mikrotikConfigured &&
-      latestMikrotikTelemetry.lastSyncAt &&
-      (db.mikrotikSessions || []).length > 0
-    ) {
+    if (latestMikrotikTelemetry.paused !== undefined && !db.mikrotikConfig?.apiUrl) {
+      summary.mikrotikPaused = latestMikrotikTelemetry.paused;
+    }
+    if (!summary.mikrotikConfigured && latestMikrotikTelemetry.lastSyncAt) {
       summary.mikrotikConfigured = true;
       if (latestMikrotikTelemetry.routerName) {
         summary.mikrotikRouterName = latestMikrotikTelemetry.routerName;
@@ -537,10 +537,7 @@ function getCurrentNetworkSummary() {
       if (latestMikrotikTelemetry.pollingIntervalSec) {
         summary.mikrotikPollingSec = latestMikrotikTelemetry.pollingIntervalSec;
       }
-      if (latestMikrotikTelemetry.paused !== undefined) {
-        summary.mikrotikPaused = latestMikrotikTelemetry.paused;
-      }
-      if (latestMikrotikTelemetry.autoSyncEnabled !== undefined && !latestMikrotikTelemetry.paused) {
+      if (latestMikrotikTelemetry.autoSyncEnabled !== undefined && !summary.mikrotikPaused) {
         summary.mikrotikAutoSync = latestMikrotikTelemetry.autoSyncEnabled;
       }
     }
@@ -1382,6 +1379,32 @@ function buildNonSecretMikrotikTelemetry(): NeonMikrotikTelemetry {
   };
 }
 
+function compactSessionsForNeon(sessions: MikrotikSession[]): MikrotikSession[] {
+  if (!Array.isArray(sessions) || sessions.length === 0) return [];
+  // Keep every portal customer's matched session first (fast ~15KB payload even on 1000+ router accounts)
+  const portalMatched: MikrotikSession[] = [];
+  const otherOnline: MikrotikSession[] = [];
+  const seen = new Set<string>();
+  for (const s of sessions) {
+    const key = String(s.username || '').trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const matched = findMatchingCustomerForSession(s, db.customers);
+    if (matched) {
+      portalMatched.push(s);
+    } else if (otherOnline.length < 60 && s.online) {
+      otherOnline.push({
+        id: s.id,
+        username: s.username,
+        online: s.online,
+        ipAddress: s.ipAddress,
+        uptime: s.uptime,
+      });
+    }
+  }
+  return portalMatched.length > 0 ? [...portalMatched, ...otherOnline] : sessions.slice(0, 200);
+}
+
 function getCurrentMikrotikSnapshot() {
   const syslogState = mikrotikSyslogManager.getStatus();
   const snap = buildMikrotikPublicSnapshot(
@@ -1412,12 +1435,18 @@ function getCurrentMikrotikSnapshot() {
     if (!snap.routerInfo && latestMikrotikTelemetry.routerInfo) {
       snap.routerInfo = latestMikrotikTelemetry.routerInfo;
     }
-    if (!snap.configured && latestMikrotikTelemetry.lastSyncAt && snap.sessions.length > 0) {
+    if (latestMikrotikTelemetry.paused !== undefined && !db.mikrotikConfig?.apiUrl) {
+      snap.paused = latestMikrotikTelemetry.paused;
+    }
+    if (!snap.configured && latestMikrotikTelemetry.lastSyncAt) {
       snap.configured = true;
       if (latestMikrotikTelemetry.routerName) snap.routerName = latestMikrotikTelemetry.routerName;
       if (latestMikrotikTelemetry.mode) snap.mode = latestMikrotikTelemetry.mode;
       if (latestMikrotikTelemetry.pollingIntervalSec) {
         snap.pollingIntervalSec = latestMikrotikTelemetry.pollingIntervalSec;
+      }
+      if (latestMikrotikTelemetry.autoSyncEnabled !== undefined) {
+        snap.autoSyncEnabled = latestMikrotikTelemetry.autoSyncEnabled;
       }
     }
   }
@@ -2230,7 +2259,7 @@ export async function runScheduledNetworkSync(force = false): Promise<{
     }
     if (mikrotikSynced) {
       latestMikrotikTelemetry = buildNonSecretMikrotikTelemetry();
-      await persistNeonKvSafe('mikrotik_sessions', db.mikrotikSessions || []);
+      await persistNeonKvSafe('mikrotik_sessions', compactSessionsForNeon(db.mikrotikSessions || []));
       await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
       broadcastNetworkLiveUpdate('scheduled-poll');
     }
@@ -2772,11 +2801,12 @@ export function createApiApp(): express.Express {
     res.json({ employee: toPublicEmployee(req.employee!) });
   });
 
-  // Main portal snapshot (filtered by employee permissions; pulls live Google Sheets on refresh or cold empty start)
+  // Main portal snapshot (filtered by employee permissions; pulls live Google Sheets & Neon on refresh or cold start)
   app.get('/api/portal-data', requireAuth, async (req: AuthedRequest, res) => {
     if (
-      isSheetsDatabaseConfigured(db.appsScriptUrl) &&
-      (req.query.refresh === '1' || (!hasHydratedFromSheets && db.customers.length === 0))
+      (isSheetsDatabaseConfigured(db.appsScriptUrl) &&
+        (req.query.refresh === '1' || (!hasHydratedFromSheets && db.customers.length === 0))) ||
+      (IS_SERVERLESS && isNeonPostgresConfigured())
     ) {
       await ensureHydrated({
         force: req.query.refresh === '1',
@@ -2844,7 +2874,7 @@ export function createApiApp(): express.Express {
   });
 
   // Real-Time 0s Server-Sent Events stream for MikroTik live status & outages
-  app.get('/api/network/stream', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/network/stream', requireAuth, async (req: AuthedRequest, res) => {
     const emp = req.employee!;
     const canSeeTelemetry =
       emp.permissions.dashboard ||
@@ -2855,6 +2885,10 @@ export function createApiApp(): express.Express {
     if (!canSeeTelemetry) {
       res.status(403).json({ error: 'Permission denied for live network stream.' });
       return;
+    }
+
+    if (IS_SERVERLESS && isNeonPostgresConfigured() && !latestMikrotikTelemetry) {
+      await ensureHydrated({ pushIfEmpty: false }).catch(() => false);
     }
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -5598,7 +5632,7 @@ export function createApiApp(): express.Express {
             }
             syncCustomerStatusesFromMikrotik(db.customers, nextSessions, getLocalISODate());
             latestMikrotikTelemetry = buildNonSecretMikrotikTelemetry();
-            await persistNeonKvSafe('mikrotik_sessions', nextSessions);
+            await persistNeonKvSafe('mikrotik_sessions', compactSessionsForNeon(nextSessions));
             await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
             initialSyncCount = nextSessions.length;
           } else {
@@ -5954,7 +5988,7 @@ export function createApiApp(): express.Express {
       message: `Synced ${nextSessions.length} PPPoE sessions${result.latencyMs !== undefined ? ` (${result.latencyMs}ms)` : ''}.`,
     });
     await persistDatabase(db);
-    await persistNeonKvSafe('mikrotik_sessions', nextSessions);
+    await persistNeonKvSafe('mikrotik_sessions', compactSessionsForNeon(nextSessions));
     await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
     broadcastNetworkLiveUpdate('manual-sync');
 
@@ -6287,7 +6321,7 @@ export function createApiApp(): express.Express {
         saveDatabase(db);
       }
       latestMikrotikTelemetry = buildNonSecretMikrotikTelemetry();
-      await persistNeonKvSafe('mikrotik_sessions', db.mikrotikSessions || []);
+      await persistNeonKvSafe('mikrotik_sessions', compactSessionsForNeon(db.mikrotikSessions || []));
       await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
       broadcastNetworkLiveUpdate('webhook-pppoe');
 

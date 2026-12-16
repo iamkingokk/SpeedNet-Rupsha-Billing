@@ -1343,15 +1343,36 @@ export default function App() {
             const nextSessions = Array.isArray(snap.mikrotikSessions)
               ? snap.mikrotikSessions
               : [];
-            setMikrotikSessions(nextSessions);
-            if (snap.networkSummary) {
-              setNetworkSummary(snap.networkSummary);
+            const isEmptyColdInit =
+              snap.reason === 'init' &&
+              nextSessions.length === 0 &&
+              !snap.networkSummary?.mikrotikConfigured &&
+              !snap.networkSummary?.mikrotikPaused;
+            if (!isEmptyColdInit) {
+              setMikrotikSessions((prev) =>
+                nextSessions.length === 0 && snap.reason === 'init' && prev.length > 0
+                  ? prev
+                  : nextSessions
+              );
+              if (snap.networkSummary) {
+                setNetworkSummary((prev) => {
+                  if (
+                    snap.reason === 'init' &&
+                    prev?.mikrotikConfigured &&
+                    !snap.networkSummary?.mikrotikConfigured &&
+                    !snap.networkSummary?.mikrotikPaused
+                  ) {
+                    return prev;
+                  }
+                  return snap.networkSummary;
+                });
+              }
+              processNetworkTelemetryUpdate({
+                nextSessions,
+                nextCustomers: latestCustomersRef.current,
+                serverEvents: snap.networkEvents || [],
+              });
             }
-            processNetworkTelemetryUpdate({
-              nextSessions,
-              nextCustomers: latestCustomersRef.current,
-              serverEvents: snap.networkEvents || [],
-            });
           },
           onError: () => {
             if (!cancelled) setLiveStreamConnected(false);
