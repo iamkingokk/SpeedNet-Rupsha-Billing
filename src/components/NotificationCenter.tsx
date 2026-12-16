@@ -7,13 +7,19 @@ import {
   CheckCheck,
   ChevronDown,
   ChevronUp,
+  Clock,
   Edit3,
   Megaphone,
   MessageSquare,
+  Monitor,
   Network,
   Radio,
+  Search,
   Send,
+  ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Trash2,
   Users,
   Volume2,
@@ -32,21 +38,35 @@ import type {
   BroadcastPriority,
   BroadcastTargetMode,
   Customer,
+  DiscordNetworkWebhookPublicStatus,
   EmployeePublic,
+  EmployeeRole,
   LinkDownAlertScope,
   MikrotikSession,
+  NotificationChannelPrefs,
   NotificationMessageTemplates,
+  PonGroup,
+  PonTjBox,
   PushDevicePublic,
-  VsolOnuRecord,
+  TimeOfDayPeriodConfig,
 } from '../types/portal';
 import {
   buildActiveNetworkAlertsList,
   clampOfflineNotifyDelaySec,
   DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+  DEFAULT_ROLE_NOTIFICATION_RULES,
+  DEFAULT_TIME_OF_DAY_PERIODS,
   formatNetworkNotificationEvent,
   formatOfflineDelayLabel,
+  formatTimePeriodRangeDisplay,
   isCustomerNotificationEnabled,
+  MANAGED_NOTIFICATION_ROLES,
+  normalizeEmployeeNotificationRules,
   normalizeNotificationMessageTemplates,
+  normalizeRoleNotificationRules,
+  normalizeTimeOfDayPeriods,
+  resolveCustomerFiberCoreDetails,
+  resolveEmployeeNotificationChannels,
   type NetworkNotificationEvent,
   type NetworkNotificationPrefs,
 } from '../utils/networkNotifications';
@@ -73,9 +93,10 @@ interface NotificationCenterProps {
   onMarkAllRead: () => void;
   onClearEvents: () => void;
   onAddLocalEvent: (event: NetworkNotificationEvent) => void;
-  oltOnus?: VsolOnuRecord[];
   mikrotikSessions?: MikrotikSession[];
   customers: Customer[];
+  tjBoxes?: PonTjBox[];
+  pons?: PonGroup[];
   onToggleCustomerLinkDownAlert?: (
     customerId: string,
     payload: boolean | { enabled?: boolean; muted?: boolean }
@@ -98,6 +119,9 @@ interface NotificationCenterProps {
   onDeleteBroadcast: (broadcastId: string) => Promise<void>;
   onOpenMikrotik?: () => void;
   onOpenDiagram?: () => void;
+  onOpenFullPage?: () => void;
+  /** Render as HeaderBar Bell + slide-over drawer ('drawer') or inline full-page module ('page') */
+  mode?: 'drawer' | 'page';
   /** Optional external open/close control (e.g. from MobileBottomNav Alerts button) */
   externalOpen?: boolean;
   onExternalOpenChange?: (open: boolean) => void;
@@ -195,13 +219,97 @@ const MESSAGE_TEMPLATE_PREVIEW_EVENT: NetworkNotificationEvent = {
   area: 'Rupsha East',
   customerId: 'sample-customer',
   pppoeUsername: 'rahim15000@sp',
-  ponPort: 'EPON0/1',
+  ponPort: 'PON-1',
   tjLabel: 'TJ-02',
+  tjCoreColor: 'Blue',
   outageStartedAt: '2026-12-14T16:30:00.000Z',
   downTime: '45m 10s',
   statusLabel: 'PPPoE Offline',
   timestamp: '2026-12-14T17:15:10.000Z',
 };
+
+const TEMPLATE_PLACEHOLDER_CHIPS: Array<{ token: string; hint: string }> = [
+  { token: '{customerName}', hint: 'Name' },
+  { token: '{pppoeUsername}', hint: 'PPPoE' },
+  { token: '{tj}', hint: 'TJ Box' },
+  { token: '{core}', hint: 'Core Color' },
+  { token: '{tjCoreColor}', hint: 'TJ Core' },
+  { token: '{coreColor}', hint: 'Drop Core' },
+  { token: '{splitterPort}', hint: 'Port' },
+  { token: '{ponPort}', hint: 'PON' },
+  { token: '{area}', hint: 'Area' },
+  { token: '{downTimeBn}', hint: 'সময় (বাংলা)' },
+  { token: '{downTime}', hint: 'Duration' },
+  { token: '{downSince}', hint: 'Off Since' },
+  { token: '{timePeriod}', hint: 'সকাল/রাত' },
+  { token: '{status}', hint: 'Status' },
+];
+
+function ToggleSwitch({
+  checked,
+  onChange,
+  disabled = false,
+  tone = 'emerald',
+  ariaLabel,
+  size = 'md',
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  disabled?: boolean;
+  tone?: 'emerald' | 'indigo' | 'amber' | 'rose' | 'sky' | 'teal';
+  ariaLabel: string;
+  size?: 'sm' | 'md';
+}) {
+  const activeBg =
+    tone === 'indigo'
+      ? 'bg-indigo-600'
+      : tone === 'amber'
+        ? 'bg-amber-500'
+        : tone === 'rose'
+          ? 'bg-rose-600'
+          : tone === 'sky'
+            ? 'bg-sky-600'
+            : tone === 'teal'
+              ? 'bg-teal-600'
+              : 'bg-emerald-600';
+  const trackCls = size === 'sm' ? 'h-5 w-9' : 'h-6 w-11';
+  const knobCls = size === 'sm' ? 'h-3.5 w-3.5' : 'h-4.5 w-4.5';
+  const shiftCls =
+    size === 'sm'
+      ? checked
+        ? 'translate-x-[18px]'
+        : 'translate-x-[3px]'
+      : checked
+        ? 'translate-x-[22px]'
+        : 'translate-x-[3px]';
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex ${trackCls} shrink-0 items-center rounded-full transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed touch-manipulation ${
+        checked ? activeBg : 'bg-slate-300 dark:bg-slate-700'
+      }`}
+    >
+      <span
+        className={`inline-block ${knobCls} transform rounded-full bg-white shadow-sm transition-transform duration-200 ${shiftCls}`}
+      />
+    </button>
+  );
+}
+
+function getInitials(name: string): string {
+  const parts = String(name || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length === 0) return '?';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
 
 function splitDelaySeconds(seconds: number): { hours: string; minutes: string } {
   const safeSeconds = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
@@ -281,9 +389,10 @@ export function NotificationCenter({
   onMarkAllRead,
   onClearEvents,
   onAddLocalEvent,
-  oltOnus = [],
   mikrotikSessions = [],
   customers,
+  tjBoxes = [],
+  pons = [],
   onToggleCustomerLinkDownAlert,
   broadcasts,
   pushDevices,
@@ -295,25 +404,46 @@ export function NotificationCenter({
   onDeleteBroadcast,
   onOpenMikrotik,
   onOpenDiagram,
+  onOpenFullPage,
+  mode = 'drawer',
   externalOpen,
   onExternalOpenChange,
   focusTemplates = false,
 }: NotificationCenterProps) {
   const isAdmin = employee.role === 'Admin';
+  const isPage = mode === 'page';
+  const formId = isPage ? 'admin-broadcast-form-page' : 'admin-broadcast-form-drawer';
+  const idPrefix = isPage ? 'notif-page' : 'notif-drawer';
   const [internalOpen, setInternalOpen] = useState(false);
   const open = externalOpen !== undefined ? externalOpen : internalOpen;
+  const isPanelActive = isPage || open;
   const setOpen = (next: boolean) => {
     setInternalOpen(next);
     onExternalOpenChange?.(next);
   };
 
-  const [activeTab, setActiveTab] = useState<'broadcast' | 'events' | 'active' | 'templates'>(
-    isAdmin ? 'broadcast' : 'events'
-  );
+  const [activeTab, setActiveTab] = useState<
+    'broadcast' | 'rules' | 'devices' | 'events' | 'active' | 'templates'
+  >(isAdmin ? 'broadcast' : 'events');
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'manual' | 'auto'>('all');
+  const [staffRuleSearch, setStaffRuleSearch] = useState('');
+  const [staffRoleFilter, setStaffRoleFilter] = useState<'all' | EmployeeRole>('all');
+  const [deviceSearch, setDeviceSearch] = useState('');
+  const [deviceStatusFilter, setDeviceStatusFilter] = useState<'all' | 'active' | 'paused'>('all');
+  const [feedSearch, setFeedSearch] = useState('');
+  const [activeTemplateKey, setActiveTemplateKey] =
+    useState<keyof NotificationMessageTemplates>('connection_down');
   const [messageTemplatesDraft, setMessageTemplatesDraft] =
     useState<NotificationMessageTemplates>(() =>
       normalizeNotificationMessageTemplates(autoPushConfig.messageTemplates)
     );
+  const [timePeriodsDraft, setTimePeriodsDraft] = useState<TimeOfDayPeriodConfig[]>(() =>
+    normalizeTimeOfDayPeriods(autoPushConfig.timePeriods)
+  );
+  const [discordNetStatus, setDiscordNetStatus] =
+    useState<DiscordNetworkWebhookPublicStatus | null>(null);
+  const [discordNetUrlDraft, setDiscordNetUrlDraft] = useState('');
+  const [discordNetBusy, setDiscordNetBusy] = useState<string | null>(null);
   const [employeeRoutingEnabledDraft, setEmployeeRoutingEnabledDraft] = useState(
     Boolean(autoPushConfig.employeeRoutingEnabled)
   );
@@ -345,7 +475,21 @@ export function NotificationCenter({
   );
   const [smsCustSearch, setSmsCustSearch] = useState('');
   const [togglingSmsCustId, setTogglingSmsCustId] = useState<string | null>(null);
+  const [togglingDeviceId, setTogglingDeviceId] = useState<string | null>(null);
   const [testingLinkDown, setTestingLinkDown] = useState(false);
+
+  const resolvedRoleRules = useMemo(
+    () => normalizeRoleNotificationRules(autoPushConfig.roleNotificationRules),
+    [autoPushConfig.roleNotificationRules]
+  );
+  const resolvedEmployeeRules = useMemo(
+    () => normalizeEmployeeNotificationRules(autoPushConfig.employeeNotificationRules),
+    [autoPushConfig.employeeNotificationRules]
+  );
+  const activeDevicesCount = useMemo(
+    () => pushDevices.filter((d) => d.enabled !== false).length,
+    [pushDevices]
+  );
 
   useEffect(() => {
     setSmsGatewayDraft(autoPushConfig.smsGatewayUrl || '');
@@ -357,6 +501,18 @@ export function NotificationCenter({
       normalizeNotificationMessageTemplates(autoPushConfig.messageTemplates)
     );
   }, [autoPushConfig.messageTemplates]);
+
+  useEffect(() => {
+    setTimePeriodsDraft(normalizeTimeOfDayPeriods(autoPushConfig.timePeriods));
+  }, [autoPushConfig.timePeriods]);
+
+  useEffect(() => {
+    if (!isPanelActive || !isAdmin) return;
+    void api
+      .getDiscordNetworkStatus()
+      .then((res) => setDiscordNetStatus(res))
+      .catch(() => {});
+  }, [isAdmin, isPanelActive]);
 
   useEffect(() => {
     setEmployeeRoutingEnabledDraft(Boolean(autoPushConfig.employeeRoutingEnabled));
@@ -378,10 +534,10 @@ export function NotificationCenter({
   ]);
 
   useEffect(() => {
-    if (open && focusTemplates && isAdmin) {
+    if (isPanelActive && focusTemplates && isAdmin) {
       setActiveTab('templates');
     }
-  }, [focusTemplates, isAdmin, open]);
+  }, [focusTemplates, isAdmin, isPanelActive]);
 
   // Admin broadcast composer state
   const [bcTitle, setBcTitle] = useState('');
@@ -397,31 +553,38 @@ export function NotificationCenter({
     kind: 'success' | 'error';
     text: string;
   } | null>(null);
-  const [showDevicesList, setShowDevicesList] = useState(false);
-  const [showAutoSettings, setShowAutoSettings] = useState(false);
+  const [showDevicesList, setShowDevicesList] = useState(isPage);
+  const [showAutoSettings, setShowAutoSettings] = useState(isPage);
 
-  const support = useMemo(() => getOsNotificationSupport(), [permission, open]);
-  const webPushAvailable = useMemo(() => isWebPushSupported(), [open]);
+  const support = useMemo(() => getOsNotificationSupport(), [permission, isPanelActive]);
+  const webPushAvailable = useMemo(() => isWebPushSupported(), [isPanelActive]);
 
   const activeAlerts = useMemo(
     () =>
       buildActiveNetworkAlertsList({
-        oltOnus,
         mikrotikSessions,
         customers,
+        tjBoxes,
+        pons,
         highLossThresholdDbm: prefs.highLossThresholdDbm,
         includeWeakDb: prefs.includeWeakDb,
       }),
-    [customers, mikrotikSessions, oltOnus, prefs.highLossThresholdDbm, prefs.includeWeakDb]
+    [customers, mikrotikSessions, pons, prefs.highLossThresholdDbm, prefs.includeWeakDb, tjBoxes]
   );
 
   const sortedCustomerChoices = useMemo(() => {
-    if (!open || !isAdmin || activeTab !== 'broadcast') return [];
+    if (!isPanelActive || !isAdmin || activeTab !== 'broadcast') return [];
     return [...customers].sort((a, b) => a.name.localeCompare(b.name)).slice(0, 200);
-  }, [activeTab, customers, isAdmin, open]);
+  }, [activeTab, customers, isAdmin, isPanelActive]);
 
   const specificAlertCustomers = useMemo(() => {
-    if (!open || !isAdmin || !showAutoSettings) return [];
+    if (
+      !isPanelActive ||
+      !isAdmin ||
+      (!showAutoSettings && activeTab !== 'rules' && activeTab !== 'devices')
+    ) {
+      return [];
+    }
     const q = smsCustSearch.trim().toLowerCase();
     const scope = autoPushConfig.linkDownScope || 'all';
     const list = customers.filter((c) => {
@@ -440,13 +603,21 @@ export function NotificationCenter({
           Number(isCustomerNotificationEnabled(scope, a))
       )
       .slice(0, 60);
-  }, [autoPushConfig.linkDownScope, customers, isAdmin, open, showAutoSettings, smsCustSearch]);
+  }, [
+    activeTab,
+    autoPushConfig.linkDownScope,
+    customers,
+    isAdmin,
+    isPanelActive,
+    showAutoSettings,
+    smsCustSearch,
+  ]);
 
   const smsAlertEnabledCount = useMemo(() => {
-    if (!open || !isAdmin || !showAutoSettings) return 0;
+    if (!isPanelActive || !isAdmin) return 0;
     const scope = autoPushConfig.linkDownScope || 'all';
     return customers.filter((c) => isCustomerNotificationEnabled(scope, c)).length;
-  }, [autoPushConfig.linkDownScope, customers, isAdmin, open, showAutoSettings]);
+  }, [autoPushConfig.linkDownScope, customers, isAdmin, isPanelActive]);
 
   const isOsActive = prefs.enabled && permission === 'granted';
 
@@ -647,12 +818,52 @@ export function NotificationCenter({
     try {
       await onUpdateAutoPushConfig({
         messageTemplates: normalizeNotificationMessageTemplates(messageTemplatesDraft),
+        timePeriods: normalizeTimeOfDayPeriods(timePeriodsDraft),
       });
-      setStatusMsg('✅ অটো Link-Down / Online message template সেভ হয়েছে।');
+      setStatusMsg('✅ অটো message template এবং সকাল/দুপুর/সন্ধ্যা/রাত/মধ্যরাত সময় সেভ হয়েছে।');
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Message template সেভ করা যায়নি।');
     } finally {
       setAutoPushSaving(false);
+    }
+  }
+
+  async function handleSaveDiscordNetworkWebhook(patch?: {
+    enabled?: boolean;
+    notifyOffline?: boolean;
+    notifyOnline?: boolean;
+    notifyStillOffline?: boolean;
+  }) {
+    setStatusMsg(null);
+    setDiscordNetBusy('save');
+    try {
+      const res = await api.saveDiscordNetworkConfig({
+        webhookUrl: discordNetUrlDraft.trim() || undefined,
+        enabled: patch?.enabled ?? discordNetStatus?.enabled ?? true,
+        notifyOffline: patch?.notifyOffline ?? discordNetStatus?.notifyOffline ?? true,
+        notifyOnline: patch?.notifyOnline ?? discordNetStatus?.notifyOnline ?? true,
+        notifyStillOffline: patch?.notifyStillOffline ?? discordNetStatus?.notifyStillOffline ?? true,
+      });
+      setDiscordNetStatus(res.networkChannel);
+      setDiscordNetUrlDraft('');
+      setStatusMsg(`✅ ${res.message}`);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Discord Webhook সেভ ব্যর্থ।');
+    } finally {
+      setDiscordNetBusy(null);
+    }
+  }
+
+  async function handleTestDiscordNetwork(kind: 'offline' | 'still_offline' | 'online') {
+    setStatusMsg(null);
+    setDiscordNetBusy(`test-${kind}`);
+    try {
+      const res = await api.testDiscordNetworkWebhook(kind);
+      setStatusMsg(`✅ ${res.message}`);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Discord টেস্ট ব্যর্থ।');
+    } finally {
+      setDiscordNetBusy(null);
     }
   }
 
@@ -736,7 +947,19 @@ export function NotificationCenter({
 
     if (picked && tpl.networkKind) {
       const idStr = picked.pppoeUsername || picked.custId;
-      const locStr = [picked.area, picked.tjNumber].filter(Boolean).join(' · ');
+      const fiber = resolveCustomerFiberCoreDetails(picked, tjBoxes, pons);
+      const locStr = [fiber.ponPort, fiber.tjLabel || picked.tjNumber, picked.area]
+        .filter(Boolean)
+        .join(' · ');
+      const coreStr = [
+        fiber.tjCoreColor ? `TJ Core: ${fiber.tjCoreColor}` : null,
+        fiber.fiberCoreColor
+          ? `Drop: ${fiber.fiberCoreColor}${fiber.splitterPort ? ` (P${fiber.splitterPort})` : ''}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      const corePart = coreStr ? ` · ${coreStr}` : '';
       const dbmPart =
         picked.manualPowerDbm !== undefined &&
         picked.manualPowerDbm !== null &&
@@ -747,7 +970,7 @@ export function NotificationCenter({
       if (tpl.networkKind === 'down') {
         setBcTitle(`Connection Down — ${picked.name}`);
         setBcBody(
-          `${picked.name} (${idStr})${locStr ? ` · ${locStr}` : ''}${dbmPart} · লাইন ডাউন / অফলাইন হয়েছে। দ্রুত চেক করুন।`
+          `${picked.name} (${idStr})${locStr ? ` · ${locStr}` : ''}${corePart}${dbmPart} · লাইন ডাউন / অফলাইন হয়েছে। দ্রুত চেক করুন।`
         );
         setBcPriority('urgent');
         return;
@@ -755,7 +978,7 @@ export function NotificationCenter({
       if (tpl.networkKind === 'online') {
         setBcTitle(`Back Online — ${picked.name}`);
         setBcBody(
-          `${picked.name} (${idStr})${locStr ? ` · ${locStr}` : ''}${dbmPart} · কানেকশন আবার অনলাইন হয়েছে।`
+          `${picked.name} (${idStr})${locStr ? ` · ${locStr}` : ''}${corePart}${dbmPart} · কানেকশন আবার অনলাইন হয়েছে।`
         );
         setBcPriority('info');
         return;
@@ -763,7 +986,7 @@ export function NotificationCenter({
       if (tpl.networkKind === 'db') {
         setBcTitle(`Fiber Check — ${picked.name}`);
         setBcBody(
-          `${picked.name} (${idStr})${locStr ? ` · ${locStr}` : ''}${dbmPart} · ফাইবার ও TJ চেক করুন।`
+          `${picked.name} (${idStr})${locStr ? ` · ${locStr}` : ''}${corePart}${dbmPart} · ফাইবার ও TJ চেক করুন।`
         );
         setBcPriority('warning');
         return;
@@ -944,6 +1167,25 @@ export function NotificationCenter({
     }
   }
 
+  async function handleToggleDeviceEnabled(dev: PushDevicePublic) {
+    setTogglingDeviceId(dev.id);
+    setStatusMsg(null);
+    try {
+      const nextEnabled = dev.enabled === false;
+      const res = await api.togglePushDevice(dev.id, nextEnabled);
+      onPushDevicesChanged(res.devices, res.registeredDevicesCount);
+      setStatusMsg(
+        nextEnabled
+          ? `✅ ${dev.employeeName} (${dev.deviceLabel})-এর নোটিফিকেশন পুনরায় ON করা হয়েছে।`
+          : `⏸️ ${dev.employeeName} (${dev.deviceLabel})-এর নোটিফিকেশন সাময়িকভাবে OFF করা হয়েছে (যেকোনো সময় আবার ON করা যাবে)।`
+      );
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'ডিভাইস নোটিফিকেশন পরিবর্তন করা যায়নি।');
+    } finally {
+      setTogglingDeviceId(null);
+    }
+  }
+
   async function handleRemoveDevice(deviceId: string) {
     try {
       const res = await api.removePushDevice(deviceId);
@@ -951,6 +1193,96 @@ export function NotificationCenter({
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'ডিভাইস রিমুভ করা যায়নি।');
     }
+  }
+
+  function handleToggleRoleChannel(
+    role: EmployeeRole,
+    channel: keyof NotificationChannelPrefs
+  ) {
+    const current = resolvedRoleRules[role] || DEFAULT_ROLE_NOTIFICATION_RULES[role];
+    const nextRoleRules: Record<EmployeeRole, NotificationChannelPrefs> = {
+      ...resolvedRoleRules,
+      [role]: {
+        ...current,
+        [channel]: !current[channel],
+      },
+    };
+    handleToggleAutoPushPatch({ roleNotificationRules: nextRoleRules });
+  }
+
+  function handleApplyRolePreset(preset: 'recommended' | 'all_on') {
+    if (preset === 'all_on') {
+      handleToggleAutoPushPatch({
+        roleNotificationRules: DEFAULT_ROLE_NOTIFICATION_RULES,
+      });
+      setStatusMsg('✅ সব রোলের সব নোটিফিকেশন চালু করা হয়েছে।');
+      return;
+    }
+    const nextRoleRules: Record<EmployeeRole, NotificationChannelPrefs> = {
+      Admin: {
+        offlineAlert: true,
+        stillOfflineReminder: true,
+        onlineAlert: true,
+        adminNotice: true,
+      },
+      Support: {
+        offlineAlert: true,
+        stillOfflineReminder: true,
+        onlineAlert: true,
+        adminNotice: false,
+      },
+      Accounts: {
+        offlineAlert: false,
+        stillOfflineReminder: false,
+        onlineAlert: false,
+        adminNotice: true,
+      },
+      Collector: {
+        offlineAlert: false,
+        stillOfflineReminder: false,
+        onlineAlert: false,
+        adminNotice: true,
+      },
+      Custom: {
+        offlineAlert: false,
+        stillOfflineReminder: false,
+        onlineAlert: false,
+        adminNotice: true,
+      },
+    };
+    handleToggleAutoPushPatch({ roleNotificationRules: nextRoleRules });
+    setStatusMsg('✅ Recommended Preset সেট হয়েছে (Technician: Fiber Alerts · Accounts/Collector: Notice Only)।');
+  }
+
+  function handleToggleEmployeeCustomMode(emp: EmployeePublic, enableCustom: boolean) {
+    const nextMap = { ...resolvedEmployeeRules };
+    if (enableCustom) {
+      nextMap[emp.id] = resolveEmployeeNotificationChannels(emp, {
+        roleNotificationRules: resolvedRoleRules,
+        employeeNotificationRules: resolvedEmployeeRules,
+      });
+    } else {
+      delete nextMap[emp.id];
+    }
+    handleToggleAutoPushPatch({ employeeNotificationRules: nextMap });
+  }
+
+  function handleToggleEmployeeChannel(
+    emp: EmployeePublic,
+    channel: keyof NotificationChannelPrefs
+  ) {
+    const current = resolveEmployeeNotificationChannels(emp, {
+      roleNotificationRules: resolvedRoleRules,
+      employeeNotificationRules: resolvedEmployeeRules,
+    });
+    const nextMap: Record<string, NotificationChannelPrefs> = {
+      ...resolvedEmployeeRules,
+      [emp.id]: {
+        ...current,
+        [channel]: !current[channel],
+      },
+    };
+    handleToggleAutoPushPatch({ employeeNotificationRules: nextMap });
   }
 
   async function handleSendTestNotification() {
@@ -1009,6 +1341,2490 @@ export function NotificationCenter({
       sent
         ? `টেস্ট নোটিফিকেশন পাঠানো হয়েছে (${sample.title}) — আপনার Windows/Mobile নোটিফিকেশন চেক করুন!`
         : 'নোটিফিকেশন ডেলিভার করা যায়নি — ব্রাউজার/Windows Do Not Disturb (Focus Assist) চেক করুন।'
+    );
+  }
+
+  const adminNoticeEnabled = isAdmin
+    ? autoPushConfig.notifyAdminNotice !== false && prefs.notifyAdminNotice !== false
+    : prefs.notifyAdminNotice !== false;
+
+  function handleToggleAdminNotice(nextOn: boolean) {
+    onUpdatePrefs({ ...prefs, notifyAdminNotice: nextOn });
+    if (isAdmin) {
+      handleToggleAutoPushPatch({ notifyAdminNotice: nextOn });
+    }
+  }
+
+  const filteredBroadcasts = useMemo(() => {
+    if (!isPage || !isAdmin || historyFilter === 'all') return broadcasts;
+    if (historyFilter === 'manual') {
+      return broadcasts.filter((b) => b.sentById !== 'system-auto');
+    }
+    return broadcasts.filter((b) => b.sentById === 'system-auto');
+  }, [broadcasts, historyFilter, isAdmin, isPage]);
+
+  const broadcastComposerForm = isAdmin ? (
+    <form
+      id={formId}
+      onSubmit={(e) => void handleSendBroadcast(e)}
+      className={
+        isPage
+          ? 'space-y-4'
+          : 'rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/75 dark:bg-slate-800/40 p-3.5 sm:p-4 space-y-3'
+      }
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200/70 dark:border-slate-800">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-500/15 to-teal-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20">
+            <Megaphone className="h-4 w-4" />
+          </span>
+          <div className="min-w-0">
+            <p className="text-sm font-extrabold text-slate-900 dark:text-white leading-tight">
+              Custom Message &amp; Admin Notice
+            </p>
+            {isPage && (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                সবাইকে, নির্দিষ্ট রোল বা একজন স্টাফকে সরাসরি ফোনে পুশ পাঠান
+              </p>
+            )}
+          </div>
+        </div>
+        <div className="inline-flex items-center gap-2 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white/80 dark:bg-slate-900/75 px-2.5 py-1.5 shrink-0">
+          <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+            Notice
+          </span>
+          <ToggleSwitch
+            size="sm"
+            tone="emerald"
+            checked={adminNoticeEnabled}
+            onChange={handleToggleAdminNotice}
+            ariaLabel="Toggle Admin Notice"
+          />
+        </div>
+      </div>
+
+      {!adminNoticeEnabled && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs font-semibold text-amber-900 dark:text-amber-200">
+          <span>
+            Admin Notice বর্তমানে <strong>OFF</strong> — নোটিশ পাঠাতে চাইলে সুইচটি চালু করুন।
+          </span>
+          <button
+            type="button"
+            onClick={() => handleToggleAdminNotice(true)}
+            className="rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3 py-1 text-[11px] font-extrabold text-white shrink-0"
+          >
+            Turn ON
+          </button>
+        </div>
+      )}
+
+      {/* Optional Customer Picker + Quick Fill Chips */}
+      <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/75 dark:bg-slate-900/45 p-3 space-y-2.5">
+        {sortedCustomerChoices.length > 0 && (
+          <div>
+            <label
+              htmlFor={`${idPrefix}-customer-select`}
+              className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1"
+            >
+              Customer Auto-Fill (Optional — TJ ও Fiber Core সহ অটো বসবে)
+            </label>
+            <select
+              id={`${idPrefix}-customer-select`}
+              value={selectedCustomerId}
+              onChange={(e) => setSelectedCustomerId(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-base sm:text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/35"
+            >
+              <option value="">-- General Notice (No specific customer) --</option>
+              {sortedCustomerChoices.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.pppoeUsername || c.custId})
+                  {c.tjNumber ? ` · ${c.tjNumber}` : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <div className="space-y-1">
+          <span className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+            Quick Templates
+          </span>
+          <div className="flex flex-wrap gap-1.5">
+            {QUICK_BROADCAST_TEMPLATES.map((tpl) => (
+              <button
+                key={tpl.id}
+                type="button"
+                onClick={() => applyQuickTemplate(tpl)}
+                className="rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 active:scale-95 transition-all touch-manipulation"
+              >
+                {tpl.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Title & Message */}
+      <div className="space-y-3">
+        <div>
+          <label
+            htmlFor={`${idPrefix}-title-input`}
+            className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1"
+          >
+            Notification Title
+          </label>
+          <input
+            id={`${idPrefix}-title-input`}
+            type="text"
+            value={bcTitle}
+            onChange={(e) => setBcTitle(e.target.value)}
+            maxLength={120}
+            required
+            placeholder="যেমন: Connection Down / জরুরি নোটিশ"
+            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-base sm:text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/35"
+          />
+        </div>
+
+        <div>
+          <div className="flex items-center justify-between mb-1">
+            <label
+              htmlFor={`${idPrefix}-body-input`}
+              className="text-[11px] font-bold text-slate-700 dark:text-slate-300"
+            >
+              Message Body
+            </label>
+            <span className="font-mono-num text-[10px] text-slate-400">
+              {bcBody.length}/600
+            </span>
+          </div>
+          <textarea
+            id={`${idPrefix}-body-input`}
+            rows={isPage ? 4 : 3}
+            value={bcBody}
+            onChange={(e) => setBcBody(e.target.value)}
+            maxLength={600}
+            required
+            placeholder="যা কর্মচারীদের ফোনের নোটিফিকেশনে যাবে তা এখানে লিখুন..."
+            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-base sm:text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/35 resize-none leading-relaxed"
+          />
+        </div>
+      </div>
+
+      {/* Priority & Audience Pills */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="space-y-1.5">
+          <span className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+            Priority
+          </span>
+          <div className="grid grid-cols-3 gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-900/70 p-1">
+            {(
+              [
+                { id: 'info', label: 'Normal', cls: 'bg-indigo-600 text-white shadow-xs' },
+                { id: 'warning', label: 'Alert', cls: 'bg-amber-500 text-white shadow-xs' },
+                { id: 'urgent', label: 'Urgent', cls: 'bg-rose-600 text-white shadow-xs' },
+              ] as Array<{ id: BroadcastPriority; label: string; cls: string }>
+            ).map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setBcPriority(p.id)}
+                className={`rounded-lg py-1.5 text-[11px] font-extrabold transition-all touch-manipulation ${
+                  bcPriority === p.id
+                    ? p.cls
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <span className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+            Send To
+          </span>
+          <div className="grid grid-cols-3 gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-900/70 p-1">
+            {(
+              [
+                { id: 'all', label: 'All Phones' },
+                { id: 'role', label: 'By Role' },
+                { id: 'employee', label: 'One Staff' },
+              ] as Array<{ id: BroadcastTargetMode; label: string }>
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  setBcTargetMode(t.id);
+                  setBcTargetValue('');
+                }}
+                className={`rounded-lg py-1.5 text-[11px] font-extrabold transition-all touch-manipulation ${
+                  bcTargetMode === t.id
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {bcTargetMode === 'role' && (
+        <select
+          aria-label="Select target role"
+          value={bcTargetValue}
+          onChange={(e) => setBcTargetValue(e.target.value)}
+          required
+          className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-base sm:text-xs font-semibold text-slate-900 dark:text-white"
+        >
+          <option value="">-- Select Target Role --</option>
+          <option value="Admin">Admin</option>
+          <option value="Support">Support (Technician)</option>
+          <option value="Accounts">Accounts</option>
+          <option value="Collector">Collector</option>
+        </select>
+      )}
+
+      {bcTargetMode === 'employee' && (
+        <select
+          aria-label="Select target staff member"
+          value={bcTargetValue}
+          onChange={(e) => setBcTargetValue(e.target.value)}
+          required
+          className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-base sm:text-xs font-semibold text-slate-900 dark:text-white"
+        >
+          <option value="">-- Select Target Staff Member --</option>
+          {employees.map((emp) => (
+            <option key={emp.id} value={emp.id}>
+              {emp.name} ({emp.role})
+            </option>
+          ))}
+        </select>
+      )}
+
+      {broadcastFeedback && (
+        <div
+          role="status"
+          className={`rounded-2xl border px-3.5 py-2.5 text-xs font-semibold leading-relaxed ${
+            broadcastFeedback.kind === 'success'
+              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+              : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+          }`}
+        >
+          {broadcastFeedback.text}
+        </div>
+      )}
+
+      {isPage && (bcTitle.trim() || bcBody.trim()) && (
+        <div className="rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-gradient-to-br from-slate-900 to-slate-800 dark:from-slate-950 dark:to-slate-900 p-3.5 text-white shadow-md space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[10px] font-bold text-slate-300">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="flex h-4 w-4 items-center justify-center rounded-md bg-emerald-500 text-white">
+                <BellRing className="h-2.5 w-2.5" />
+              </span>
+              SpeedNet Rupsha · Phone Preview
+            </span>
+            <span className="rounded-md bg-white/10 px-1.5 py-0.5 uppercase tracking-wider text-[9.5px]">
+              {bcPriority} ·{' '}
+              {bcTargetMode === 'all'
+                ? `${activeDevicesCount} active devices`
+                : bcTargetValue || bcTargetMode}
+            </span>
+          </div>
+          <p className="text-xs font-extrabold text-white">
+            {bcTitle.trim() || 'Notification Title'}
+          </p>
+          <p className="text-[11px] text-slate-200 whitespace-pre-wrap leading-relaxed">
+            {bcBody.trim() || 'আপনার কাস্টম মেসেজ এখানে দেখাবে...'}
+          </p>
+        </div>
+      )}
+
+      {isPage && (
+        <button
+          type="submit"
+          disabled={sendingBroadcast || !adminNoticeEnabled}
+          className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-55 py-3 px-4 text-xs sm:text-sm font-extrabold text-white shadow-sm active:scale-[0.99] transition-all touch-manipulation"
+        >
+          <Send className="h-4 w-4" />
+          {sendingBroadcast
+            ? 'Sending Push Notification...'
+            : !adminNoticeEnabled
+              ? 'Admin Notice OFF — Turn ON to Push'
+              : bcTargetMode === 'all'
+                ? `Push to Active Staff Phones (${activeDevicesCount})`
+                : 'Send Targeted Push'}
+        </button>
+      )}
+    </form>
+  ) : null;
+
+  const broadcastHistoryBlock = (
+    <div className="space-y-3 pb-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200/70 dark:border-slate-800">
+        <div className="flex items-center gap-2">
+          <p className="text-xs font-extrabold text-slate-900 dark:text-white">
+            {isAdmin ? 'Push History' : 'Admin Notices & Alerts'}
+          </p>
+          <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 font-mono-num text-[10.5px] font-extrabold text-slate-600 dark:text-slate-300">
+            {filteredBroadcasts.length}
+          </span>
+        </div>
+        {isPage && isAdmin && (
+          <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-900/70 p-0.5">
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'manual', label: 'Manual' },
+                { id: 'auto', label: 'Auto' },
+              ] as Array<{ id: 'all' | 'manual' | 'auto'; label: string }>
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setHistoryFilter(f.id)}
+                className={`rounded-lg px-2.5 py-1 text-[10.5px] font-extrabold transition-colors ${
+                  historyFilter === f.id
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-2xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      {filteredBroadcasts.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 py-10 px-4 text-center">
+          <Megaphone className="h-6 w-6 mx-auto text-slate-300 dark:text-slate-600 mb-2" />
+          <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
+            এখনো কোনো নোটিফিকেশন হিস্ট্রি নেই
+          </p>
+        </div>
+      ) : (
+        <div className={`space-y-2.5 ${isPage ? 'max-h-[590px] overflow-y-auto pr-1' : ''}`}>
+          {filteredBroadcasts.map((bc) => {
+            const isAuto = bc.sentById === 'system-auto';
+            const stripeCls =
+              bc.priority === 'urgent'
+                ? 'bg-rose-500'
+                : bc.priority === 'warning'
+                  ? 'bg-amber-500'
+                  : 'bg-indigo-500';
+            return (
+              <div
+                key={bc.id}
+                className="relative overflow-hidden rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/85 dark:bg-slate-900/75 pl-4 pr-3 py-3 space-y-1.5 shadow-2xs"
+              >
+                <span className={`absolute inset-y-0 left-0 w-1 ${stripeCls}`} />
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 mb-0.5">
+                      <span
+                        className={`rounded-md px-1.5 py-0.5 text-[9.5px] font-extrabold uppercase tracking-wide ${
+                          isAuto
+                            ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
+                        }`}
+                      >
+                        {isAuto ? 'Auto' : 'Manual'}
+                      </span>
+                      <span className="text-[10px] font-semibold text-slate-400">
+                        {formatRelativeTime(bc.createdAt)}
+                      </span>
+                    </div>
+                    <p className="text-xs font-extrabold text-slate-900 dark:text-white leading-snug">
+                      {bc.title}
+                    </p>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-1 whitespace-pre-wrap leading-relaxed">
+                      {bc.body}
+                    </p>
+                  </div>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => void onDeleteBroadcast(bc.id)}
+                      title="Delete notice"
+                      className="rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 p-1.5 shrink-0 transition-colors touch-manipulation"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-100 dark:border-slate-800/80 text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                  <span>
+                    {bc.sentByName} ·{' '}
+                    {bc.targetMode === 'all'
+                      ? 'All Devices'
+                      : `${bc.targetMode}: ${bc.targetValue}`}
+                  </span>
+                  {bc.delivery && (
+                    <span className="font-mono-num rounded-md bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-bold text-slate-600 dark:text-slate-300">
+                      Push {bc.delivery.pushDelivered}/{bc.delivery.targeted}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+
+  if (isPage) {
+    const isFeedTab = activeTab === 'events' || activeTab === 'active';
+    const pageTabs: Array<{
+      id: 'broadcast' | 'rules' | 'devices' | 'active' | 'templates';
+      label: string;
+      badge?: number;
+      badgeTone?: 'rose' | 'indigo' | 'emerald' | 'slate';
+      isSelected: boolean;
+      icon: 'send' | 'rules' | 'devices' | 'feed' | 'templates';
+    }> = isAdmin
+      ? [
+          {
+            id: 'broadcast',
+            label: 'Custom Push',
+            badge: broadcasts.length,
+            badgeTone: 'indigo',
+            isSelected: activeTab === 'broadcast',
+            icon: 'send',
+          },
+          {
+            id: 'rules',
+            label: 'Role & Staff Rules',
+            isSelected: activeTab === 'rules',
+            icon: 'rules',
+          },
+          {
+            id: 'devices',
+            label: 'Devices & Alerts',
+            badge: activeDevicesCount,
+            badgeTone: 'emerald',
+            isSelected: activeTab === 'devices',
+            icon: 'devices',
+          },
+          {
+            id: 'active',
+            label: 'Live Feed',
+            badge: activeAlerts.length > 0 ? activeAlerts.length : events.length,
+            badgeTone: activeAlerts.length > 0 ? 'rose' : 'slate',
+            isSelected: isFeedTab,
+            icon: 'feed',
+          },
+          {
+            id: 'templates',
+            label: 'Templates & Channels',
+            isSelected: activeTab === 'templates',
+            icon: 'templates',
+          },
+        ]
+      : [
+          {
+            id: 'broadcast',
+            label: 'Admin Notices',
+            badge: broadcasts.length,
+            badgeTone: 'indigo',
+            isSelected: activeTab === 'broadcast',
+            icon: 'send',
+          },
+          {
+            id: 'devices',
+            label: 'My Alerts & Devices',
+            badge: activeDevicesCount,
+            badgeTone: 'emerald',
+            isSelected: activeTab === 'devices' || activeTab === 'rules',
+            icon: 'devices',
+          },
+          {
+            id: 'active',
+            label: 'Live Feed',
+            badge: activeAlerts.length > 0 ? activeAlerts.length : events.length,
+            badgeTone: activeAlerts.length > 0 ? 'rose' : 'slate',
+            isSelected: isFeedTab,
+            icon: 'feed',
+          },
+        ];
+
+    const renderTabIcon = (icon: 'send' | 'rules' | 'devices' | 'feed' | 'templates') => {
+      if (icon === 'send') return <Send className="h-3.5 w-3.5 shrink-0" />;
+      if (icon === 'rules') return <Users className="h-3.5 w-3.5 shrink-0" />;
+      if (icon === 'devices') return <Smartphone className="h-3.5 w-3.5 shrink-0" />;
+      if (icon === 'feed') return <Activity className="h-3.5 w-3.5 shrink-0" />;
+      return <MessageSquare className="h-3.5 w-3.5 shrink-0" />;
+    };
+
+    const staffWithNotifPerm = employees.filter(
+      (emp) => emp.active && emp.role !== 'Admin' && emp.permissions.notifications
+    );
+    const staffWithoutNotifPerm = employees.filter(
+      (emp) => emp.active && emp.role !== 'Admin' && !emp.permissions.notifications
+    );
+    const filteredActiveStaff = employees.filter((emp) => {
+      if (!emp.active) return false;
+      if (staffRoleFilter !== 'all' && emp.role !== staffRoleFilter) return false;
+      const q = staffRuleSearch.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        emp.name.toLowerCase().includes(q) ||
+        emp.role.toLowerCase().includes(q) ||
+        emp.mobile.toLowerCase().includes(q)
+      );
+    });
+    const filteredDevices = pushDevices.filter((dev) => {
+      const isOn = dev.enabled !== false;
+      if (deviceStatusFilter === 'active' && !isOn) return false;
+      if (deviceStatusFilter === 'paused' && isOn) return false;
+      const q = deviceSearch.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        dev.employeeName.toLowerCase().includes(q) ||
+        dev.employeeRole.toLowerCase().includes(q) ||
+        dev.deviceLabel.toLowerCase().includes(q)
+      );
+    });
+    const rawFeedItems = activeTab === 'events' ? events : activeAlerts;
+    const filteredFeedItems = rawFeedItems.filter((item) => {
+      const q = feedSearch.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        (item.customerName || '').toLowerCase().includes(q) ||
+        (item.pppoeUsername || '').toLowerCase().includes(q) ||
+        (item.tjLabel || '').toLowerCase().includes(q) ||
+        (item.tjCoreColor || '').toLowerCase().includes(q) ||
+        (item.fiberCoreColor || '').toLowerCase().includes(q) ||
+        (item.title || '').toLowerCase().includes(q) ||
+        (item.body || '').toLowerCase().includes(q)
+      );
+    });
+    const activeTemplateSection =
+      MESSAGE_TEMPLATE_SECTIONS.find((s) => s.type === activeTemplateKey) ||
+      MESSAGE_TEMPLATE_SECTIONS[0];
+    const activeTemplate = messageTemplatesDraft[activeTemplateSection.type];
+    const activeTemplatePreview = formatNetworkNotificationEvent(
+      {
+        ...MESSAGE_TEMPLATE_PREVIEW_EVENT,
+        type:
+          activeTemplateSection.type === 'connection_still_offline'
+            ? 'connection_down'
+            : activeTemplateSection.type,
+        ...(activeTemplateSection.type === 'connection_still_offline'
+          ? { messageTemplate: 'connection_still_offline' as const }
+          : {}),
+        statusLabel: activeTemplateSection.statusLabel,
+      },
+      messageTemplatesDraft,
+      Date.now(),
+      timePeriodsDraft
+    );
+
+    return (
+      <div className="space-y-4">
+        {/* Sleek Unified Executive Status & Quick Controls Bar */}
+        <div className="glass-panel rounded-3xl p-4 sm:p-5 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            {/* Left: Primary Device Status & Quick Action */}
+            <div className="flex flex-wrap items-center gap-3.5 min-w-0">
+              <div
+                className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border shadow-xs ${
+                  isOsActive
+                    ? 'bg-gradient-to-br from-emerald-500 to-teal-600 text-white border-emerald-400/50'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                {isOsActive ? <BellRing className="h-5 w-5" /> : <BellOff className="h-5 w-5" />}
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white tracking-tight">
+                    {isOsActive ? 'This Device Alerts Active' : 'This Device Alerts Paused'}
+                  </h2>
+                  {pushDeviceRegistered && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                      Push Ready
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  ফোন ও পিসিতে লাইভ নেটওয়ার্ক এলার্ট, রোল পারমিশন ও কাস্টম নোটিশ নিয়ন্ত্রণ কেন্দ্র
+                </p>
+              </div>
+            </div>
+
+            {/* Right: Live Mini-KPIs & Primary Enable Button */}
+            <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setActiveTab('devices')}
+                className="flex items-center gap-2 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/70 px-3 py-2 text-left hover:border-indigo-400 transition-colors"
+              >
+                <span className="flex h-7 w-7 items-center justify-center rounded-xl bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
+                  <Smartphone className="h-3.5 w-3.5" />
+                </span>
+                <div>
+                  <p className="font-mono-num text-xs font-extrabold text-slate-900 dark:text-white leading-none">
+                    {activeDevicesCount}/{pushDevices.length}
+                  </p>
+                  <p className="text-[10px] font-semibold text-slate-500 mt-0.5">Devices ON</p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab(activeAlerts.length > 0 ? 'active' : 'events')}
+                className="flex items-center gap-2 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/70 px-3 py-2 text-left hover:border-rose-400 transition-colors"
+              >
+                <span
+                  className={`flex h-7 w-7 items-center justify-center rounded-xl ${
+                    activeAlerts.length > 0
+                      ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
+                      : 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
+                  <WifiOff className="h-3.5 w-3.5" />
+                </span>
+                <div>
+                  <p className="font-mono-num text-xs font-extrabold text-slate-900 dark:text-white leading-none">
+                    {activeAlerts.length}
+                  </p>
+                  <p className="text-[10px] font-semibold text-slate-500 mt-0.5">Offline Now</p>
+                </div>
+              </button>
+
+              {isOsActive && !pushDeviceRegistered && webPushAvailable && (
+                <button
+                  type="button"
+                  disabled={pushBusy}
+                  onClick={() => void handleEnableDevicePushOnly()}
+                  className="inline-flex items-center gap-1.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-2.5 text-xs font-extrabold shadow-xs transition-all touch-manipulation"
+                >
+                  <Smartphone className="h-3.5 w-3.5" />
+                  Register Device
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={pushBusy}
+                onClick={() => void handleToggleMaster()}
+                className={`inline-flex items-center gap-1.5 rounded-2xl px-4 py-2.5 text-xs font-extrabold text-white shadow-sm transition-all active:scale-95 disabled:opacity-60 touch-manipulation ${
+                  isOsActive
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700'
+                }`}
+              >
+                {isOsActive ? <BellOff className="h-3.5 w-3.5" /> : <BellRing className="h-3.5 w-3.5" />}
+                {pushBusy ? 'Updating...' : isOsActive ? 'Pause This Device' : 'Enable Push ON'}
+              </button>
+            </div>
+          </div>
+
+          {/* Quick Toggle Strip — 1-Tap Instant Controls */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 pt-3 border-t border-slate-200/70 dark:border-slate-800/80">
+            <div className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white/75 dark:bg-slate-900/60 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 truncate">
+                {prefs.soundEnabled ? (
+                  <Volume2 className="h-3.5 w-3.5 text-sky-600 shrink-0" />
+                ) : (
+                  <VolumeX className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                )}
+                Sound
+              </span>
+              <ToggleSwitch
+                size="sm"
+                tone="sky"
+                checked={prefs.soundEnabled}
+                onChange={(next) => onUpdatePrefs({ ...prefs, soundEnabled: next })}
+                ariaLabel="Toggle notification sound"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white/75 dark:bg-slate-900/60 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 truncate">
+                <Megaphone className="h-3.5 w-3.5 text-amber-600 shrink-0" />
+                Admin Notice
+              </span>
+              <ToggleSwitch
+                size="sm"
+                tone="amber"
+                checked={adminNoticeEnabled}
+                onChange={handleToggleAdminNotice}
+                ariaLabel="Toggle Admin Notice notifications"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white/75 dark:bg-slate-900/60 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 truncate">
+                <Bell className="h-3.5 w-3.5 text-indigo-600 shrink-0" />
+                In-App Popup
+              </span>
+              <ToggleSwitch
+                size="sm"
+                tone="indigo"
+                disabled={!isAdmin}
+                checked={autoPushConfig.inAppPopupsEnabled !== false}
+                onChange={(next) => handleToggleAutoPushPatch({ inAppPopupsEnabled: next })}
+                ariaLabel="Toggle In-App Live Popups"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white/75 dark:bg-slate-900/60 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 truncate">
+                <Zap className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                Auto Push
+              </span>
+              <ToggleSwitch
+                size="sm"
+                tone="emerald"
+                disabled={!isAdmin}
+                checked={autoPushConfig.enabled}
+                onChange={(next) => handleToggleAutoPushPatch({ enabled: next })}
+                ariaLabel="Toggle Auto Network Push"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleSendTestNotification()}
+              className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1.5 rounded-2xl border border-sky-400/40 bg-sky-500/10 hover:bg-sky-500/20 px-3 py-2 text-[11px] font-extrabold text-sky-700 dark:text-sky-300 transition-colors touch-manipulation"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Test Popup
+            </button>
+          </div>
+        </div>
+
+        {/* Status Toast / Feedback Banner */}
+        {statusMsg && (
+          <div
+            role="status"
+            className="glass-panel rounded-2xl border-emerald-500/35 bg-emerald-50/90 dark:bg-emerald-950/35 px-4 py-2.5 flex items-center justify-between gap-3 text-xs font-semibold text-emerald-950 dark:text-emerald-100"
+          >
+            <span>{statusMsg}</span>
+            <button
+              type="button"
+              onClick={() => setStatusMsg(null)}
+              aria-label="Dismiss status message"
+              className="rounded-lg p-1 text-emerald-700/70 hover:text-emerald-900 dark:text-emerald-300 shrink-0"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Clean 5-Tab Navigation Bar + Quick Links */}
+        <div className="glass-panel rounded-2xl p-1.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar sm:flex-wrap">
+            {pageTabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-extrabold transition-all whitespace-nowrap shrink-0 touch-manipulation ${
+                  tab.isSelected
+                    ? 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-white/80 dark:hover:bg-slate-800/80'
+                }`}
+              >
+                {renderTabIcon(tab.icon)}
+                <span>{tab.label}</span>
+                {tab.badge !== undefined && tab.badge > 0 && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 font-mono-num text-[10px] font-extrabold ${
+                      tab.isSelected
+                        ? 'bg-white/22 text-white'
+                        : tab.badgeTone === 'rose'
+                          ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                          : tab.badgeTone === 'emerald'
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : tab.badgeTone === 'indigo'
+                              ? 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
+                              : 'bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    {tab.badge}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+
+          <div className="hidden lg:flex items-center gap-1.5 pr-1 shrink-0">
+            {onOpenDiagram && (
+              <button
+                type="button"
+                onClick={onOpenDiagram}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white/85 dark:bg-slate-900/75 px-3 py-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 transition-colors"
+              >
+                <Network className="h-3.5 w-3.5 text-emerald-600" />
+                Diagram
+              </button>
+            )}
+            {onOpenMikrotik && (
+              <button
+                type="button"
+                onClick={onOpenMikrotik}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white/85 dark:bg-slate-900/75 px-3 py-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-sky-400 hover:text-sky-700 dark:hover:text-sky-300 transition-colors"
+              >
+                <Radio className="h-3.5 w-3.5 text-sky-600" />
+                MikroTik
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* TAB 1: CUSTOM PUSH COMPOSER & HISTORY */}
+        {activeTab === 'broadcast' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            {isAdmin && (
+              <div className="lg:col-span-7 glass-panel rounded-3xl p-4 sm:p-5">
+                {broadcastComposerForm}
+              </div>
+            )}
+            <div
+              className={`${
+                isAdmin ? 'lg:col-span-5' : 'lg:col-span-12'
+              } glass-panel rounded-3xl p-4 sm:p-5`}
+            >
+              {broadcastHistoryBlock}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: ROLE-WISE & INDIVIDUAL STAFF PERMISSION MATRIX */}
+        {activeTab === 'rules' && isAdmin && (
+          <div className="space-y-4">
+            {/* Full-Width Role-Wise Notification Matrix */}
+            <section className="glass-panel rounded-3xl p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200/70 dark:border-slate-800">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-indigo-500/12 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20">
+                    <Users className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-extrabold text-slate-900 dark:text-white leading-tight">
+                      Role-Wise Notification Permissions
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Technician, Accounts, Collector বা Admin — কোন রোল কোন কোন মেসেজ ও Admin Notice পাবে তা ১ ক্লিকে সেট করুন
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleApplyRolePreset('recommended')}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/35 bg-indigo-500/10 hover:bg-indigo-500/20 px-3 py-1.5 text-[11px] font-extrabold text-indigo-700 dark:text-indigo-300 transition-colors"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Smart Preset
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleApplyRolePreset('all_on')}
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white/85 dark:bg-slate-800 px-3 py-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 hover:border-emerald-400 transition-colors"
+                  >
+                    All ON
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse min-w-[540px]">
+                  <thead>
+                    <tr className="border-b border-slate-200/80 dark:border-slate-800 text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      <th className="py-2.5 pr-3">Department / Role</th>
+                      <th className="py-2.5 px-2 text-center">Offline Alert</th>
+                      <th className="py-2.5 px-2 text-center">2nd Reminder</th>
+                      <th className="py-2.5 px-2 text-center">Back Online</th>
+                      <th className="py-2.5 pl-2 text-center">Admin Notice</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/70">
+                    {MANAGED_NOTIFICATION_ROLES.map((role) => {
+                      const r = resolvedRoleRules[role];
+                      const meta: Record<
+                        EmployeeRole,
+                        { title: string; subtitle: string; badge: string }
+                      > = {
+                        Admin: {
+                          title: 'Admin',
+                          subtitle: 'ম্যানেজমেন্ট ও ফুল কন্ট্রোল',
+                          badge: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+                        },
+                        Support: {
+                          title: 'Support (Technician)',
+                          subtitle: 'ফাইবার, TJ ও লাইন মেইনটেন্যান্স টিম',
+                          badge: 'bg-sky-500/12 text-sky-700 dark:text-sky-300',
+                        },
+                        Accounts: {
+                          title: 'Accounts',
+                          subtitle: 'বিলিং ও অফিস হিসাব বিভাগ',
+                          badge: 'bg-violet-500/12 text-violet-700 dark:text-violet-300',
+                        },
+                        Collector: {
+                          title: 'Collector',
+                          subtitle: 'ফিল্ড বিল কালেকশন টিম',
+                          badge: 'bg-amber-500/12 text-amber-700 dark:text-amber-300',
+                        },
+                        Custom: {
+                          title: 'Custom Role',
+                          subtitle: 'অন্যান্য কাস্টম স্টাফ',
+                          badge: 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300',
+                        },
+                      };
+                      const info = meta[role];
+                      const channelCols: Array<{
+                        key: keyof NotificationChannelPrefs;
+                        tone: 'rose' | 'amber' | 'emerald' | 'indigo';
+                        label: string;
+                      }> = [
+                        { key: 'offlineAlert', tone: 'rose', label: `${role} offline alert` },
+                        { key: 'stillOfflineReminder', tone: 'amber', label: `${role} 2nd reminder` },
+                        { key: 'onlineAlert', tone: 'emerald', label: `${role} back online` },
+                        { key: 'adminNotice', tone: 'indigo', label: `${role} admin notice` },
+                      ];
+                      return (
+                        <tr
+                          key={role}
+                          className="hover:bg-white/60 dark:hover:bg-slate-900/40 transition-colors"
+                        >
+                          <td className="py-3 pr-3">
+                            <div className="flex items-center gap-2.5">
+                              <span
+                                className={`rounded-xl px-2.5 py-1 text-[11px] font-extrabold whitespace-nowrap ${info.badge}`}
+                              >
+                                {info.title}
+                              </span>
+                              <span className="hidden sm:inline text-[11px] text-slate-500 dark:text-slate-400">
+                                {info.subtitle}
+                              </span>
+                            </div>
+                          </td>
+                          {channelCols.map((ch) => (
+                            <td key={ch.key} className="py-3 px-2 text-center">
+                              <div className="inline-flex items-center justify-center">
+                                <ToggleSwitch
+                                  size="sm"
+                                  tone={ch.tone}
+                                  checked={r[ch.key]}
+                                  onChange={() => handleToggleRoleChannel(role, ch.key)}
+                                  ariaLabel={ch.label}
+                                />
+                              </div>
+                            </td>
+                          ))}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            {/* Bottom 2-Column Grid: Individual Staff Custom Rules + Escalation Routing */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+              {/* Individual Staff Custom Notification Rules */}
+              <section className="lg:col-span-7 glass-panel rounded-3xl p-4 sm:p-5 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200/70 dark:border-slate-800">
+                  <div className="flex items-center gap-2.5">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-teal-500/12 text-teal-600 dark:text-teal-400 border border-teal-500/20">
+                      <SlidersHorizontal className="h-4 w-4" />
+                    </span>
+                    <div>
+                      <h3 className="text-sm font-extrabold text-slate-900 dark:text-white leading-tight">
+                        Individual Staff Rules ({filteredActiveStaff.length})
+                      </h3>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        আলাদা কোনো কর্মচারীর মেসেজ বদলাতে যেকোনো পিল-এ ক্লিক করুন
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Search + Role Filter Pills */}
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
+                    <input
+                      type="search"
+                      value={staffRuleSearch}
+                      onChange={(e) => setStaffRuleSearch(e.target.value)}
+                      placeholder="কর্মচারীর নাম বা মোবাইল খুঁজুন..."
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8.5 pr-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-teal-500/30"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                    {(['all', 'Support', 'Accounts', 'Collector', 'Admin'] as const).map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        onClick={() => setStaffRoleFilter(r)}
+                        className={`rounded-xl px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition-colors ${
+                          staffRoleFilter === r
+                            ? 'bg-teal-600 text-white shadow-2xs'
+                            : 'bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {r === 'all' ? 'All' : r === 'Support' ? 'Tech' : r}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+                  {filteredActiveStaff.length === 0 ? (
+                    <p className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 py-8 text-center text-xs text-slate-500">
+                      এই ফিল্টারে কোনো সক্রিয় কর্মচারী পাওয়া যায়নি।
+                    </p>
+                  ) : (
+                    filteredActiveStaff.map((emp) => {
+                      const hasCustom = Boolean(resolvedEmployeeRules[emp.id]);
+                      const effective = resolveEmployeeNotificationChannels(emp, {
+                        roleNotificationRules: resolvedRoleRules,
+                        employeeNotificationRules: resolvedEmployeeRules,
+                      });
+                      const notifPermOff =
+                        emp.role !== 'Admin' && emp.permissions.notifications === false;
+                      const channelDefs: Array<{
+                        key: keyof NotificationChannelPrefs;
+                        label: string;
+                        activeCls: string;
+                      }> = [
+                        { key: 'offlineAlert', label: 'Offline', activeCls: 'bg-rose-600 text-white border-rose-600' },
+                        { key: 'stillOfflineReminder', label: '2nd Alert', activeCls: 'bg-amber-500 text-white border-amber-500' },
+                        { key: 'onlineAlert', label: 'Online', activeCls: 'bg-emerald-600 text-white border-emerald-600' },
+                        { key: 'adminNotice', label: 'Notice', activeCls: 'bg-indigo-600 text-white border-indigo-600' },
+                      ];
+                      return (
+                        <div
+                          key={emp.id}
+                          className={`rounded-2xl border p-3.5 space-y-2.5 transition-colors ${
+                            hasCustom
+                              ? 'border-teal-400/55 bg-teal-500/[0.05] dark:bg-teal-950/20'
+                              : 'border-slate-200/80 dark:border-slate-800 bg-white/85 dark:bg-slate-900/65'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-slate-800 to-slate-700 dark:from-slate-700 dark:to-slate-800 text-[11px] font-extrabold text-white">
+                                {getInitials(emp.name)}
+                              </span>
+                              <div className="min-w-0">
+                                <p className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+                                  {emp.name}{' '}
+                                  <span className="ml-1 rounded-md bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-bold text-slate-600 dark:text-slate-300">
+                                    {emp.role === 'Support' ? 'Technician' : emp.role}
+                                  </span>
+                                </p>
+                                {notifPermOff && (
+                                  <p className="text-[10px] font-bold text-rose-600 dark:text-rose-400 mt-0.5">
+                                    Employees পেজ থেকে Notifications OFF আছে
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                            <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800 p-0.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleEmployeeCustomMode(emp, false)}
+                                className={`rounded-lg px-2.5 py-1 text-[10px] font-extrabold transition-colors ${
+                                  !hasCustom
+                                    ? 'bg-white dark:bg-slate-900 text-slate-800 dark:text-white shadow-2xs'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                Role Default
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleEmployeeCustomMode(emp, true)}
+                                className={`rounded-lg px-2.5 py-1 text-[10px] font-extrabold transition-colors ${
+                                  hasCustom
+                                    ? 'bg-teal-600 text-white shadow-2xs'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                Custom
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                            {channelDefs.map((ch) => {
+                              const on = effective[ch.key];
+                              return (
+                                <button
+                                  key={ch.key}
+                                  type="button"
+                                  disabled={notifPermOff}
+                                  onClick={() => handleToggleEmployeeChannel(emp, ch.key)}
+                                  className={`rounded-xl border px-2 py-1.5 text-[10.5px] font-extrabold transition-all active:scale-95 disabled:opacity-40 touch-manipulation ${
+                                    on
+                                      ? hasCustom
+                                        ? ch.activeCls
+                                        : 'border-emerald-500/35 bg-emerald-500/12 text-emerald-800 dark:text-emerald-300'
+                                      : 'border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800/80 text-slate-500 dark:text-slate-400'
+                                  }`}
+                                >
+                                  {ch.label} · {on ? 'ON' : 'OFF'}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </section>
+
+              {/* Delayed Staff Escalation Routing */}
+              <section className="lg:col-span-5 glass-panel rounded-3xl p-4 sm:p-5 space-y-3.5">
+                <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200/70 dark:border-slate-800">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-sky-500/12 text-sky-600 dark:text-sky-400 border border-sky-500/20">
+                      <ShieldCheck className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-extrabold text-slate-900 dark:text-white leading-tight">
+                        Delayed Escalation Routing
+                      </h3>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                        চালু করলে Admin সাথে সাথে পাবেন এবং সিলেক্ট করা স্টাফরা নির্ধারিত সময় পর এলার্ট পাবেন।
+                      </p>
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    tone="sky"
+                    checked={employeeRoutingEnabledDraft}
+                    onChange={setEmployeeRoutingEnabledDraft}
+                    ariaLabel="Toggle employee escalation routing"
+                  />
+                </div>
+
+                {employeeRoutingEnabledDraft ? (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500">
+                        Permitted Staff ({staffWithNotifPerm.length})
+                      </span>
+                      {staffWithoutNotifPerm.length > 0 && (
+                        <span className="text-[10.5px] font-semibold text-slate-400">
+                          {staffWithoutNotifPerm.length} disabled in Employees
+                        </span>
+                      )}
+                    </div>
+
+                    {staffWithNotifPerm.length === 0 ? (
+                      <p className="rounded-2xl border border-amber-200 dark:border-amber-900/50 bg-amber-50/75 dark:bg-amber-950/20 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+                        স্টাফদের রাউট করতে আগে <strong>Employees</strong> পেজ থেকে তাদের <strong>Notifications</strong> পারমিশন ON করুন।
+                      </p>
+                    ) : (
+                      <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                        {staffWithNotifPerm.map((emp) => {
+                          const delay = employeeRouteDrafts[emp.id];
+                          const selected = Boolean(delay);
+                          const currentDelay = delay || { hours: '0', minutes: '0' };
+                          return (
+                            <div
+                              key={emp.id}
+                              className={`flex flex-wrap items-center gap-2 rounded-2xl border p-2.5 transition-colors ${
+                                selected
+                                  ? 'border-sky-400/50 bg-sky-500/[0.06] dark:bg-sky-950/25'
+                                  : 'border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/60'
+                              }`}
+                            >
+                              <ToggleSwitch
+                                size="sm"
+                                tone="sky"
+                                checked={selected}
+                                onChange={(next) =>
+                                  setEmployeeRouteDrafts((prev) => {
+                                    const copy = { ...prev };
+                                    if (next) copy[emp.id] = { hours: '0', minutes: '5' };
+                                    else delete copy[emp.id];
+                                    return copy;
+                                  })
+                                }
+                                ariaLabel={`Route alerts to ${emp.name}`}
+                              />
+                              <div className="min-w-[100px] flex-1">
+                                <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                  {emp.name}
+                                </p>
+                                <p className="text-[10px] font-semibold text-slate-500">
+                                  {emp.role === 'Support' ? 'Technician' : emp.role}
+                                </p>
+                              </div>
+                              <label className="flex items-center gap-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                                ঘণ্টা
+                                <input
+                                  type="number"
+                                  min="0"
+                                  max="24"
+                                  value={currentDelay.hours}
+                                  disabled={!selected}
+                                  onChange={(e) =>
+                                    setEmployeeRouteDrafts((prev) => ({
+                                      ...prev,
+                                      [emp.id]: { ...currentDelay, hours: e.target.value },
+                                    }))
+                                  }
+                                  className="w-11 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-1 py-1 text-center font-mono-num text-xs font-bold disabled:opacity-40"
+                                />
+                              </label>
+                              <label className="flex items-center gap-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                                মিনিট
+                                <input
+                                  type="number"
+                                  min="0"
+                                  max="59"
+                                  value={currentDelay.minutes}
+                                  disabled={!selected}
+                                  onChange={(e) =>
+                                    setEmployeeRouteDrafts((prev) => ({
+                                      ...prev,
+                                      [emp.id]: { ...currentDelay, minutes: e.target.value },
+                                    }))
+                                  }
+                                  className="w-11 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-1 py-1 text-center font-mono-num text-xs font-bold disabled:opacity-40"
+                                />
+                              </label>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-amber-200 dark:border-amber-900/50 bg-amber-50/75 dark:bg-amber-950/20 p-3">
+                      <span className="flex-1 text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                        2nd Still-Offline Follow-up
+                      </span>
+                      <label className="flex items-center gap-1 text-[10px] font-semibold">
+                        ঘণ্টা
+                        <input
+                          type="number"
+                          min="0"
+                          max="24"
+                          value={followupDelayDraft.hours}
+                          onChange={(e) =>
+                            setFollowupDelayDraft((prev) => ({ ...prev, hours: e.target.value }))
+                          }
+                          className="w-11 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-1 py-1 text-center font-mono-num text-xs font-bold"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1 text-[10px] font-semibold">
+                        মিনিট
+                        <input
+                          type="number"
+                          min="0"
+                          max="59"
+                          value={followupDelayDraft.minutes}
+                          onChange={(e) =>
+                            setFollowupDelayDraft((prev) => ({ ...prev, minutes: e.target.value }))
+                          }
+                          className="w-11 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-1 py-1 text-center font-mono-num text-xs font-bold"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 p-4 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                    বর্তমানে সব অনুমোদিত স্টাফ সাথে সাথে এলার্ট পাচ্ছেন। আপনি চাইলে উপরের সুইচ চালু করে নির্দিষ্ট স্টাফদের জন্য দেরিতে এলার্ট পাঠানোর নিয়ম সেট করতে পারবেন।
+                  </p>
+                )}
+
+                <div className="flex items-center justify-end pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveEmployeeRouting()}
+                    disabled={autoPushSaving}
+                    className="rounded-xl bg-sky-600 hover:bg-sky-700 px-4 py-2 text-xs font-extrabold text-white shadow-xs disabled:opacity-50"
+                  >
+                    {autoPushSaving ? 'Saving…' : 'Save Escalation Rules'}
+                  </button>
+                </div>
+              </section>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: DEVICES, AUTO-ALERT TIMING & PER-CUSTOMER CONTROL */}
+        {(activeTab === 'devices' || (!isAdmin && activeTab === 'rules')) && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            {/* Left: Registered Staff Devices with Pause / Re-enable Switch */}
+            <section className="lg:col-span-6 glass-panel rounded-3xl p-4 sm:p-5 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200/70 dark:border-slate-800">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-indigo-500/12 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20">
+                    <Smartphone className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-extrabold text-slate-900 dark:text-white leading-tight">
+                      {isAdmin ? 'Registered Staff Devices' : 'My Registered Devices'}
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      ডিলিট না করেই যেকোনো ফোন বা পিসির নোটিফিকেশন OFF/ON করুন
+                    </p>
+                  </div>
+                </div>
+                <span className="rounded-full bg-emerald-500/12 border border-emerald-500/25 px-2.5 py-1 font-mono-num text-[11px] font-extrabold text-emerald-700 dark:text-emerald-300 shrink-0">
+                  {activeDevicesCount}/{pushDevices.length} ON
+                </span>
+              </div>
+
+              {pushDevices.length > 0 && (
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
+                    <input
+                      type="search"
+                      value={deviceSearch}
+                      onChange={(e) => setDeviceSearch(e.target.value)}
+                      placeholder="নাম, রোল বা ডিভাইস খুঁজুন..."
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8.5 pr-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500/30"
+                    />
+                  </div>
+                  <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-900/70 p-0.5 shrink-0">
+                    {(
+                      [
+                        { id: 'all', label: 'All' },
+                        { id: 'active', label: 'Active' },
+                        { id: 'paused', label: 'Paused' },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setDeviceStatusFilter(f.id)}
+                        className={`rounded-lg px-2.5 py-1 text-[10.5px] font-extrabold transition-colors ${
+                          deviceStatusFilter === f.id
+                            ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-2xs'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {pushDevices.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 py-10 px-4 text-center space-y-2">
+                  <Smartphone className="h-7 w-7 mx-auto text-slate-300 dark:text-slate-600" />
+                  <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                    এখনো কোনো ডিভাইস Push-এ রেজিস্টার হয়নি
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    উপরের <strong>Enable Push ON</strong> বাটনে ক্লিক করে এই ফোন/পিসি যুক্ত করুন।
+                  </p>
+                </div>
+              ) : filteredDevices.length === 0 ? (
+                <p className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 py-8 text-center text-xs text-slate-500">
+                  এই ফিল্টারে কোনো ডিভাইস পাওয়া যায়নি।
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-[500px] overflow-y-auto pr-1">
+                  {filteredDevices.map((dev) => {
+                    const deviceOn = dev.enabled !== false;
+                    const isDesktop = /windows|mac|linux|chrome|edge|desktop|pc/i.test(
+                      dev.deviceLabel
+                    );
+                    return (
+                      <div
+                        key={dev.id}
+                        className={`flex items-center justify-between gap-3 rounded-2xl border px-3.5 py-3 transition-colors ${
+                          deviceOn
+                            ? 'bg-white/90 dark:bg-slate-900/75 border-slate-200/80 dark:border-slate-800'
+                            : 'bg-slate-100/80 dark:bg-slate-900/40 border-rose-300/45 dark:border-rose-900/45'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                              deviceOn
+                                ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                                : 'bg-rose-500/10 text-rose-500 dark:text-rose-400'
+                            }`}
+                          >
+                            {isDesktop ? (
+                              <Monitor className="h-4 w-4" />
+                            ) : (
+                              <Smartphone className="h-4 w-4" />
+                            )}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+                                {dev.employeeName}
+                              </p>
+                              <span className="rounded-md bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-bold text-indigo-700 dark:text-indigo-300">
+                                {dev.employeeRole === 'Support' ? 'Technician' : dev.employeeRole}
+                              </span>
+                              {!deviceOn && (
+                                <span className="rounded-md bg-rose-500/15 px-1.5 py-0.5 text-[9.5px] font-extrabold text-rose-700 dark:text-rose-300">
+                                  Paused
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                              {dev.deviceLabel} · {formatRelativeTime(dev.lastUsedAt)}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <ToggleSwitch
+                            size="sm"
+                            tone="emerald"
+                            disabled={togglingDeviceId === dev.id}
+                            checked={deviceOn}
+                            onChange={() => void handleToggleDeviceEnabled(dev)}
+                            ariaLabel={`Toggle notifications for ${dev.employeeName} ${dev.deviceLabel}`}
+                          />
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRemoveDevice(dev.id)}
+                              title="Remove device"
+                              className="rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 p-1.5 transition-colors touch-manipulation"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Right: Auto-Alert Timing & Per-Customer Control (Admin) OR Personal Settings (Staff) */}
+            <div className="lg:col-span-6 space-y-4">
+              {isAdmin ? (
+                <>
+                  {/* Auto-Push Timing & Event Channels */}
+                  <section className="glass-panel rounded-3xl p-4 sm:p-5 space-y-4">
+                    <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200/70 dark:border-slate-800">
+                      <div className="flex items-center gap-2.5">
+                        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+                          <Clock className="h-4 w-4" />
+                        </span>
+                        <div>
+                          <h3 className="text-sm font-extrabold text-slate-900 dark:text-white leading-tight">
+                            Auto-Alert Scope &amp; Timing
+                          </h3>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            কখন প্রথম এলার্ট ও কখন ২য় রিমাইন্ডার যাবে তা সেট করুন
+                          </p>
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        tone="emerald"
+                        checked={autoPushConfig.enabled}
+                        onChange={(next) => handleToggleAutoPushPatch({ enabled: next })}
+                        ariaLabel="Toggle Auto-Push"
+                      />
+                    </div>
+
+                    {/* Global Channel Switches */}
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/85 dark:bg-slate-900/70 px-3 py-2.5">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
+                          <WifiOff className="h-3.5 w-3.5 text-rose-600 shrink-0" />
+                          Offline Alert
+                        </span>
+                        <ToggleSwitch
+                          size="sm"
+                          tone="rose"
+                          disabled={!autoPushConfig.enabled}
+                          checked={autoPushConfig.notifyConnectionDown}
+                          onChange={(next) =>
+                            handleToggleAutoPushPatch({
+                              notifyConnectionDown: next,
+                              linkDownScope: next
+                                ? autoPushConfig.linkDownScope === 'off'
+                                  ? 'all'
+                                  : autoPushConfig.linkDownScope
+                                : 'off',
+                            })
+                          }
+                          ariaLabel="Toggle Offline Alert"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/85 dark:bg-slate-900/70 px-3 py-2.5">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
+                          <Wifi className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                          Back Online
+                        </span>
+                        <ToggleSwitch
+                          size="sm"
+                          tone="emerald"
+                          disabled={!autoPushConfig.enabled}
+                          checked={autoPushConfig.notifyConnectionOnline}
+                          onChange={(next) =>
+                            handleToggleAutoPushPatch({ notifyConnectionOnline: next })
+                          }
+                          ariaLabel="Toggle Back Online Alert"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Scope Selector */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-extrabold text-slate-700 dark:text-slate-300">
+                          Link-Down Scope
+                        </span>
+                        <span className="font-mono-num text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                          {smsAlertEnabledCount} Customers Active
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/70 p-1">
+                        {(
+                          [
+                            { id: 'all', label: 'All Users' },
+                            { id: 'specific', label: 'Specific Only' },
+                            { id: 'off', label: 'Off' },
+                          ] as Array<{ id: LinkDownAlertScope; label: string }>
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              handleToggleAutoPushPatch({
+                                linkDownScope: opt.id,
+                                notifyConnectionDown: opt.id !== 'off',
+                              })
+                            }
+                            className={`rounded-xl py-2 text-xs font-extrabold transition-all touch-manipulation ${
+                              autoPushConfig.linkDownScope === opt.id
+                                ? opt.id === 'off'
+                                  ? 'bg-slate-700 text-white shadow-xs'
+                                  : 'bg-amber-600 text-white shadow-xs'
+                                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 1st Alert Delay & 2nd Still-Offline Reminder */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200/70 dark:border-slate-800">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                            1st Alert Delay
+                          </span>
+                          <span className="font-mono-num text-[11px] font-extrabold text-emerald-700 dark:text-emerald-300">
+                            {formatOfflineDelayLabel(autoPushConfig.offlineNotifyDelaySec)}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {[
+                            { sec: 0, label: 'Instant' },
+                            { sec: 60, label: '1m' },
+                            { sec: 120, label: '2m' },
+                            { sec: 300, label: '5m' },
+                            { sec: 600, label: '10m' },
+                            { sec: 900, label: '15m' },
+                          ].map((opt) => {
+                            const active =
+                              clampOfflineNotifyDelaySec(autoPushConfig.offlineNotifyDelaySec) ===
+                              opt.sec;
+                            return (
+                              <button
+                                key={opt.sec}
+                                type="button"
+                                onClick={() =>
+                                  handleToggleAutoPushPatch({ offlineNotifyDelaySec: opt.sec })
+                                }
+                                className={`rounded-lg px-2 py-1 text-[11px] font-bold transition-colors ${
+                                  active
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                            2nd Still-Offline
+                          </span>
+                          <span className="font-mono-num text-[11px] font-extrabold text-amber-700 dark:text-amber-300">
+                            {(autoPushConfig.stillOfflineFollowupDelaySec || 0) > 0
+                              ? formatOfflineDelayLabel(autoPushConfig.stillOfflineFollowupDelaySec)
+                              : 'Off'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {[
+                            { sec: 0, label: 'Off' },
+                            { sec: 300, label: '5m' },
+                            { sec: 600, label: '10m' },
+                            { sec: 900, label: '15m' },
+                            { sec: 1800, label: '30m' },
+                            { sec: 3600, label: '1h' },
+                            { sec: 7200, label: '2h' },
+                          ].map((opt) => {
+                            const active =
+                              (autoPushConfig.stillOfflineFollowupDelaySec || 0) === opt.sec;
+                            return (
+                              <button
+                                key={opt.sec}
+                                type="button"
+                                onClick={() =>
+                                  handleToggleAutoPushPatch({
+                                    stillOfflineFollowupDelaySec: opt.sec,
+                                  })
+                                }
+                                className={`rounded-lg px-2 py-1 text-[11px] font-bold transition-colors ${
+                                  active
+                                    ? opt.sec === 0
+                                      ? 'bg-slate-700 text-white'
+                                      : 'bg-amber-500 text-white'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* Per-Customer Mute / Allow */}
+                  {(autoPushConfig.linkDownScope === 'specific' ||
+                    autoPushConfig.linkDownScope === 'all') && (
+                    <section className="glass-panel rounded-3xl p-4 sm:p-5 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                          {autoPushConfig.linkDownScope === 'specific'
+                            ? 'Specific Customer Alerts'
+                            : 'Per-Customer Mute / Allow'}
+                        </h3>
+                        <span className="rounded-full bg-amber-500/12 px-2.5 py-0.5 font-mono-num text-[11px] font-extrabold text-amber-700 dark:text-amber-300">
+                          {smsAlertEnabledCount} ON
+                        </span>
+                      </div>
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
+                        <input
+                          type="search"
+                          value={smsCustSearch}
+                          onChange={(e) => setSmsCustSearch(e.target.value)}
+                          placeholder="কাস্টমার নাম / PPPoE / ID / মোবাইল খুঁজুন..."
+                          className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8.5 pr-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-amber-500/30"
+                        />
+                      </div>
+                      <div className="max-h-64 overflow-y-auto space-y-1.5 pr-1">
+                        {specificAlertCustomers.map((c) => {
+                          const scope = autoPushConfig.linkDownScope || 'all';
+                          const isOn = isCustomerNotificationEnabled(scope, c);
+                          return (
+                            <div
+                              key={c.id}
+                              className="flex items-center justify-between gap-2 rounded-xl bg-white/85 dark:bg-slate-900/75 border border-slate-200/75 dark:border-slate-800 px-3 py-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                                  {c.name}
+                                </p>
+                                <p className="font-mono-num text-[10.5px] text-slate-500 truncate">
+                                  {c.pppoeUsername || c.custId} · {c.mobile}
+                                </p>
+                              </div>
+                              {onToggleCustomerLinkDownAlert && (
+                                <ToggleSwitch
+                                  size="sm"
+                                  tone="amber"
+                                  disabled={togglingSmsCustId === c.id}
+                                  checked={isOn}
+                                  onChange={async () => {
+                                    setTogglingSmsCustId(c.id);
+                                    try {
+                                      if (scope === 'specific') {
+                                        await onToggleCustomerLinkDownAlert(c.id, {
+                                          enabled: !Boolean(c.linkDownSmsEnabled),
+                                        });
+                                      } else {
+                                        await onToggleCustomerLinkDownAlert(c.id, {
+                                          muted: !Boolean(c.linkDownMuted),
+                                        });
+                                      }
+                                    } finally {
+                                      setTogglingSmsCustId(null);
+                                    }
+                                  }}
+                                  ariaLabel={`Toggle alert for ${c.name}`}
+                                />
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+                </>
+              ) : (
+                <section className="glass-panel rounded-3xl p-4 sm:p-5 space-y-3">
+                  <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                    My Alert Preferences
+                  </h3>
+                  <div className="flex items-center justify-between gap-3 rounded-2xl bg-white/85 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3.5 py-3">
+                    <div className="flex items-center gap-2.5">
+                      <WifiOff className="h-4 w-4 text-rose-600 shrink-0" />
+                      <div>
+                        <p className="text-xs font-bold text-slate-900 dark:text-white">
+                          Connection Down / Offline
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          কার কানেকশন বন্ধ হচ্ছে (লাইভ নোটিফিকেশন)
+                        </p>
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      tone="rose"
+                      checked={prefs.notifyConnectionDown}
+                      onChange={(next) =>
+                        onUpdatePrefs({ ...prefs, notifyConnectionDown: next })
+                      }
+                      ariaLabel="Toggle Connection Down notifications"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-3 rounded-2xl bg-white/85 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3.5 py-3">
+                    <div className="flex items-center gap-2.5">
+                      <Wifi className="h-4 w-4 text-emerald-600 shrink-0" />
+                      <div>
+                        <p className="text-xs font-bold text-slate-900 dark:text-white">
+                          User Back Online
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          কে পুনরায় অনলাইন হচ্ছে (লাইভ নোটিফিকেশন)
+                        </p>
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      tone="emerald"
+                      checked={prefs.notifyConnectionOnline}
+                      onChange={(next) =>
+                        onUpdatePrefs({ ...prefs, notifyConnectionOnline: next })
+                      }
+                      ariaLabel="Toggle Back Online notifications"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-3 rounded-2xl bg-white/85 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3.5 py-3">
+                    <div className="flex items-center gap-2.5">
+                      <Megaphone className="h-4 w-4 text-amber-600 shrink-0" />
+                      <div>
+                        <p className="text-xs font-bold text-slate-900 dark:text-white">
+                          Admin Notice Notification
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          অ্যাডমিন নোটিশ পপআপ ও সাউন্ড
+                        </p>
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      tone="amber"
+                      checked={prefs.notifyAdminNotice !== false}
+                      onChange={(next) =>
+                        onUpdatePrefs({ ...prefs, notifyAdminNotice: next })
+                      }
+                      ariaLabel="Toggle Admin Notice notifications"
+                    />
+                  </div>
+                </section>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: LIVE FEED & ACTIVE OFFLINE ISSUES */}
+        {isFeedTab && (
+          <div className="glass-panel rounded-3xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200/70 dark:border-slate-800">
+              <div className="inline-flex items-center rounded-xl border border-slate-200/90 dark:border-slate-700 bg-slate-100/75 dark:bg-slate-900/65 p-1">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('active')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition-colors ${
+                    activeTab === 'active'
+                      ? 'bg-rose-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <WifiOff className="h-3.5 w-3.5" />
+                  Active Offline ({activeAlerts.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('events')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition-colors ${
+                    activeTab === 'events'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Bell className="h-3.5 w-3.5" />
+                  Live Event Log ({events.length})
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 flex-1 sm:flex-initial justify-end">
+                <div className="relative min-w-[180px] flex-1 sm:w-56 sm:flex-initial">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
+                  <input
+                    type="search"
+                    value={feedSearch}
+                    onChange={(e) => setFeedSearch(e.target.value)}
+                    placeholder="নাম, PPPoE, TJ বা Core খুঁজুন..."
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8.5 pr-3 py-1.5 text-xs text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500/30"
+                  />
+                </div>
+                {isAdmin && activeTab === 'events' && events.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={quickSendingId === '__all_events__'}
+                    onClick={() => void handleSendRecentLiveLogSummary()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 px-3 py-1.5 text-xs font-extrabold text-white shadow-xs"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    {quickSendingId === '__all_events__' ? 'Sending...' : 'Push Log'}
+                  </button>
+                )}
+                {isAdmin && activeTab === 'active' && activeAlerts.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={quickSendingId === '__all_active__'}
+                    onClick={() => void handleSendAllActiveIssues()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-rose-600 to-amber-600 hover:from-rose-700 hover:to-amber-700 disabled:opacity-60 px-3 py-1.5 text-xs font-extrabold text-white shadow-xs"
+                  >
+                    <Megaphone className="h-3.5 w-3.5" />
+                    {quickSendingId === '__all_active__'
+                      ? 'Sending...'
+                      : `Push All ${activeAlerts.length}`}
+                  </button>
+                )}
+                {activeTab === 'events' && unreadCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={onMarkAllRead}
+                    className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+                  >
+                    <CheckCheck className="h-3.5 w-3.5" />
+                    Mark Read
+                  </button>
+                )}
+                {activeTab === 'events' && events.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={onClearEvents}
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-rose-600"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {filteredFeedItems.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 py-10 px-4 text-center">
+                <BellOff className="h-7 w-7 mx-auto text-slate-300 dark:text-slate-600 mb-2" />
+                <p className="text-sm font-bold text-slate-700 dark:text-slate-200">
+                  {feedSearch.trim()
+                    ? 'সার্চ অনুযায়ী কোনো এলার্ট পাওয়া যায়নি'
+                    : activeTab === 'events'
+                      ? 'কোনো নতুন লাইভ ইভেন্ট এখনো আসেনি'
+                      : 'এই মুহূর্তে কোনো অফলাইন/লিংক-ডাউন ইস্যু নেই'}
+                </p>
+                <p className="text-xs text-slate-500 mt-1">
+                  {activeTab === 'events'
+                    ? 'Test Popup বা MikroTik লাইভ সিঙ্ক হলে এখানে এলার্ট দেখাবে।'
+                    : 'সব PPPoE কানেকশন স্বাভাবিক রয়েছে।'}
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {filteredFeedItems.map((item) => {
+                  const stripe =
+                    item.type === 'admin_broadcast'
+                      ? 'bg-indigo-500'
+                      : item.type === 'connection_down'
+                        ? 'bg-rose-500'
+                        : item.type === 'db_high'
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500';
+                  return (
+                    <div
+                      key={item.id}
+                      className="relative overflow-hidden rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/90 dark:bg-slate-900/75 pl-4 pr-3.5 py-3.5 space-y-2.5 shadow-2xs"
+                    >
+                      <span className={`absolute inset-y-0 left-0 w-1 ${stripe}`} />
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <div
+                            className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${
+                              item.type === 'admin_broadcast'
+                                ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-400'
+                                : item.type === 'connection_down'
+                                  ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
+                                  : item.type === 'db_high'
+                                    ? 'bg-amber-500/12 text-amber-600 dark:text-amber-400'
+                                    : 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                            }`}
+                          >
+                            {item.type === 'admin_broadcast' ? (
+                              <Megaphone className="h-4 w-4" />
+                            ) : item.type === 'connection_down' ? (
+                              <WifiOff className="h-4 w-4" />
+                            ) : item.type === 'db_high' ? (
+                              <Activity className="h-4 w-4" />
+                            ) : (
+                              <Wifi className="h-4 w-4" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+                              {item.type === 'admin_broadcast' ? item.title : item.customerName}
+                            </p>
+                            {item.type === 'admin_broadcast' ? (
+                              <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 leading-snug whitespace-pre-wrap">
+                                {item.body}
+                              </p>
+                            ) : (
+                              <>
+                                {item.pppoeUsername && (
+                                  <p className="font-mono-num text-[11px] font-bold text-emerald-700 dark:text-emerald-400 truncate">
+                                    {item.pppoeUsername}
+                                  </p>
+                                )}
+                                <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 leading-snug">
+                                  {item.ponPort ? `${item.ponPort}` : ''}
+                                  {item.tjLabel ? ` · ${item.tjLabel}` : ''}
+                                  {item.ponPort || item.tjLabel ? ' · ' : ''}
+                                  <strong>{item.statusLabel}</strong>
+                                </p>
+                                {(item.tjCoreColor || item.fiberCoreColor) && (
+                                  <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                                    {item.tjCoreColor && (
+                                      <span className="rounded-md bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300">
+                                        TJ Core: {item.tjCoreColor}
+                                      </span>
+                                    )}
+                                    {item.fiberCoreColor && (
+                                      <span className="rounded-md bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-bold text-teal-700 dark:text-teal-300">
+                                        Drop: {item.fiberCoreColor}
+                                        {item.splitterPort ? ` · P${item.splitterPort}` : ''}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        <span className="font-mono-num text-[10px] font-semibold text-slate-400 shrink-0 whitespace-nowrap">
+                          {formatRelativeTime(item.timestamp)}
+                        </span>
+                      </div>
+
+                      {isAdmin && (
+                        <div className="flex items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800/80">
+                          <button
+                            type="button"
+                            disabled={quickSendingId === item.id}
+                            onClick={() => void handleQuickSendItem(item)}
+                            className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-extrabold transition-all touch-manipulation ${
+                              quickSentIds[item.id]
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs'
+                            }`}
+                          >
+                            {quickSentIds[item.id] ? (
+                              <>
+                                <Check className="h-3.5 w-3.5" />
+                                Sent to Staff
+                              </>
+                            ) : (
+                              <>
+                                <Send className="h-3 w-3" />
+                                {quickSendingId === item.id ? 'Sending...' : 'Push to Staff'}
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handlePrefillFromItem(item)}
+                            title="Edit message or choose specific employee"
+                            className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-indigo-400 touch-manipulation shrink-0"
+                          >
+                            <Edit3 className="h-3 w-3" />
+                            Edit
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 5: MESSAGE TEMPLATE STUDIO, DISCORD WEBHOOK & SMS CHANNELS */}
+        {activeTab === 'templates' && isAdmin && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            {/* Left: Single Clean Tabbed Template Studio */}
+            <section className="lg:col-span-7 glass-panel rounded-3xl p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200/70 dark:border-slate-800">
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-violet-500/12 text-violet-600 dark:text-violet-400 border border-violet-500/20">
+                    <MessageSquare className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <h3 className="text-sm font-extrabold text-slate-900 dark:text-white leading-tight">
+                      Alert Message Templates
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Phone Push, Live Popup, Discord ও SMS — সব জায়গায় এই টেমপ্লেট কাজ করবে
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMessageTemplatesDraft(DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES);
+                      setTimePeriodsDraft(DEFAULT_TIME_OF_DAY_PERIODS);
+                    }}
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 hover:border-violet-400"
+                  >
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    disabled={autoPushSaving}
+                    onClick={() => void handleSaveMessageTemplates()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 disabled:opacity-60 px-3.5 py-1.5 text-xs font-extrabold text-white shadow-xs"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    {autoPushSaving ? 'Saving...' : 'Save Templates'}
+                  </button>
+                </div>
+              </div>
+
+              {/* 3-Tab Template Switcher */}
+              <div className="grid grid-cols-3 gap-1.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/70 p-1">
+                {(
+                  [
+                    {
+                      key: 'connection_down',
+                      label: '🔴 Link Down',
+                      activeCls: 'bg-rose-600 text-white shadow-xs',
+                    },
+                    {
+                      key: 'connection_still_offline',
+                      label: '🟠 2nd Reminder',
+                      activeCls: 'bg-amber-500 text-white shadow-xs',
+                    },
+                    {
+                      key: 'connection_online',
+                      label: '🟢 Back Online',
+                      activeCls: 'bg-emerald-600 text-white shadow-xs',
+                    },
+                  ] as Array<{
+                    key: keyof NotificationMessageTemplates;
+                    label: string;
+                    activeCls: string;
+                  }>
+                ).map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setActiveTemplateKey(item.key)}
+                    className={`rounded-xl py-2 px-2 text-xs font-extrabold transition-all touch-manipulation ${
+                      activeTemplateKey === item.key
+                        ? item.activeCls
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Click-to-Insert Placeholder Chips */}
+              <div className="space-y-1.5">
+                <p className="text-[10.5px] font-bold text-slate-500 dark:text-slate-400">
+                  ক্লিক করে মেসেজে টোকেন যোগ করুন (TJ ও Fiber Core সহ):
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {TEMPLATE_PLACEHOLDER_CHIPS.map((chip) => (
+                    <button
+                      key={chip.token}
+                      type="button"
+                      onClick={() =>
+                        setMessageTemplatesDraft((prev) => ({
+                          ...prev,
+                          [activeTemplateSection.type]: {
+                            ...prev[activeTemplateSection.type],
+                            body: prev[activeTemplateSection.type].body
+                              ? `${prev[activeTemplateSection.type].body} ${chip.token}`
+                              : chip.token,
+                          },
+                        }))
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-violet-300/70 dark:border-violet-800/70 bg-violet-50/75 dark:bg-violet-950/30 hover:bg-violet-100 dark:hover:bg-violet-900/40 px-2 py-1 text-[10.5px] font-bold text-violet-800 dark:text-violet-200 transition-colors"
+                    >
+                      <span className="font-mono-num">{chip.token}</span>
+                      <span className="text-[9.5px] opacity-70">· {chip.hint}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Active Template Editor */}
+              <div className="space-y-3">
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                    {activeTemplateSection.label} — Title
+                  </span>
+                  <input
+                    value={activeTemplate.title}
+                    maxLength={240}
+                    onChange={(e) =>
+                      setMessageTemplatesDraft((prev) => ({
+                        ...prev,
+                        [activeTemplateSection.type]: {
+                          ...prev[activeTemplateSection.type],
+                          title: e.target.value,
+                        },
+                      }))
+                    }
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-violet-500/35"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                    {activeTemplateSection.label} — Message Body
+                  </span>
+                  <textarea
+                    value={activeTemplate.body}
+                    maxLength={1800}
+                    rows={5}
+                    onChange={(e) =>
+                      setMessageTemplatesDraft((prev) => ({
+                        ...prev,
+                        [activeTemplateSection.type]: {
+                          ...prev[activeTemplateSection.type],
+                          body: e.target.value,
+                        },
+                      }))
+                    }
+                    className="w-full resize-y rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-xs font-semibold leading-relaxed text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-violet-500/35"
+                  />
+                </label>
+              </div>
+
+              {/* Dark Phone & Discord Preview Card */}
+              <div className="rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-gradient-to-br from-slate-900 to-slate-800 dark:from-slate-950 dark:to-slate-900 p-4 text-white space-y-1.5 shadow-md">
+                <div className="flex items-center justify-between gap-2 text-[10px] font-bold text-slate-300">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                    Live Alert Preview ({activeTemplateSection.label})
+                  </span>
+                  <span className="rounded-md bg-white/10 px-1.5 py-0.5 text-[9.5px]">
+                    TJ-02 · Core: Blue
+                  </span>
+                </div>
+                <p className="text-xs font-extrabold text-white">
+                  {activeTemplatePreview.title}
+                </p>
+                <p className="whitespace-pre-wrap break-words text-[11px] leading-relaxed text-slate-200">
+                  {activeTemplatePreview.body}
+                </p>
+              </div>
+            </section>
+
+            {/* Right: Discord Live Webhook + Bengali Time Periods + SMS Gateway */}
+            <div className="lg:col-span-5 space-y-4">
+              {/* Dedicated Discord Live Network Webhook */}
+              <section className="glass-panel rounded-3xl p-4 sm:p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200/70 dark:border-slate-800">
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-extrabold text-slate-900 dark:text-white">
+                      Discord Live Network Webhook
+                    </h3>
+                    <p className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      {discordNetStatus?.configured
+                        ? `Connected (${discordNetStatus.source}): ${discordNetStatus.maskedUrl}`
+                        : 'Env: DISCORD_NETWORK_WEBHOOK_URL অথবা নিচে পেস্ট করুন'}
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    size="sm"
+                    tone="indigo"
+                    checked={Boolean(discordNetStatus?.enabled)}
+                    onChange={(next) =>
+                      void handleSaveDiscordNetworkWebhook({ enabled: next })
+                    }
+                    ariaLabel="Toggle Discord Live Network Webhook"
+                  />
+                </div>
+                <input
+                  type="url"
+                  value={discordNetUrlDraft}
+                  onChange={(e) => setDiscordNetUrlDraft(e.target.value)}
+                  placeholder="https://discord.com/api/webhooks/..."
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500/30"
+                />
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      {
+                        label: '🔴 Offline',
+                        on: discordNetStatus?.notifyOffline ?? true,
+                        onClick: () =>
+                          void handleSaveDiscordNetworkWebhook({
+                            notifyOffline: !(discordNetStatus?.notifyOffline ?? true),
+                          }),
+                      },
+                      {
+                        label: '🟠 2nd Alert',
+                        on: discordNetStatus?.notifyStillOffline ?? true,
+                        onClick: () =>
+                          void handleSaveDiscordNetworkWebhook({
+                            notifyStillOffline: !(discordNetStatus?.notifyStillOffline ?? true),
+                          }),
+                      },
+                      {
+                        label: '🟢 Online',
+                        on: discordNetStatus?.notifyOnline ?? true,
+                        onClick: () =>
+                          void handleSaveDiscordNetworkWebhook({
+                            notifyOnline: !(discordNetStatus?.notifyOnline ?? true),
+                          }),
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      onClick={item.onClick}
+                      className={`rounded-xl border py-1.5 px-2 text-[10.5px] font-extrabold transition-colors ${
+                        item.on
+                          ? 'border-indigo-500/40 bg-indigo-500/12 text-indigo-800 dark:text-indigo-200'
+                          : 'border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800 text-slate-500'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={discordNetBusy !== null}
+                    onClick={() => void handleSaveDiscordNetworkWebhook()}
+                    className="rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 px-3 py-1.5 text-[11px] font-extrabold text-white"
+                  >
+                    {discordNetBusy === 'save' ? 'Saving...' : 'Save Webhook'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={discordNetBusy !== null || !discordNetStatus?.configured}
+                    onClick={() => void handleTestDiscordNetwork('offline')}
+                    className="rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 px-2.5 py-1.5 text-[10.5px] font-bold text-rose-700 dark:text-rose-300 disabled:opacity-50"
+                  >
+                    Test Offline
+                  </button>
+                  <button
+                    type="button"
+                    disabled={discordNetBusy !== null || !discordNetStatus?.configured}
+                    onClick={() => void handleTestDiscordNetwork('still_offline')}
+                    className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-2.5 py-1.5 text-[10.5px] font-bold text-amber-800 dark:text-amber-300 disabled:opacity-50"
+                  >
+                    Test 2nd
+                  </button>
+                  <button
+                    type="button"
+                    disabled={discordNetBusy !== null || !discordNetStatus?.configured}
+                    onClick={() => void handleTestDiscordNetwork('online')}
+                    className="rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 px-2.5 py-1.5 text-[10.5px] font-bold text-emerald-700 dark:text-emerald-300 disabled:opacity-50"
+                  >
+                    Test Online
+                  </button>
+                </div>
+              </section>
+
+              {/* Bengali Time-of-Day Periods */}
+              <section className="glass-panel rounded-3xl p-4 sm:p-5 space-y-2.5">
+                <div>
+                  <h3 className="text-xs font-extrabold text-slate-900 dark:text-white">
+                    সময়কাল (সকাল · দুপুর · সন্ধ্যা · রাত · মধ্যরাত)
+                  </h3>
+                  <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    পরিবর্তন করে বাম পাশের Save Templates বাটনে ক্লিক করুন
+                  </p>
+                </div>
+                <div className="space-y-1.5">
+                  {timePeriodsDraft.map((period) => (
+                    <div
+                      key={period.id}
+                      className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/85 dark:bg-slate-900/70 px-2.5 py-2"
+                    >
+                      <input
+                        type="text"
+                        value={period.label}
+                        maxLength={24}
+                        aria-label={`${period.id} label`}
+                        onChange={(e) =>
+                          setTimePeriodsDraft((prev) =>
+                            prev.map((item) =>
+                              item.id === period.id ? { ...item, label: e.target.value } : item
+                            )
+                          )
+                        }
+                        className="w-20 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-xs font-extrabold text-slate-900 dark:text-white"
+                      />
+                      <div className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500">
+                        <input
+                          type="number"
+                          min={0}
+                          max={23}
+                          aria-label={`${period.id} start hour`}
+                          value={period.startHour}
+                          onChange={(e) =>
+                            setTimePeriodsDraft((prev) =>
+                              prev.map((item) =>
+                                item.id === period.id
+                                  ? {
+                                      ...item,
+                                      startHour: Math.max(
+                                        0,
+                                        Math.min(23, Number(e.target.value) || 0)
+                                      ),
+                                    }
+                                  : item
+                              )
+                            )
+                          }
+                          className="w-11 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-1 py-1 text-center font-mono-num text-xs font-bold text-slate-900 dark:text-white"
+                        />
+                        <span>–</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={23}
+                          aria-label={`${period.id} end hour`}
+                          value={period.endHour}
+                          onChange={(e) =>
+                            setTimePeriodsDraft((prev) =>
+                              prev.map((item) =>
+                                item.id === period.id
+                                  ? {
+                                      ...item,
+                                      endHour: Math.max(
+                                        0,
+                                        Math.min(23, Number(e.target.value) || 0)
+                                      ),
+                                    }
+                                  : item
+                              )
+                            )
+                          }
+                          className="w-11 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-1 py-1 text-center font-mono-num text-xs font-bold text-slate-900 dark:text-white"
+                        />
+                      </div>
+                      <span className="ml-auto font-mono-num text-[10px] font-bold text-indigo-700 dark:text-indigo-300">
+                        {formatTimePeriodRangeDisplay(period.startHour, period.endHour)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {/* SMS Gateway & Relay */}
+              <section className="glass-panel rounded-3xl p-4 sm:p-5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-extrabold text-slate-900 dark:text-white">
+                    SMS Gateway &amp; Relay
+                  </h3>
+                  <div className="inline-flex items-center gap-2 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                    <span>Discord Relay</span>
+                    <ToggleSwitch
+                      size="sm"
+                      tone="indigo"
+                      checked={Boolean(autoPushConfig.smsRelayDiscord)}
+                      onChange={(next) =>
+                        handleToggleAutoPushPatch({ smsRelayDiscord: next })
+                      }
+                      ariaLabel="Toggle SMS Discord Relay"
+                    />
+                  </div>
+                </div>
+                <input
+                  type="tel"
+                  value={smsAdminMobileDraft}
+                  onChange={(e) => setSmsAdminMobileDraft(e.target.value)}
+                  placeholder="Admin SMS Mobile (017...)"
+                  aria-label="Admin SMS Mobile"
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono-num text-slate-900 dark:text-white outline-none"
+                />
+                <input
+                  type="url"
+                  value={smsGatewayDraft}
+                  onChange={(e) => setSmsGatewayDraft(e.target.value)}
+                  placeholder="SMS Gateway URL (https://sms.example/send?to={mobile}&msg={message})"
+                  aria-label="SMS Gateway URL"
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono text-slate-900 dark:text-white outline-none"
+                />
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={autoPushSaving}
+                    onClick={() => void handleSaveSmsSettings()}
+                    className="rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-3.5 py-1.5 text-xs font-extrabold text-white"
+                  >
+                    {autoPushSaving ? 'Saving...' : 'Save SMS'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testingLinkDown}
+                    onClick={() => void handleTestLinkDownSmsAlert()}
+                    className="rounded-xl border border-amber-400 bg-amber-500/12 hover:bg-amber-500/20 disabled:opacity-60 px-3 py-1.5 text-xs font-extrabold text-amber-800 dark:text-amber-300"
+                  >
+                    {testingLinkDown ? 'Testing...' : 'Test Alert'}
+                  </button>
+                </div>
+              </section>
+            </div>
+          </div>
+        )}
+      </div>
     );
   }
 
@@ -1110,14 +3926,28 @@ export function NotificationCenter({
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setOpen(false)}
-                  aria-label="Close notifications panel"
-                  className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white touch-manipulation"
-                >
-                  <X className="h-4.5 w-4.5" />
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onOpenFullPage && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        onOpenFullPage();
+                      }}
+                      className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-extrabold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 touch-manipulation"
+                    >
+                      Full View
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setOpen(false)}
+                    aria-label="Close notifications panel"
+                    className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white touch-manipulation"
+                  >
+                    <X className="h-4.5 w-4.5" />
+                  </button>
+                </div>
               </div>
 
               {/* Sticky Navigation Tabs Bar (always reachable on mobile without scrolling!) */}
@@ -1261,6 +4091,20 @@ export function NotificationCenter({
                         <VolumeX className="h-3 w-3" />
                       )}
                       Sound {prefs.soundEnabled ? 'ON' : 'OFF'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleToggleAdminNotice(!adminNoticeEnabled)}
+                      title="Admin Notice নোটিফিকেশন চালু বা বন্ধ করুন"
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] font-bold touch-manipulation ${
+                        adminNoticeEnabled
+                          ? 'border-indigo-500/35 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
+                          : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      }`}
+                    >
+                      <Megaphone className="h-3 w-3" />
+                      Admin Notice {adminNoticeEnabled ? 'ON' : 'OFF'}
                     </button>
                   </div>
 
@@ -1597,294 +4441,83 @@ export function NotificationCenter({
                                     className="h-4 w-4 accent-emerald-600 rounded"
                                   />
                                 </label>
+
+                                <label className="flex items-center justify-between gap-2 rounded-xl bg-white/90 dark:bg-slate-900/80 px-2.5 py-2 text-[11px] font-bold text-slate-800 dark:text-slate-100 cursor-pointer">
+                                  <span className="flex items-center gap-1.5">
+                                    <Megaphone className="h-3.5 w-3.5 text-amber-600" />
+                                    Admin Notice (Broadcast &amp; Popup)
+                                  </span>
+                                  <input
+                                    type="checkbox"
+                                    checked={adminNoticeEnabled}
+                                    onChange={(e) => handleToggleAdminNotice(e.target.checked)}
+                                    className="h-4 w-4 accent-amber-600 rounded"
+                                  />
+                                </label>
                               </div>
                             </div>
                           )}
 
                           {showDevicesList && pushDevices.length > 0 && (
-                            <div className="space-y-1.5 pt-2 border-t border-indigo-200/70 dark:border-indigo-900/50 max-h-40 overflow-y-auto">
-                              {pushDevices.map((dev) => (
-                                <div
-                                  key={dev.id}
-                                  className="flex items-center justify-between gap-2 rounded-xl bg-white/90 dark:bg-slate-900/80 px-2.5 py-1.5 text-[11px]"
-                                >
-                                  <div className="min-w-0">
-                                    <p className="font-bold text-slate-800 dark:text-slate-100 truncate">
-                                      {dev.employeeName}{' '}
-                                      <span className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
-                                        ({dev.employeeRole})
-                                      </span>
-                                    </p>
-                                    <p className="text-[10px] text-slate-500 truncate">
-                                      {dev.deviceLabel} · {formatRelativeTime(dev.lastUsedAt)}
-                                    </p>
-                                  </div>
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleRemoveDevice(dev.id)}
-                                    title="Remove device"
-                                    className="text-slate-400 hover:text-rose-600 p-1.5 shrink-0 touch-manipulation"
+                            <div className="space-y-1.5 pt-2 border-t border-indigo-200/70 dark:border-indigo-900/50 max-h-44 overflow-y-auto">
+                              {pushDevices.map((dev) => {
+                                const deviceOn = dev.enabled !== false;
+                                return (
+                                  <div
+                                    key={dev.id}
+                                    className={`flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-[11px] ${
+                                      deviceOn
+                                        ? 'bg-white/90 dark:bg-slate-900/80'
+                                        : 'bg-slate-100/80 dark:bg-slate-900/40 opacity-80'
+                                    }`}
                                   >
-                                    <Trash2 className="h-3.5 w-3.5" />
-                                  </button>
-                                </div>
-                              ))}
+                                    <div className="min-w-0">
+                                      <p className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                                        {dev.employeeName}{' '}
+                                        <span className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
+                                          ({dev.employeeRole})
+                                        </span>
+                                      </p>
+                                      <p className="text-[10px] text-slate-500 truncate">
+                                        {dev.deviceLabel} · {formatRelativeTime(dev.lastUsedAt)}
+                                      </p>
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <button
+                                        type="button"
+                                        disabled={togglingDeviceId === dev.id}
+                                        onClick={() => void handleToggleDeviceEnabled(dev)}
+                                        className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold transition-colors touch-manipulation ${
+                                          deviceOn
+                                            ? 'bg-emerald-600 text-white'
+                                            : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                        }`}
+                                      >
+                                        {deviceOn ? 'ON' : 'OFF'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleRemoveDevice(dev.id)}
+                                        title="Remove device"
+                                        className="text-slate-400 hover:text-rose-600 p-1.5 shrink-0 touch-manipulation"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
                         </div>
 
                         {/* Admin Manual Broadcast & Network Alert Composer (Mobile-Safe 16px Inputs!) */}
-                        <form
-                          id="admin-broadcast-form"
-                          onSubmit={(e) => void handleSendBroadcast(e)}
-                          className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/75 dark:bg-slate-800/40 p-3.5 sm:p-4 space-y-3"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <p className="text-xs font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
-                              <Megaphone className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                              Manual Message / Alert Push
-                            </p>
-                            <span className="rounded-md bg-indigo-600/12 px-1.5 py-0.5 text-[10px] font-bold text-indigo-700 dark:text-indigo-300">
-                              Admin Only
-                            </span>
-                          </div>
-
-                          {/* Optional Customer Picker for 1-Tap Manual Network Alert */}
-                          {sortedCustomerChoices.length > 0 && (
-                            <div>
-                              <label
-                                htmlFor="bc-customer-select"
-                                className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1"
-                              >
-                                Customer (Optional — Down/Online/dB অটো-ফিল)
-                              </label>
-                              <select
-                                id="bc-customer-select"
-                                value={selectedCustomerId}
-                                onChange={(e) => setSelectedCustomerId(e.target.value)}
-                                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-base sm:text-xs font-semibold text-slate-900 dark:text-white"
-                              >
-                                <option value="">-- General Notice (No specific user) --</option>
-                                {sortedCustomerChoices.map((c) => (
-                                  <option key={c.id} value={c.id}>
-                                    {c.name} ({c.pppoeUsername || c.custId})
-                                    {c.tjNumber ? ` · ${c.tjNumber}` : ''}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                          )}
-
-                          {/* Quick Templates (Network Alerts + General Notices) */}
-                          <div className="flex flex-wrap gap-1.5">
-                            {QUICK_BROADCAST_TEMPLATES.map((tpl) => (
-                              <button
-                                key={tpl.id}
-                                type="button"
-                                onClick={() => applyQuickTemplate(tpl)}
-                                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-indigo-400 active:scale-95 transition-all touch-manipulation"
-                              >
-                                {tpl.label}
-                              </button>
-                            ))}
-                          </div>
-
-                          <div>
-                            <label
-                              htmlFor="bc-title-input"
-                              className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1"
-                            >
-                              Notification Title
-                            </label>
-                            <input
-                              id="bc-title-input"
-                              type="text"
-                              value={bcTitle}
-                              onChange={(e) => setBcTitle(e.target.value)}
-                              maxLength={120}
-                              required
-                              placeholder="যেমন: Connection Down / জরুরি নোটিশ"
-                              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-base sm:text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
-                            />
-                          </div>
-
-                          <div>
-                            <label
-                              htmlFor="bc-body-input"
-                              className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1"
-                            >
-                              Message
-                            </label>
-                            <textarea
-                              id="bc-body-input"
-                              rows={3}
-                              value={bcBody}
-                              onChange={(e) => setBcBody(e.target.value)}
-                              maxLength={600}
-                              required
-                              placeholder="যা কর্মচারীদের ফোনের নোটিফিকেশনে যাবে তা এখানে লিখুন..."
-                              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-base sm:text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40 resize-none"
-                            />
-                          </div>
-
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                            <div>
-                              <label
-                                htmlFor="bc-priority-select"
-                                className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1"
-                              >
-                                Priority
-                              </label>
-                              <select
-                                id="bc-priority-select"
-                                value={bcPriority}
-                                onChange={(e) =>
-                                  setBcPriority(e.target.value as BroadcastPriority)
-                                }
-                                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-base sm:text-xs font-semibold text-slate-900 dark:text-white"
-                              >
-                                <option value="info">Normal (Info)</option>
-                                <option value="warning">Warning (Alert)</option>
-                                <option value="urgent">Urgent (High Push)</option>
-                              </select>
-                            </div>
-
-                            <div>
-                              <label
-                                htmlFor="bc-target-select"
-                                className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1"
-                              >
-                                Send To
-                              </label>
-                              <select
-                                id="bc-target-select"
-                                value={bcTargetMode}
-                                onChange={(e) => {
-                                  setBcTargetMode(e.target.value as BroadcastTargetMode);
-                                  setBcTargetValue('');
-                                }}
-                                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-base sm:text-xs font-semibold text-slate-900 dark:text-white"
-                              >
-                                <option value="all">All Devices (সবার ফোনে)</option>
-                                <option value="role">Specific Role</option>
-                                <option value="employee">Specific Staff</option>
-                              </select>
-                            </div>
-                          </div>
-
-                          {bcTargetMode === 'role' && (
-                            <select
-                              aria-label="Select target role"
-                              value={bcTargetValue}
-                              onChange={(e) => setBcTargetValue(e.target.value)}
-                              required
-                              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-base sm:text-xs font-semibold text-slate-900 dark:text-white"
-                            >
-                              <option value="">-- Select Role --</option>
-                              <option value="Admin">Admin</option>
-                              <option value="Accounts">Accounts</option>
-                              <option value="Collector">Collector</option>
-                              <option value="Support">Support</option>
-                            </select>
-                          )}
-
-                          {bcTargetMode === 'employee' && (
-                            <select
-                              aria-label="Select target staff member"
-                              value={bcTargetValue}
-                              onChange={(e) => setBcTargetValue(e.target.value)}
-                              required
-                              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-base sm:text-xs font-semibold text-slate-900 dark:text-white"
-                            >
-                              <option value="">-- Select Staff Member --</option>
-                              {employees.map((emp) => (
-                                <option key={emp.id} value={emp.id}>
-                                  {emp.name} ({emp.role})
-                                </option>
-                              ))}
-                            </select>
-                          )}
-
-                          {broadcastFeedback && (
-                            <div
-                              role="status"
-                              className={`rounded-xl border px-3 py-2.5 text-xs font-semibold leading-relaxed ${
-                                broadcastFeedback.kind === 'success'
-                                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
-                                  : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                              }`}
-                            >
-                              {broadcastFeedback.text}
-                            </div>
-                          )}
-                        </form>
+                        {broadcastComposerForm}
                       </>
                     )}
 
                     {/* Broadcast History List */}
-                    <div className="space-y-2 pb-2">
-                      <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                        {isAdmin
-                          ? `Sent & Auto Push History (${broadcasts.length})`
-                          : `Admin Notices & Alerts (${broadcasts.length})`}
-                      </p>
-                      {broadcasts.length === 0 ? (
-                        <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 p-5 text-center">
-                          <Megaphone className="h-5 w-5 mx-auto text-slate-400 mb-1.5" />
-                          <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
-                            এখনো কোনো ব্রডকাস্ট নোটিফিকেশন পাঠানো হয়নি
-                          </p>
-                        </div>
-                      ) : (
-                        broadcasts.map((bc) => (
-                          <div
-                            key={bc.id}
-                            className={`rounded-2xl border p-3 space-y-1.5 ${
-                              bc.priority === 'urgent'
-                                ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50/55 dark:bg-rose-950/20'
-                                : bc.priority === 'warning'
-                                  ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/55 dark:bg-amber-950/20'
-                                  : 'border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/50 dark:bg-indigo-950/20'
-                            }`}
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="min-w-0">
-                                <p className="text-xs font-extrabold text-slate-900 dark:text-white leading-snug">
-                                  {bc.title}
-                                </p>
-                                <p className="text-[11px] text-slate-700 dark:text-slate-300 mt-0.5 whitespace-pre-wrap leading-relaxed">
-                                  {bc.body}
-                                </p>
-                              </div>
-                              {isAdmin && (
-                                <button
-                                  type="button"
-                                  onClick={() => void onDeleteBroadcast(bc.id)}
-                                  title="Delete notice"
-                                  className="text-slate-400 hover:text-rose-600 p-1.5 shrink-0 touch-manipulation"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              )}
-                            </div>
-                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px] font-semibold text-slate-500 dark:text-slate-400">
-                              <span>
-                                By {bc.sentByName} ·{' '}
-                                {bc.targetMode === 'all'
-                                  ? 'All Devices'
-                                  : `${bc.targetMode}: ${bc.targetValue}`}
-                              </span>
-                              <span className="font-mono-num">
-                                {bc.delivery
-                                  ? `Push ${bc.delivery.pushDelivered}/${bc.delivery.targeted} · `
-                                  : ''}
-                                {formatRelativeTime(bc.createdAt)}
-                              </span>
-                            </div>
-                          </div>
-                        ))
-                      )}
-                    </div>
+                    {broadcastHistoryBlock}
                   </div>
                 )}
 
@@ -1899,10 +4532,10 @@ export function NotificationCenter({
                         নিচের placeholder-গুলো message-এর যেখানে দরকার বসান:
                       </p>
                       <p className="font-mono-num text-[10px] leading-relaxed text-violet-800 dark:text-violet-200 break-words">
-                        {'{customerName}'} {'{pppoeUsername}'} {'{status}'} {'{downTime}'} {'{downTimeBn}'} {'{downSince}'} {'{tj}'} {'{area}'} {'{ponPort}'} {'{timestamp}'}
+                        {'{customerName}'} {'{pppoeUsername}'} {'{status}'} {'{downTime}'} {'{downTimeBn}'} {'{downSince}'} {'{tj}'} {'{tjDetail}'} {'{tjCoreColor}'} {'{coreColor}'} {'{splitterPort}'} {'{area}'} {'{ponPort}'} {'{timestamp}'}
                       </p>
-                      <p className="text-[10.5px] leading-relaxed text-amber-700 dark:text-amber-300">
-                        Optical Signal রাখা হয়নি: MikroTik PPPoE session থেকে ONU optical power পাওয়া যায় না; এই notification flow-তে OLT optical data যুক্ত নেই।
+                      <p className="text-[10.5px] leading-relaxed text-slate-600 dark:text-slate-300">
+                        MikroTik PPPoE লাইভ স্ট্যাটাস অনুযায়ী এই টেমপ্লেট অটো পূরণ হয়ে ফোনে যাবে।
                       </p>
                       <button
                         type="button"
@@ -1918,13 +4551,13 @@ export function NotificationCenter({
                     <section className="rounded-2xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/60 dark:bg-blue-950/20 p-3.5 space-y-3">
                       <div className="flex items-start gap-2">
                         <input
-                          id="employee-alert-routing"
+                          id={`${idPrefix}-drawer-employee-alert-routing`}
                           type="checkbox"
                           checked={employeeRoutingEnabledDraft}
                           onChange={(e) => setEmployeeRoutingEnabledDraft(e.target.checked)}
                           className="mt-0.5 h-4 w-4 accent-blue-600"
                         />
-                        <label htmlFor="employee-alert-routing" className="space-y-1">
+                        <label htmlFor={`${idPrefix}-drawer-employee-alert-routing`} className="space-y-1">
                           <span className="block text-xs font-extrabold text-slate-900 dark:text-white">
                             Employee-specific outage alerts
                           </span>
@@ -2347,6 +4980,26 @@ export function NotificationCenter({
                               className="h-4 w-4 accent-emerald-600 rounded"
                             />
                           </label>
+
+                          <label className="flex items-center justify-between gap-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2 cursor-pointer">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <Megaphone className="h-4 w-4 text-amber-600 shrink-0" />
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-slate-900 dark:text-white">
+                                  Admin Notice
+                                </p>
+                                <p className="text-[10.5px] text-slate-500 truncate">
+                                  অ্যাডমিন নোটিশ পপআপ ও পুশ (বন্ধ রাখা যাবে)
+                                </p>
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={adminNoticeEnabled}
+                              onChange={(e) => handleToggleAdminNotice(e.target.checked)}
+                              className="h-4 w-4 accent-amber-600 rounded"
+                            />
+                          </label>
                         </div>
                       )}
                     </div>
@@ -2497,7 +5150,7 @@ export function NotificationCenter({
                 ) : activeTab === 'broadcast' && isAdmin ? (
                   <button
                     type="submit"
-                    form="admin-broadcast-form"
+                    form={formId}
                     disabled={sendingBroadcast}
                     className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-emerald-600 hover:from-indigo-700 hover:to-emerald-700 disabled:opacity-60 py-3 px-4 text-sm sm:text-xs font-extrabold text-white shadow-md active:scale-[0.99] transition-all touch-manipulation"
                   >

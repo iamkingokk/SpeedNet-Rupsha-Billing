@@ -3,8 +3,12 @@ import test from 'node:test';
 import type { EmployeeNetworkAlertRoute } from '../src/types/portal';
 import type { NetworkNotificationEvent } from '../src/utils/networkNotifications';
 import {
+  buildSessionOnlineLookup,
+  GLOBAL_FOLLOWUP_RECIPIENT_ID,
   partitionDueNetworkAlertDeliveries,
+  planGlobalStillOfflineFollowup,
   planPendingNetworkAlertDeliveries,
+  pruneOnlinePendingDeliveries,
 } from './networkAlertRouting';
 
 const downEvent: NetworkNotificationEvent = {
@@ -70,4 +74,53 @@ test('does not deliver scheduled alerts before due time or after recovery', () =
   );
   assert.equal(recovered.due.length, 0);
   assert.equal(recovered.remaining.length, 0);
+});
+
+test('global still-offline 2nd reminder fires for Web & Discord even when employee routing is off', () => {
+  const globalDelivery = planGlobalStillOfflineFollowup(downEvent, 900);
+  assert.ok(globalDelivery);
+  assert.equal(globalDelivery.employeeId, GLOBAL_FOLLOWUP_RECIPIENT_ID);
+  assert.equal(globalDelivery.dueAt, '2026-12-14T16:45:00.000Z');
+  assert.equal(globalDelivery.event.messageTemplate, 'connection_still_offline');
+
+  const before = partitionDueNetworkAlertDeliveries(
+    [globalDelivery],
+    [],
+    new Map([['rahim15000@sp', false]]),
+    true,
+    Date.parse('2026-12-14T16:44:59.000Z'),
+    { employeeRoutingEnabled: false }
+  );
+  assert.equal(before.due.length, 0);
+  assert.equal(before.remaining.length, 1);
+
+  const due = partitionDueNetworkAlertDeliveries(
+    [globalDelivery],
+    [],
+    new Map([['rahim15000@sp', false]]),
+    true,
+    Date.parse('2026-12-14T16:45:00.000Z'),
+    { employeeRoutingEnabled: false }
+  );
+  assert.equal(due.due.length, 1);
+  assert.equal(due.due[0]?.employeeId, GLOBAL_FOLLOWUP_RECIPIENT_ID);
+
+  // If user comes back online (even with realm stripped), 2nd reminder is cancelled and NEVER fires
+  const onlineLookup = buildSessionOnlineLookup([{ username: 'rahim15000', online: true }]);
+  const cancelledAfterRecovery = partitionDueNetworkAlertDeliveries(
+    [globalDelivery],
+    [],
+    onlineLookup,
+    true,
+    Date.parse('2026-12-14T16:45:00.000Z'),
+    { employeeRoutingEnabled: false }
+  );
+  assert.equal(cancelledAfterRecovery.due.length, 0);
+  assert.equal(cancelledAfterRecovery.remaining.length, 0);
+
+  const pruned = pruneOnlinePendingDeliveries(
+    [globalDelivery],
+    [{ username: 'rahim15000', online: true }]
+  );
+  assert.equal(pruned.length, 0);
 });

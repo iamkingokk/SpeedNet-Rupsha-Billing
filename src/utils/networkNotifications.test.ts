@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { Customer, MikrotikSession, VsolOnuRecord } from '../types/portal';
+import type { Customer, MikrotikSession, PonGroup, PonTjBox } from '../types/portal';
 import {
   buildActiveNetworkAlertsList,
   buildSessionOutageKey,
   clampOfflineNotifyDelaySec,
   classifyDbForNotification,
   DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+  DEFAULT_TIME_OF_DAY_PERIODS,
   detectNetworkTransitionEvents,
+  formatDhakaDateTime,
   formatNetworkNotificationEvent,
   isCustomerNotificationEnabled,
+  isNotificationKindAllowedForEmployee,
+  resolveBroadcastNotificationKind,
+  resolveTimeOfDayLabel,
   shouldEmitLinkDown,
 } from './networkNotifications';
 
@@ -71,47 +76,7 @@ test('classifyDbForNotification detects high laser (> -8 dBm), high attenuation 
   assert.equal(classifyDbForNotification(-26.0, -28, true), 'weak_loss');
 });
 
-test('detectNetworkTransitionEvents emits Connection Down, Back Online, and High dB notifications without duplicate PPPoE spam', () => {
-  const prevOnus: VsolOnuRecord[] = [
-    {
-      id: 'onu-1',
-      ponPort: 'EPON0/1',
-      onuId: '1',
-      macOrSn: 'E0:67:B3:11:22:33',
-      status: 'Online',
-      onuRxDbm: -19.5,
-      oltRxDbm: -21.0,
-      distanceMeters: 420,
-      tjNumber: 'TJ-01',
-      pppoeUsername: 'bakkar15000@sp',
-    },
-    {
-      id: 'onu-2',
-      ponPort: 'EPON0/1',
-      onuId: '2',
-      macOrSn: 'B4:A5:AC:44:55:66',
-      status: 'LOS',
-      onuRxDbm: -32.0,
-      oltRxDbm: null,
-      distanceMeters: 680,
-      tjNumber: 'TJ-02',
-      pppoeUsername: 'karim15012@sp',
-    },
-  ];
-
-  const nextOnus: VsolOnuRecord[] = [
-    {
-      ...prevOnus[0],
-      status: 'LOS',
-      onuRxDbm: -31.2, // went down AND high attenuation!
-    },
-    {
-      ...prevOnus[1],
-      status: 'Online',
-      onuRxDbm: -20.4, // came back online!
-    },
-  ];
-
+test('detectNetworkTransitionEvents emits Connection Down and Back Online notifications for portal customers', () => {
   const prevSessions: MikrotikSession[] = [
     { id: 's1', username: 'bakkar15000@sp', online: true },
     { id: 's2', username: 'karim15012@sp', online: false },
@@ -119,14 +84,12 @@ test('detectNetworkTransitionEvents emits Connection Down, Back Online, and High
   ];
 
   const nextSessions: MikrotikSession[] = [
-    { id: 's1', username: 'bakkar15000@sp', online: false }, // already covered by ONU down!
-    { id: 's2', username: 'karim15012@sp', online: true, ipAddress: '10.20.1.12' }, // already covered by ONU online!
-    { id: 's3', username: 'salam15013@sp', online: false, lastLog: 'Terminated' }, // PPPoE-only drop!
+    { id: 's1', username: 'bakkar15000@sp', online: false, lastLog: 'Disconnected' },
+    { id: 's2', username: 'karim15012@sp', online: true, ipAddress: '10.20.1.12' },
+    { id: 's3', username: 'salam15013@sp', online: false, lastLog: 'Terminated' },
   ];
 
   const events = detectNetworkTransitionEvents({
-    prevOnus,
-    nextOnus,
     prevSessions,
     nextSessions,
     customers: sampleCustomers,
@@ -135,24 +98,19 @@ test('detectNetworkTransitionEvents emits Connection Down, Back Online, and High
       notifyConnectionDown: true,
       linkDownScope: 'all',
       notifyConnectionOnline: true,
-      notifyHighDb: true,
+      notifyHighDb: false,
       highLossThresholdDbm: -28,
     },
     nowIso: '2026-12-10T00:05:00.000Z',
   });
 
-  // Expect: 1 ONU down (Abu Bakkar), 1 High dB (Abu Bakkar), 1 ONU back online (Karim Mia), 1 PPPoE-only down (salam15013@sp)
-  assert.equal(events.length, 4);
+  assert.equal(events.length, 3);
   const bakkarDown = events.find((e) => e.type === 'connection_down' && e.customerName === 'Abu Bakkar');
   assert.ok(bakkarDown);
   assert.equal(bakkarDown.pppoeUsername, 'bakkar15000@sp');
   assert.equal(bakkarDown.area, 'Rupsha East');
   assert.equal(bakkarDown.outageStartedAt, '2026-12-10T00:05:00.000Z');
   assert.ok(bakkarDown.body.includes('bakkar15000@sp'));
-
-  const bakkarDb = events.find((e) => e.type === 'db_high' && e.customerName === 'Abu Bakkar');
-  assert.ok(bakkarDb);
-  assert.ok(bakkarDb.body.includes('-31.20 dBm'));
 
   const karimOnline = events.find((e) => e.type === 'connection_online' && e.customerName === 'Karim Mia');
   assert.ok(karimOnline);
@@ -178,8 +136,6 @@ test('detectNetworkTransitionEvents respects linkDownScope (all vs specific vs o
   ];
 
   const specificEvents = detectNetworkTransitionEvents({
-    prevOnus: [],
-    nextOnus: [],
     prevSessions,
     nextSessions,
     customers: sampleCustomers,
@@ -196,8 +152,6 @@ test('detectNetworkTransitionEvents respects linkDownScope (all vs specific vs o
   assert.equal(specificEvents[0]?.customerName, 'Abu Bakkar');
 
   const offEvents = detectNetworkTransitionEvents({
-    prevOnus: [],
-    nextOnus: [],
     prevSessions,
     nextSessions,
     customers: sampleCustomers,
@@ -246,8 +200,6 @@ test('Portal-user-only filter ignores unmatched PPPoE sessions and respects indi
   ];
 
   const events = detectNetworkTransitionEvents({
-    prevOnus: [],
-    nextOnus: [],
     prevSessions,
     nextSessions,
     customers,
@@ -279,8 +231,6 @@ test('offlineNotifyDelaySec waits until duration elapses, deduplicates outages, 
     { id: 's1', username: 'bakkar15000@sp', online: false, offlineSince: offlineStart },
   ];
   const ev1 = detectNetworkTransitionEvents({
-    prevOnus: [],
-    nextOnus: [],
     prevSessions: tick1Prev,
     nextSessions: tick1Next,
     customers: sampleCustomers,
@@ -298,8 +248,6 @@ test('offlineNotifyDelaySec waits until duration elapses, deduplicates outages, 
 
   // Tick 2: micro-flap — user came back online after only 90s offline -> suppressed (no Back Online spam)
   const evFlap = detectNetworkTransitionEvents({
-    prevOnus: [],
-    nextOnus: [],
     prevSessions: tick1Next,
     nextSessions: [{ id: 's1', username: 'bakkar15000@sp', online: true }],
     customers: sampleCustomers,
@@ -317,8 +265,6 @@ test('offlineNotifyDelaySec waits until duration elapses, deduplicates outages, 
 
   // Tick 3: sustained outage crosses 300s (at 310s) -> emits 1 connection_down event
   const ev3 = detectNetworkTransitionEvents({
-    prevOnus: [],
-    nextOnus: [],
     prevSessions: tick1Next,
     nextSessions: tick1Next,
     customers: sampleCustomers,
@@ -339,8 +285,6 @@ test('offlineNotifyDelaySec waits until duration elapses, deduplicates outages, 
 
   // Tick 4: still offline at 360s -> already in notified set -> 0 duplicates
   const ev4 = detectNetworkTransitionEvents({
-    prevOnus: [],
-    nextOnus: [],
     prevSessions: tick1Next,
     nextSessions: tick1Next,
     customers: sampleCustomers,
@@ -358,8 +302,6 @@ test('offlineNotifyDelaySec waits until duration elapses, deduplicates outages, 
 
   // Tick 5: confirmed outage recovers online -> emits connection_online
   const ev5 = detectNetworkTransitionEvents({
-    prevOnus: [],
-    nextOnus: [],
     prevSessions: tick1Next,
     nextSessions: [{ id: 's1', username: 'bakkar15000@sp', online: true }],
     customers: sampleCustomers,
@@ -437,7 +379,7 @@ test('default Back Online message includes outage start, duration, and recovery 
   assert.equal(formatted.title, 'Back Online — Rahim Uddin');
   assert.equal(
     formatted.body,
-    'বন্ধ হওয়ার 1 ঘণ্টা 30 মিনিট পর অনলাইনে ফিরেছে\nবন্ধ হয়েছিলো 14-12-2026, 10.30pm সন্ধ্যা, TJ-02 · Rupsha East'
+    'বন্ধ হওয়ার 1 ঘণ্টা 30 মিনিট পর অনলাইনে ফিরেছে\nবন্ধ হয়েছিলো 14-12-2026, 10.30pm রাত, TJ-02 · Rupsha East'
   );
 });
 
@@ -466,6 +408,173 @@ test('still-offline follow-up uses its own template and Bengali downtime', () =>
   assert.equal(formatted.title, '⚠️ Still Offline — Rahim Uddin');
   assert.equal(
     formatted.body,
-    'Rahim Uddin এখনো অনলাইনে আসেনি · 1 ঘণ্টা 30 মিনিট ধরে বন্ধ\nবন্ধ হয়েছিলো 14-12-2026, 10.30pm সন্ধ্যা, TJ-02 · Rupsha East'
+    'Rahim Uddin এখনো অনলাইনে আসেনি · 1 ঘণ্টা 30 মিনিট ধরে বন্ধ\nবন্ধ হয়েছিলো 14-12-2026, 10.30pm রাত, TJ-02 · Rupsha East'
+  );
+});
+
+test('Bengali time-of-day periods classify sokal, dupur, sondha, raat, moddhorat and support custom overrides', () => {
+  assert.equal(resolveTimeOfDayLabel(4), 'সকাল');
+  assert.equal(resolveTimeOfDayLabel(11), 'সকাল');
+  assert.equal(resolveTimeOfDayLabel(12), 'দুপুর');
+  assert.equal(resolveTimeOfDayLabel(15), 'দুপুর');
+  assert.equal(resolveTimeOfDayLabel(16), 'সন্ধ্যা');
+  assert.equal(resolveTimeOfDayLabel(18), 'সন্ধ্যা');
+  assert.equal(resolveTimeOfDayLabel(19), 'রাত');
+  assert.equal(resolveTimeOfDayLabel(23), 'রাত');
+  assert.equal(resolveTimeOfDayLabel(0), 'মধ্যরাত');
+  assert.equal(resolveTimeOfDayLabel(3), 'মধ্যরাত');
+
+  assert.match(formatDhakaDateTime('2026-12-16T01:30:00.000Z'), /7\.30am সকাল$/);
+  assert.match(formatDhakaDateTime('2026-12-16T07:15:00.000Z'), /1\.15pm দুপুর$/);
+  assert.match(formatDhakaDateTime('2026-12-16T11:45:00.000Z'), /5\.45pm সন্ধ্যা$/);
+  assert.match(formatDhakaDateTime('2026-12-16T15:10:00.000Z'), /9\.10pm রাত$/);
+  assert.match(formatDhakaDateTime('2026-12-15T20:05:00.000Z'), /2\.05am মধ্যরাত$/);
+
+  const customPeriods = DEFAULT_TIME_OF_DAY_PERIODS.map((p) =>
+    p.id === 'sondha' ? { ...p, label: 'বিকাল/সন্ধ্যা', startHour: 15, endHour: 18 } : p
+  );
+  assert.equal(resolveTimeOfDayLabel(15, customPeriods), 'দুপুর');
+  assert.equal(resolveTimeOfDayLabel(17, customPeriods), 'বিকাল/সন্ধ্যা');
+});
+
+test('detectNetworkTransitionEvents and templates include TJ box feeder core color, drop core color, and splitter port', () => {
+  const pons: PonGroup[] = [{ id: 'pon-1', name: 'PON-1', createdAt: '2026-12-01T00:00:00Z' }];
+  const tjBoxes: PonTjBox[] = [
+    {
+      id: 'tj-1',
+      ponId: 'pon-1',
+      name: 'TJ-01',
+      coreColor: 'blue',
+      createdAt: '2026-12-01T00:00:00Z',
+    },
+  ];
+  const customersWithCore: Customer[] = [
+    {
+      ...sampleCustomers[0],
+      ponId: 'pon-1',
+      tjNumber: 'TJ-01',
+      fiberCoreColor: 'green',
+      splitterPort: 2,
+    },
+  ];
+
+  const events = detectNetworkTransitionEvents({
+    prevSessions: [{ id: 's1', username: 'bakkar15000@sp', online: true }],
+    nextSessions: [{ id: 's1', username: 'bakkar15000@sp', online: false }],
+    customers: customersWithCore,
+    tjBoxes,
+    pons,
+    prefs: {
+      enabled: true,
+      notifyConnectionDown: true,
+      linkDownScope: 'all',
+    },
+    nowIso: '2026-12-16T06:00:00.000Z',
+  });
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.ponPort, 'PON-1');
+  assert.equal(events[0]?.tjCoreColor, 'C1 · Blue');
+  assert.equal(events[0]?.fiberCoreColor, 'C3 · Green');
+  assert.equal(events[0]?.splitterPort, 2);
+
+  const formattedDown = formatNetworkNotificationEvent(
+    events[0]!,
+    DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+    Date.parse('2026-12-16T06:00:00.000Z')
+  );
+  assert.ok(formattedDown.body.includes('TJ: TJ-01\nCore: Blue (Drop: Green · P2)'));
+
+  const formattedTjCoreOnly = formatNetworkNotificationEvent(
+    {
+      ...events[0]!,
+      fiberCoreColor: undefined,
+      splitterPort: undefined,
+    },
+    DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+    Date.parse('2026-12-16T06:00:00.000Z')
+  );
+  assert.ok(formattedTjCoreOnly.body.includes('TJ: TJ-01\nCore: Blue\nArea: Rupsha East\nPON: PON-1'));
+
+  const active = buildActiveNetworkAlertsList({
+    mikrotikSessions: [{ id: 's1', username: 'bakkar15000@sp', online: false }],
+    customers: customersWithCore,
+    tjBoxes,
+    pons,
+  });
+  assert.equal(active[0]?.tjCoreColor, 'C1 · Blue');
+  assert.equal(active[0]?.fiberCoreColor, 'C3 · Green');
+});
+
+test('role-wise and individual employee notification rules enforce channel permissions cleanly', () => {
+  const config = {
+    notifyConnectionDown: true,
+    notifyConnectionOnline: true,
+    notifyAdminNotice: true,
+    roleNotificationRules: {
+      Support: {
+        offlineAlert: true,
+        stillOfflineReminder: true,
+        onlineAlert: true,
+        adminNotice: false,
+      },
+      Accounts: {
+        offlineAlert: false,
+        stillOfflineReminder: false,
+        onlineAlert: false,
+        adminNotice: true,
+      },
+    },
+    employeeNotificationRules: {
+      'emp-tech-2': {
+        offlineAlert: true,
+        stillOfflineReminder: true,
+        onlineAlert: false,
+        adminNotice: true,
+      },
+    },
+  };
+
+  const tech1 = { id: 'emp-tech-1', role: 'Support' as const, active: true, permissions: { notifications: true } };
+  const tech2 = { id: 'emp-tech-2', role: 'Support' as const, active: true, permissions: { notifications: true } };
+  const accounts1 = { id: 'emp-acc-1', role: 'Accounts' as const, active: true, permissions: { notifications: true } };
+
+  // Tech 1 inherits Support role: gets fiber alerts, NO admin notice
+  assert.equal(isNotificationKindAllowedForEmployee(tech1, 'offline', config), true);
+  assert.equal(isNotificationKindAllowedForEmployee(tech1, 'still_offline', config), true);
+  assert.equal(isNotificationKindAllowedForEmployee(tech1, 'online', config), true);
+  assert.equal(isNotificationKindAllowedForEmployee(tech1, 'admin_notice', config), false);
+
+  // Tech 2 has custom override: NO online noise, YES admin notice
+  assert.equal(isNotificationKindAllowedForEmployee(tech2, 'offline', config), true);
+  assert.equal(isNotificationKindAllowedForEmployee(tech2, 'online', config), false);
+  assert.equal(isNotificationKindAllowedForEmployee(tech2, 'admin_notice', config), true);
+
+  // Accounts inherits Accounts role: ONLY admin notice, NO fiber alerts
+  assert.equal(isNotificationKindAllowedForEmployee(accounts1, 'offline', config), false);
+  assert.equal(isNotificationKindAllowedForEmployee(accounts1, 'still_offline', config), false);
+  assert.equal(isNotificationKindAllowedForEmployee(accounts1, 'online', config), false);
+  assert.equal(isNotificationKindAllowedForEmployee(accounts1, 'admin_notice', config), true);
+
+  // Broadcast kind classification separates manual notices vs auto alerts
+  assert.equal(
+    resolveBroadcastNotificationKind({
+      id: 'bc-123',
+      sentById: 'admin-1',
+      sentByName: 'Abu Bakkar',
+      title: 'Office Notice',
+      priority: 'info',
+    }),
+    'admin_notice'
+  );
+  assert.equal(
+    resolveBroadcastNotificationKind({
+      id: 'auto-followup-123',
+      sentById: 'system-auto',
+      sentByName: 'Still Offline 2nd Reminder',
+      title: '⚠️ Still Offline — Rahim',
+      priority: 'urgent',
+    }),
+    'still_offline'
   );
 });

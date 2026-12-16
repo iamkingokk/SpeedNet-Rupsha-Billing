@@ -21,6 +21,7 @@ interface SidebarProps {
   onSelectSection: (section: NavSection) => void;
   employee: EmployeePublic;
   alertCount: number;
+  notifBadgeCount?: number;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -52,6 +53,7 @@ export function Sidebar({
   onSelectSection,
   employee,
   alertCount,
+  notifBadgeCount = 0,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -131,6 +133,18 @@ export function Sidebar({
                   }`}
                 >
                   {alertCount}
+                </span>
+              )}
+
+              {item.id === 'notifications' && notifBadgeCount > 0 && (
+                <span
+                  className={`font-mono-num text-[11px] font-extrabold shrink-0 rounded-full px-1.5 py-0.5 ${
+                    isActive
+                      ? 'bg-white/25 text-white'
+                      : 'bg-rose-600 text-white'
+                  }`}
+                >
+                  {notifBadgeCount > 99 ? '99+' : notifBadgeCount}
                 </span>
               )}
             </button>

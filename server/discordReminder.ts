@@ -1,4 +1,8 @@
-import type { Customer } from '../src/types/portal';
+import type {
+  Customer,
+  DiscordNetworkWebhookConfig,
+  NetworkNotificationEventItem,
+} from '../src/types/portal';
 import {
   addDaysToISO,
   BRAND_NAME,
@@ -97,6 +101,107 @@ export function getResolvedExpiredDiscordWebhook(
     }
   }
   return { url: null, source: 'none', rawUrl: '' };
+}
+
+export function getResolvedNetworkDiscordWebhook(
+  config?: DiscordNetworkWebhookConfig,
+  fallbackConfig?: DiscordWebhookConfig,
+  allowFallback = false
+): { url: URL | null; source: 'portal' | 'env' | 'fallback' | 'none'; rawUrl: string } {
+  if (config?.webhookUrl) {
+    const validPortal = validateDiscordWebhookUrl(config.webhookUrl);
+    if (validPortal) {
+      return { url: validPortal, source: 'portal', rawUrl: validPortal.toString() };
+    }
+  }
+  const envRaw = (process.env.DISCORD_NETWORK_WEBHOOK_URL || '').trim();
+  if (envRaw) {
+    const validEnv = validateDiscordWebhookUrl(envRaw);
+    if (validEnv) {
+      return { url: validEnv, source: 'env', rawUrl: validEnv.toString() };
+    }
+  }
+  if (allowFallback) {
+    const fb = getResolvedDiscordWebhook(fallbackConfig);
+    if (fb.url) {
+      return { url: fb.url, source: 'fallback', rawUrl: fb.rawUrl };
+    }
+  }
+  return { url: null, source: 'none', rawUrl: '' };
+}
+
+export function buildNetworkAlertDiscordPayload(
+  events: NetworkNotificationEventItem[],
+  kind: 'offline' | 'still_offline' | 'online'
+): {
+  username: string;
+  content: string;
+  embeds: Array<{
+    title: string;
+    description: string;
+    color: number;
+    fields: Array<{ name: string; value: string; inline?: boolean }>;
+    footer: { text: string };
+    timestamp: string;
+  }>;
+} {
+  const color =
+    kind === 'offline' ? 0xef4444 : kind === 'still_offline' ? 0xf59e0b : 0x10b981;
+  const header =
+    kind === 'offline'
+      ? `🔴 **User Offline Alert (${events.length})**`
+      : kind === 'still_offline'
+        ? `🟠 **Still Offline — 2nd Reminder (${events.length})**`
+        : `🟢 **User Back Online (${events.length})**`;
+
+  const embeds = events.slice(0, 8).map((ev) => ({
+    title: ev.title.slice(0, 240),
+    description: ev.body.slice(0, 1800),
+    color,
+    fields: [
+      { name: 'Customer', value: ev.customerName || '—', inline: true },
+      { name: 'PPPoE ID', value: ev.pppoeUsername ? `\`${ev.pppoeUsername}\`` : '—', inline: true },
+      ...(ev.downTime ? [{ name: 'Offline Duration', value: ev.downTime, inline: true }] : []),
+      ...(ev.tjLabel || ev.area || ev.ponPort
+        ? [
+            {
+              name: 'Location',
+              value: [ev.ponPort, ev.tjLabel, ev.area].filter(Boolean).join(' · ') || '—',
+              inline: true,
+            },
+          ]
+        : []),
+      ...(ev.tjCoreColor || ev.fiberCoreColor || ev.splitterPort
+        ? [
+            {
+              name: 'Fiber Core',
+              value:
+                [
+                  ev.tjCoreColor ? `TJ Core: ${ev.tjCoreColor}` : null,
+                  ev.fiberCoreColor
+                    ? `Drop: ${ev.fiberCoreColor}${ev.splitterPort ? ` (P${ev.splitterPort})` : ''}`
+                    : ev.splitterPort
+                      ? `Port ${ev.splitterPort}`
+                      : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || '—',
+              inline: true,
+            },
+          ]
+        : []),
+    ],
+    footer: { text: `${BRAND_NAME} · Live Network Monitor` },
+    timestamp: Number.isFinite(Date.parse(ev.timestamp))
+      ? new Date(ev.timestamp).toISOString()
+      : new Date().toISOString(),
+  }));
+
+  return {
+    username: `${BRAND_NAME} Live Alerts`,
+    content: header,
+    embeds,
+  };
 }
 
 export function getZonedClockParts(

@@ -4,6 +4,7 @@ import type {
   BroadcastPriority,
   BroadcastTargetMode,
   Customer,
+  DiscordNetworkWebhookPublicStatus,
   EmployeePublic,
   EmployeeRole,
   MikrotikConnectionMode,
@@ -12,6 +13,7 @@ import type {
   MikrotikSession,
   MikrotikStatusSnapshot,
   MikrotikSyslogTopic,
+  NeonPostgresStatusSnapshot,
   NetworkConnectionSummary,
   NetworkDiagramConfig,
   NetworkNotificationEventItem,
@@ -24,7 +26,6 @@ import type {
   PushDevicePublic,
   SectionPermissions,
   UploadPreviewRow,
-  VsolOnuRecord,
 } from '../types/portal';
 
 // In-memory Bearer token fallback alongside HttpOnly session cookie
@@ -271,7 +272,6 @@ export interface LiveNetworkStreamSnapshot {
   reason: string;
   updatedAt: string;
   mikrotikSessions: MikrotikSession[];
-  oltOnus?: VsolOnuRecord[];
   networkEvents: NetworkNotificationEventItem[];
   networkSummary: NetworkConnectionSummary;
 }
@@ -449,7 +449,57 @@ export const api = {
         alreadySentCount: number;
         alreadySentCustIds: string[];
       };
+      networkChannel?: DiscordNetworkWebhookPublicStatus;
+      neonStatus?: NeonPostgresStatusSnapshot;
     }>('/api/discord/status'),
+
+  getDiscordNetworkStatus: () =>
+    apiFetch<DiscordNetworkWebhookPublicStatus & { neonStatus?: NeonPostgresStatusSnapshot }>(
+      '/api/discord/network-status'
+    ),
+
+  saveDiscordNetworkConfig: (payload: {
+    webhookUrl?: string;
+    enabled?: boolean;
+    notifyOffline?: boolean;
+    notifyOnline?: boolean;
+    notifyStillOffline?: boolean;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      message: string;
+      networkChannel: DiscordNetworkWebhookPublicStatus;
+    }>('/api/discord/network-config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  clearDiscordNetworkConfig: () =>
+    apiFetch<{
+      ok: boolean;
+      message: string;
+      networkChannel: DiscordNetworkWebhookPublicStatus;
+    }>('/api/discord/network-config', {
+      method: 'DELETE',
+    }),
+
+  testDiscordNetworkWebhook: (kind: 'offline' | 'still_offline' | 'online' = 'offline') =>
+    apiFetch<{ ok: boolean; message: string }>('/api/discord/network-test', {
+      method: 'POST',
+      body: JSON.stringify({ kind }),
+    }),
+
+  getNeonStatus: () => apiFetch<NeonPostgresStatusSnapshot>('/api/neon/status'),
+
+  testNeonConnection: () =>
+    apiFetch<{
+      ok: boolean;
+      latencyMs: number;
+      message: string;
+      snapshot: NeonPostgresStatusSnapshot;
+    }>('/api/neon/test', {
+      method: 'POST',
+    }),
 
   saveDiscordConfig: (payload: {
     webhookUrl?: string;
@@ -558,7 +608,6 @@ export const api = {
     ponId?: string;
     area?: string;
     tjNumber?: string;
-    oltToTjMeters?: number;
     tjDistanceMeters?: number;
     manualPowerDbm?: number | null;
     fiberCoreColor?: string;
@@ -567,6 +616,10 @@ export const api = {
     linkDownMuted?: boolean;
     pppoeUsername?: string;
     onuMac?: string;
+    routerWebIp?: string | null;
+    routerWebPort?: number | null;
+    routerWebProtocol?: 'http' | 'https' | null;
+    routerWebPassword?: string | null;
     lastPaymentDate?: string;
     isNewConnection?: boolean;
   }) =>
@@ -589,7 +642,6 @@ export const api = {
       ponId?: string;
       area?: string;
       tjNumber?: string;
-      oltToTjMeters?: number | null;
       tjDistanceMeters?: number | null;
       manualPowerDbm?: number | null;
       fiberCoreColor?: string | null;
@@ -598,6 +650,10 @@ export const api = {
       linkDownMuted?: boolean;
       pppoeUsername?: string;
       onuMac?: string;
+      routerWebIp?: string | null;
+      routerWebPort?: number | null;
+      routerWebProtocol?: 'http' | 'https' | null;
+      routerWebPassword?: string | null;
       lastPaymentDate?: string;
       isNewConnection?: boolean;
     }
@@ -678,7 +734,6 @@ export const api = {
     parentTjId?: string;
     parentSplitterPort?: number;
     splitterRatio?: string;
-    oltToTjMeters?: number;
     measuredPowerDbm?: number;
     coreColor?: string;
   }) =>
@@ -696,7 +751,6 @@ export const api = {
       parentTjId?: string | null;
       parentSplitterPort?: number | null;
       splitterRatio?: string | null;
-      oltToTjMeters?: number | null;
       measuredPowerDbm?: number | null;
       coreColor?: string | null;
     }
@@ -740,7 +794,6 @@ export const api = {
     unassign?: boolean;
     area?: string;
     tjNumber?: string;
-    oltToTjMeters?: number;
     tjDistanceMeters?: number;
     manualPowerDbm?: number | null;
     fiberCoreColor?: string | null;
@@ -843,12 +896,22 @@ export const api = {
     syslogPort?: number;
     syslogTopics?: MikrotikSyslogTopic[];
     pollingIntervalSec?: MikrotikPollingIntervalSec;
+    storageMode?: 'device' | 'local' | 'server';
   }) =>
     apiFetch<{ ok: boolean; message: string; snapshot: MikrotikStatusSnapshot }>(
       '/api/mikrotik/config',
       {
         method: 'POST',
         body: JSON.stringify(payload),
+      }
+    ),
+
+  setMikrotikPower: (enabled: boolean) =>
+    apiFetch<{ ok: boolean; message: string; snapshot: MikrotikStatusSnapshot }>(
+      '/api/mikrotik/power',
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
       }
     ),
 
@@ -920,7 +983,6 @@ export const api = {
       message: string;
       customers: Customer[];
       mikrotikSessions: MikrotikSession[];
-      oltOnus?: VsolOnuRecord[];
       networkEvents?: NetworkNotificationEventItem[];
       networkSummary: NetworkConnectionSummary;
     }>('/api/network/sync-now', { method: 'POST' }),
@@ -930,7 +992,6 @@ export const api = {
       ok: boolean;
       message: string;
       mikrotikSessions: MikrotikSession[];
-      oltOnus?: VsolOnuRecord[];
       networkSummary: NetworkConnectionSummary;
     }>('/api/network/demo-preview', { method: 'POST' }),
 
@@ -977,6 +1038,17 @@ export const api = {
     apiFetch<{ ok: boolean; registeredDevicesCount: number }>('/api/notifications/push-unsubscribe', {
       method: 'POST',
       body: JSON.stringify({ endpoint }),
+    }),
+
+  togglePushDevice: (deviceId: string, enabled: boolean) =>
+    apiFetch<{
+      ok: boolean;
+      device: PushDevicePublic;
+      registeredDevicesCount: number;
+      devices: PushDevicePublic[];
+    }>(`/api/notifications/push-devices/${encodeURIComponent(deviceId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
     }),
 
   removePushDevice: (deviceId: string) =>

@@ -76,7 +76,7 @@ const SETUP_STEPS = [
     step: '02',
     title: 'Paste Code.gs in Apps Script',
     bengali: 'Extensions -> Apps Script-এ কোড পেস্ট করুন',
-    desc: 'Go to Extensions -> Apps Script, replace the starter code with the latest Code.gs, save, select setup() and click Run. Approve permissions; this creates/repairs all 7 tabs and headers and removes obsolete OLT sheet fields.',
+    desc: 'Go to Extensions -> Apps Script, replace the starter code with the latest Code.gs, save, select setup() and click Run. Approve permissions; this creates/repairs all 7 tabs and headers.',
   },
   {
     step: '03',

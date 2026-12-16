@@ -1,6 +1,8 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 
-export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const SESSION_COOKIE_NAME = 'speednet_session';
 
 interface SessionPayload {
@@ -9,7 +11,47 @@ interface SessionPayload {
   jti: string;
 }
 
-const FALLBACK_RANDOM_KEY = crypto.randomBytes(32);
+const IS_SERVERLESS_RUNTIME = Boolean(
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY
+);
+
+let cachedFallbackKey: Buffer | null = null;
+
+function getOrCreateLocalPersistentKey(): Buffer {
+  if (cachedFallbackKey) return cachedFallbackKey;
+  if (!IS_SERVERLESS_RUNTIME) {
+    try {
+      const dataDir = path.resolve(process.cwd(), 'data');
+      const keyFile = path.resolve(dataDir, '.session-secret');
+      if (keyFile.startsWith(dataDir + path.sep)) {
+        if (fs.existsSync(keyFile)) {
+          const existing = fs.readFileSync(keyFile, 'utf-8').trim();
+          if (existing.length >= 32) {
+            cachedFallbackKey = crypto
+              .createHash('sha256')
+              .update(`speednet-local-session-v1:${existing}`)
+              .digest();
+            return cachedFallbackKey;
+          }
+        }
+        if (!fs.existsSync(dataDir)) {
+          fs.mkdirSync(dataDir, { recursive: true });
+        }
+        const freshSecret = crypto.randomBytes(32).toString('hex');
+        fs.writeFileSync(keyFile, freshSecret, { encoding: 'utf-8', mode: 0o600 });
+        cachedFallbackKey = crypto
+          .createHash('sha256')
+          .update(`speednet-local-session-v1:${freshSecret}`)
+          .digest();
+        return cachedFallbackKey;
+      }
+    } catch {
+      // Fall through to in-memory key if disk is read-only
+    }
+  }
+  cachedFallbackKey = crypto.randomBytes(32);
+  return cachedFallbackKey;
+}
 
 // Tracks explicitly logged-out token IDs (jti -> exp) in this runtime instance
 const revokedTokens = new Map<string, number>();
@@ -33,11 +75,19 @@ function pruneRevoked(nowMs: number): void {
 export function hasStableSessionKey(): boolean {
   const explicit = (process.env.SESSION_SECRET || '').trim();
   if (explicit.length >= 16) return true;
-  return Boolean(
-    (process.env.GOOGLE_APPS_SCRIPT_SECRET || '').trim() ||
-      (process.env.ADMIN_PIN || '').trim() ||
-      (process.env.GOOGLE_APPS_SCRIPT_URL || '').trim()
-  );
+  if (
+    Boolean(
+      (process.env.GOOGLE_APPS_SCRIPT_SECRET || '').trim() ||
+        (process.env.ADMIN_PIN || '').trim() ||
+        (process.env.GOOGLE_APPS_SCRIPT_URL || '').trim() ||
+        (process.env.DATABASE_URL || '').trim() ||
+        (process.env.NEON_DATABASE_URL || '').trim() ||
+        (process.env.POSTGRES_URL || '').trim()
+    )
+  ) {
+    return true;
+  }
+  return !IS_SERVERLESS_RUNTIME;
 }
 
 function getSigningKey(): Buffer {
@@ -50,6 +100,9 @@ function getSigningKey(): Buffer {
     (process.env.GOOGLE_APPS_SCRIPT_SECRET || '').trim(),
     (process.env.ADMIN_PIN || '').trim(),
     (process.env.GOOGLE_APPS_SCRIPT_URL || '').trim(),
+    (process.env.DATABASE_URL || '').trim(),
+    (process.env.NEON_DATABASE_URL || '').trim(),
+    (process.env.POSTGRES_URL || '').trim(),
   ].filter(Boolean);
 
   if (envSeeds.length > 0) {
@@ -59,7 +112,7 @@ function getSigningKey(): Buffer {
       .digest();
   }
 
-  return FALLBACK_RANDOM_KEY;
+  return getOrCreateLocalPersistentKey();
 }
 
 function signEncodedPayload(encodedPayload: string): string {

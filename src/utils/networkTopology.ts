@@ -3,24 +3,18 @@ import type {
   MikrotikSession,
   NetworkConnectionSummary,
   NetworkDiagramConfig,
-  OnuLinkStatus,
   PonArea,
   PonGroup,
   PonTjBox,
-  VsolOnuRecord,
 } from '../types/portal';
 import {
-  buildOltDashboardSummary,
   classifyOpticalSignal,
   createMikrotikSessionIndex,
   findMatchingSessionForCustomer,
   formatDbm,
   formatDistanceMeters,
   getCustomerLiveAccountStatus,
-  type OltLedgerRow,
-  type PonPortBreakdown,
   type SignalHealthLevel,
-  type TjBoxBreakdown,
 } from './network.js';
 import { formatTjLabel, resolveCustomerPonId } from './pon.js';
 
@@ -79,14 +73,14 @@ export function parseSplitterPortCount(ratio?: string | null): number | null {
   return count;
 }
 
-export type TopologyNodeKind = 'olt' | 'pon' | 'tj' | 'port' | 'onu' | 'more';
+export type TopologyNodeKind = 'root' | 'pon' | 'tj' | 'port' | 'onu' | 'more';
 export type TopologyVisualStatus = 'online' | 'warning' | 'critical' | 'neutral';
 export type TopologyStatusFilter = 'all' | 'online' | 'offline' | 'weak' | 'critical' | 'alerts';
 
-export interface TopologyOltPayload {
+export interface TopologyRootPayload {
   label: string;
   model: string;
-  oltPowerDbm?: number | null;
+  rootPowerDbm?: number | null;
   totalOnus: number;
   onlineOnus: number;
   offlineOrLos: number;
@@ -114,7 +108,6 @@ export interface TopologyPonPayload {
   minDistanceMeters: number | null;
   maxDistanceMeters: number | null;
   tjCount: number;
-  ponBreakdown?: PonPortBreakdown;
 }
 
 export interface TopologyPortPayload {
@@ -147,7 +140,6 @@ export interface TopologyTjPayload {
   parentPortNumber?: number;
   splitterRatio?: string;
   coreColor?: string;
-  oltToTjMeters: number | null;
   measuredPowerDbm: number | null;
   bestOnuRxDbm: number | null;
   avgOnuRxDbm: number | null;
@@ -159,34 +151,29 @@ export interface TopologyTjPayload {
   signalLevel: SignalHealthLevel;
   signalLabel: string;
   users: TopologyOnuPayload[];
-  tjBreakdown?: TjBoxBreakdown;
   tjBox?: PonTjBox;
 }
 
 export interface TopologyOnuPayload {
   key: string;
-  ledgerRow?: OltLedgerRow;
   customer?: Customer;
   ponId: string | null;
   ponName: string;
   ponPort: string | null;
   area?: string;
   tjLabel?: string;
-  onuId?: string;
   macOrSn?: string;
   pppoeUsername?: string;
   statusLabel: string;
-  onuStatus?: OnuLinkStatus | 'Pending';
+  linkStatus?: 'Online' | 'Offline' | 'Pending';
   onuRxDbm: number | null;
-  oltRxDbm: number | null;
   manualPowerDbm?: number | null;
   fiberCoreColor?: string;
-  oltToTjMeters: number | null;
   tjDistanceMeters: number | null;
-  totalOltToUserMeters: number | null;
   signalLevel: SignalHealthLevel;
   userAccountStatus: string | null;
   pppoeOnline: boolean | null;
+  ipAddress?: string | null;
   uptime: string | null;
   lastLog: string | null;
   uploadBytes: number | null;
@@ -218,7 +205,7 @@ export interface TopologyNode {
   hasCollapsibleChildren: boolean;
   isCollapsed?: boolean;
   matchesSearch: boolean;
-  oltData?: TopologyOltPayload;
+  rootData?: TopologyRootPayload;
   ponData?: TopologyPonPayload;
   tjData?: TopologyTjPayload;
   portData?: TopologyPortPayload;
@@ -256,7 +243,7 @@ export interface NetworkTopologyGraph {
   };
   stats: {
     totalNodes: number;
-    oltCount: number;
+    rootCount: number;
     ponCount: number;
     tjCount: number;
     portCount: number;
@@ -278,7 +265,6 @@ export interface BuildNetworkTopologyParams {
   areas?: PonArea[];
   tjBoxes?: PonTjBox[];
   mikrotikSessions?: MikrotikSession[];
-  oltOnus?: VsolOnuRecord[];
   networkDiagram?: NetworkDiagramConfig;
   networkSummary?: NetworkConnectionSummary;
   referenceDate: string;
@@ -312,7 +298,7 @@ interface InternalTreeNode {
   edgeStatus?: TopologyVisualStatus;
   edgeCoreColor?: string;
   edgeCoreLabel?: string;
-  oltData?: TopologyOltPayload;
+  rootData?: TopologyRootPayload;
   ponData?: TopologyPonPayload;
   tjData?: TopologyTjPayload;
   portData?: TopologyPortPayload;
@@ -325,7 +311,7 @@ interface InternalTreeNode {
 }
 
 const NODE_DIMENSIONS: Record<TopologyNodeKind, { width: number; height: number }> = {
-  olt: { width: 204, height: 72 },
+  root: { width: 204, height: 72 },
   pon: { width: 266, height: 74 },
   tj: { width: 224, height: 66 },
   port: { width: 212, height: 56 },
@@ -425,7 +411,7 @@ function collectNodesAndEdges(
     hasCollapsibleChildren: node.hasCollapsibleChildren,
     isCollapsed: node.isCollapsed,
     matchesSearch: node.matchesSearch,
-    oltData: node.oltData,
+    rootData: node.rootData,
     ponData: node.ponData,
     tjData: node.tjData,
     portData: node.portData,
@@ -496,9 +482,7 @@ export function buildNetworkTopologyGraph(
     areas = [],
     tjBoxes = [],
     mikrotikSessions = [],
-    oltOnus = [],
     networkDiagram,
-    networkSummary,
     referenceDate,
     ponFilter = 'all',
     areaFilter = 'all',
@@ -515,19 +499,8 @@ export function buildNetworkTopologyGraph(
   const expandedOverflowSet = new Set(expandedOverflowBranchIds || []);
   const qLower = searchQuery.trim().toLowerCase();
 
-  const summary = buildOltDashboardSummary({
-    onus: oltOnus,
-    mikrotikSessions,
-    customers,
-    pons,
-    areas,
-    tjBoxes,
-    referenceDate,
-  });
-
   const sessionIndex = createMikrotikSessionIndex(mikrotikSessions);
 
-  // Correlate OLT ponPorts (e.g. EPON0/1) with portal PONs (e.g. pon-1 / PON-1)
   interface PonBranchBucket {
     branchId: string;
     portalPonId: string | null;
@@ -537,23 +510,21 @@ export function buildNetworkTopologyGraph(
     splitterRatio?: string;
     measuredPowerDbm: number | null;
     coreColor?: string;
-    ponBreakdown?: PonPortBreakdown;
     tjBoxes: PonTjBox[];
     leafItems: TopologyOnuPayload[];
   }
 
   const branchBuckets: PonBranchBucket[] = [];
   const branchByPortalPonId = new Map<string, PonBranchBucket>();
-  const branchByPonPort = new Map<string, PonBranchBucket>();
 
-  // 1. Seed buckets from portal PONs first so PON order stays intuitive (PON-1..PON-4)
+  // 1. Seed buckets from portal PONs (PON-1..PON-4 etc.)
   for (const p of pons) {
     const bucket: PonBranchBucket = {
       branchId: `pon::${p.id}`,
       portalPonId: p.id,
       ponPort: null,
       ponName: p.name,
-      description: p.description,
+      description: p.description?.replace(/^OLT Port\b/i, 'Feeder Port'),
       splitterRatio: p.splitterRatio,
       measuredPowerDbm: p.measuredPowerDbm ?? null,
       coreColor: p.coreColor,
@@ -564,40 +535,7 @@ export function buildNetworkTopologyGraph(
     branchByPortalPonId.set(p.id, bucket);
   }
 
-  // 2. Match hardware OLT ponBreakdown ports to portal PONs (via ledger portalPonId or trailing port index)
-  for (const pb of summary.ponBreakdown) {
-    const ledgerPortalPon = summary.ledgerRows.find(
-      (r) => r.onu.ponPort === pb.ponPort && r.portalPonId
-    )?.portalPonId;
-
-    let matchedBucket = ledgerPortalPon ? branchByPortalPonId.get(ledgerPortalPon) : undefined;
-    if (!matchedBucket) {
-      const portNum = extractTrailingNumber(pb.ponPort);
-      if (portNum !== null) {
-        matchedBucket = branchBuckets.find(
-          (b) => !b.ponPort && extractTrailingNumber(b.ponName) === portNum
-        );
-      }
-    }
-    if (!matchedBucket) {
-      matchedBucket = {
-        branchId: `pon-port::${pb.ponPort}`,
-        portalPonId: null,
-        ponPort: pb.ponPort,
-        ponName: pb.ponPort,
-        measuredPowerDbm: null,
-        tjBoxes: [],
-        leafItems: [],
-      };
-      branchBuckets.push(matchedBucket);
-    } else if (!matchedBucket.ponPort) {
-      matchedBucket.ponPort = pb.ponPort;
-    }
-    matchedBucket.ponBreakdown = pb;
-    branchByPonPort.set(pb.ponPort, matchedBucket);
-  }
-
-  // Sort buckets naturally by PON port / name
+  // Sort buckets naturally by PON name
   branchBuckets.sort((a, b) =>
     (a.ponPort || a.ponName).localeCompare(b.ponPort || b.ponName, undefined, { numeric: true })
   );
@@ -613,78 +551,14 @@ export function buildNetworkTopologyGraph(
   // Collect PON dropdown options before filtering
   const ponOptions = branchBuckets.map((b) => ({
     id: b.branchId,
-    label: b.ponPort && b.portalPonId && b.ponPort !== b.ponName
-      ? `${b.ponPort} (${b.ponName})`
-      : b.ponName,
+    label: b.ponName,
     ponPort: b.ponPort,
     portalPonId: b.portalPonId,
   }));
 
-  // 3. Convert OLT ledgerRows into TopologyOnuPayload and track matched customers
-  const matchedCustomerIds = new Set<string>();
-
-  for (const row of summary.ledgerRows) {
-    if (row.matchedCustomer) matchedCustomerIds.add(row.matchedCustomer.id);
-
-    const bucket =
-      (row.portalPonId ? branchByPortalPonId.get(row.portalPonId) : undefined) ||
-      branchByPonPort.get(row.onu.ponPort);
-    if (!bucket) continue;
-
-    const isOnuOnline =
-      row.pppoeOnline !== null ? Boolean(row.pppoeOnline) : row.onu.status === 'Online';
-    let visualStatus: TopologyVisualStatus = isOnuOnline ? 'online' : 'critical';
-    if (
-      row.onu.status === 'LOS' ||
-      row.onu.status === 'Offline' ||
-      row.onu.status === 'DyingGasp' ||
-      row.signalHealth.level === 'critical' ||
-      row.signalHealth.level === 'high'
-    ) {
-      visualStatus = 'critical';
-    } else if (isOnuOnline && row.signalHealth.level === 'weak') {
-      visualStatus = 'warning';
-    }
-
-    const leaf: TopologyOnuPayload = {
-      key: `onu::${row.onu.id}`,
-      ledgerRow: row,
-      customer: row.matchedCustomer || undefined,
-      ponId: bucket.portalPonId,
-      ponName: bucket.ponName,
-      ponPort: row.onu.ponPort,
-      area: row.portalAreaName || undefined,
-      tjLabel: row.tjLabel || undefined,
-      onuId: row.onu.onuId,
-      macOrSn: row.onu.macOrSn,
-      pppoeUsername: row.pppoeUsername,
-      statusLabel: isOnuOnline ? 'Online' : 'Offline',
-      onuStatus: isOnuOnline ? 'Online' : row.onu.status,
-      onuRxDbm: row.onu.onuRxDbm ?? row.matchedCustomer?.manualPowerDbm ?? null,
-      oltRxDbm: row.onu.oltRxDbm,
-      manualPowerDbm: row.matchedCustomer?.manualPowerDbm ?? null,
-      fiberCoreColor: row.matchedCustomer?.fiberCoreColor,
-      oltToTjMeters: row.oltToTjMeters,
-      tjDistanceMeters: row.tjDistanceMeters,
-      totalOltToUserMeters: row.totalOltToUserMeters,
-      signalLevel: row.signalHealth.level,
-      userAccountStatus: row.userAccountStatus,
-      pppoeOnline: row.pppoeOnline,
-      uptime: row.uptime,
-      lastLog: row.lastLog,
-      uploadBytes: row.uploadBytes,
-      downloadBytes: row.downloadBytes,
-    };
-
-    (leaf as TopologyOnuPayload & { _visualStatus?: TopologyVisualStatus })._visualStatus =
-      visualStatus;
-    bucket.leafItems.push(leaf);
-  }
-
-  // 4. Add customers explicitly assigned to a PON, TJ, Area, manual power, or core color
+  // 2. Add customers assigned to a PON, TJ, Area, manual power, or core color
   let unassignedCustomerBucket: PonBranchBucket | null = null;
   for (const c of customers) {
-    if (matchedCustomerIds.has(c.id)) continue;
     const ponId = resolveCustomerPonId(c, pons, areas, tjBoxes);
     const tjLabel = formatTjLabel(c.tjNumber);
     const areaName = String(c.area || '').trim() || undefined;
@@ -717,11 +591,6 @@ export function buildNetworkTopologyGraph(
     const isSessionOnline = Boolean(matchedSession?.online);
     const visualStatus: TopologyVisualStatus = isSessionOnline ? 'online' : 'critical';
 
-    const totalDist =
-      c.oltToTjMeters !== undefined && c.tjDistanceMeters !== undefined
-        ? c.oltToTjMeters + c.tjDistanceMeters
-        : c.oltToTjMeters ?? c.tjDistanceMeters ?? null;
-
     const leafStatusLabel = isSessionOnline ? 'Online' : 'Offline';
 
     const leaf: TopologyOnuPayload = {
@@ -735,17 +604,15 @@ export function buildNetworkTopologyGraph(
       macOrSn: c.onuMac,
       pppoeUsername: c.pppoeUsername || c.custId,
       statusLabel: leafStatusLabel,
-      onuStatus: isSessionOnline ? 'Online' : 'Offline',
+      linkStatus: isSessionOnline ? 'Online' : 'Offline',
       onuRxDbm: manualDbm,
-      oltRxDbm: null,
       manualPowerDbm: manualDbm,
       fiberCoreColor: c.fiberCoreColor,
-      oltToTjMeters: c.oltToTjMeters ?? null,
       tjDistanceMeters: c.tjDistanceMeters ?? null,
-      totalOltToUserMeters: totalDist,
       signalLevel: signalHealth.level,
       userAccountStatus: liveAcc,
       pppoeOnline: matchedSession ? Boolean(matchedSession.online) : null,
+      ipAddress: matchedSession?.ipAddress || c.routerWebIp || null,
       uptime: matchedSession?.uptime || null,
       lastLog: c.lastLogout || matchedSession?.lastLog || null,
       uploadBytes: matchedSession?.uploadBytes ?? matchedSession?.txBytes ?? null,
@@ -783,12 +650,11 @@ export function buildNetworkTopologyGraph(
 
   function matchesLeafStatus(leaf: TopologyOnuPayload): boolean {
     if (!statusFilter || statusFilter === 'all') return true;
-    const lr = leaf.ledgerRow;
     const vis =
       (leaf as TopologyOnuPayload & { _visualStatus?: TopologyVisualStatus })._visualStatus ||
       'neutral';
     const isLeafOnline =
-      leaf.onuStatus === 'Online' || leaf.pppoeOnline === true || (!lr && vis === 'online');
+      leaf.linkStatus === 'Online' || leaf.pppoeOnline === true || vis === 'online';
     if (statusFilter === 'online') {
       return isLeafOnline;
     }
@@ -801,168 +667,74 @@ export function buildNetworkTopologyGraph(
     if (statusFilter === 'critical') {
       return (
         vis === 'critical' ||
-        leaf.onuStatus === 'LOS' ||
-        leaf.onuStatus === 'Offline' ||
-        leaf.onuStatus === 'DyingGasp' ||
+        leaf.linkStatus === 'Offline' ||
         leaf.signalLevel === 'critical' ||
         leaf.signalLevel === 'high'
       );
     }
     if (statusFilter === 'alerts') {
-      return Boolean(lr?.hasAlert) || vis === 'critical' || vis === 'warning';
+      return vis === 'critical' || vis === 'warning';
     }
     return true;
   }
 
-  // Only render physical OLT ports reported by SNMP or observed ONU records.
-  const hardwarePorts: string[] = [];
-  const seenHwPorts = new Set<string>();
-  const addHwPort = (rawPort: string) => {
-    const clean = String(rawPort || '').trim().toUpperCase();
-    if (!clean || seenHwPorts.has(clean)) return;
-    seenHwPorts.add(clean);
-    hardwarePorts.push(clean);
-  };
-
-  for (const p of networkSummary?.oltPonPorts || []) {
-    addHwPort(p);
-  }
-
-  if (hardwarePorts.length > 0) {
-    const extractIdx = (val: string | null | undefined): number | null => {
-      if (!val) return null;
-      const m = /(\d+)$/.exec(val.trim());
-      return m ? Number(m[1]) : null;
-    };
-
-    for (const hwPort of hardwarePorts) {
-      const existingByPort = branchBuckets.find(
-        (b) => b.ponPort && b.ponPort.toUpperCase() === hwPort
-      );
-      if (existingByPort) continue;
-
-      const hwSlotIdx = extractIdx(hwPort);
-      const matchPortalBucket =
-        hwSlotIdx !== null
-          ? branchBuckets.find(
-              (b) =>
-                b.branchId !== 'pon::unassigned' &&
-                !b.ponPort &&
-                b.portalPonId &&
-                (extractIdx(b.ponName) === hwSlotIdx || extractIdx(b.portalPonId) === hwSlotIdx)
-            )
-          : undefined;
-
-      if (matchPortalBucket) {
-        matchPortalBucket.ponPort = hwPort;
-        branchByPonPort.set(hwPort, matchPortalBucket);
-      } else {
-        const created: PonBranchBucket = {
-          branchId: `pon::port::${hwPort}`,
-          portalPonId: null,
-          ponPort: hwPort,
-          ponName: hwPort,
-          description: networkSummary?.oltName ? `${networkSummary.oltName} Port` : 'OLT Port',
-          measuredPowerDbm: null,
-          tjBoxes: [],
-          leafItems: [],
-        };
-        branchBuckets.push(created);
-        branchByPonPort.set(hwPort, created);
-      }
-    }
-
-    branchBuckets.sort((a, b) => {
-      if (a.branchId === 'pon::unassigned') return 1;
-      if (b.branchId === 'pon::unassigned') return -1;
-      const keyA = a.ponPort || a.ponName;
-      const keyB = b.ponPort || b.ponName;
-      return keyA.localeCompare(keyB, undefined, { numeric: true });
-    });
-
-    ponOptions.splice(
-      0,
-      ponOptions.length,
-      ...branchBuckets
-        .filter((b) => b.branchId !== 'pon::unassigned')
-        .map((b) => ({
-          id: b.branchId,
-          label:
-            b.ponPort && b.portalPonId && b.ponPort !== b.ponName
-              ? `${b.ponPort} · ${b.ponName}`
-              : b.ponName,
-          ponPort: b.ponPort,
-          portalPonId: b.portalPonId,
-        }))
-    );
-  }
-
-  // Build OLT Root InternalTreeNode
+  // Build Main Hub Root InternalTreeNode
   const realPonBuckets = branchBuckets.filter((b) => b.branchId !== 'pon::unassigned');
-  const totalBranchLeafCount = realPonBuckets.reduce(
-    (sum, b) => sum + (b.ponBreakdown?.total ?? b.leafItems.length),
-    0
-  );
+  const totalBranchLeafCount = realPonBuckets.reduce((sum, b) => sum + b.leafItems.length, 0);
   const totalBranchOnlineCount = realPonBuckets.reduce(
     (sum, b) =>
       sum +
-      (b.ponBreakdown?.online ??
-        b.leafItems.filter((l) => l.onuStatus === 'Online' || l.pppoeOnline === true).length),
+      b.leafItems.filter((l) => l.linkStatus === 'Online' || l.pppoeOnline === true).length,
     0
   );
+  const totalBranchOfflineCount = Math.max(0, totalBranchLeafCount - totalBranchOnlineCount);
   const activePonPortCount = realPonBuckets.filter((b) => {
-    const total = b.ponBreakdown?.total ?? b.leafItems.length;
-    const online =
-      b.ponBreakdown?.online ??
-      b.leafItems.filter((l) => l.onuStatus === 'Online' || l.pppoeOnline === true).length;
+    const total = b.leafItems.length;
+    const online = b.leafItems.filter((l) => l.linkStatus === 'Online' || l.pppoeOnline === true).length;
     return online > 0 || total > 0 || b.tjBoxes.length > 0;
   }).length;
-  const oltLabel = networkDiagram?.oltLabel?.trim() || networkSummary?.oltName || 'OLT-01';
-  const oltPowerDbm =
-    networkDiagram?.oltPowerDbm !== undefined && networkDiagram?.oltPowerDbm !== null
-      ? networkDiagram.oltPowerDbm
+  const rootLabel = networkDiagram?.rootLabel?.trim() || 'Core Hub';
+  const rootPowerDbm =
+    networkDiagram?.rootPowerDbm !== undefined && networkDiagram?.rootPowerDbm !== null
+      ? networkDiagram.rootPowerDbm
       : null;
-  const oltModel = networkSummary?.oltModel || 'Optical Distribution';
-  const oltRootId = 'olt::root';
-  const oltNode: InternalTreeNode = {
-    id: oltRootId,
-    kind: 'olt',
+  const rootModel = 'Fiber Distribution';
+  const rootId = 'core::root';
+  const rootNode: InternalTreeNode = {
+    id: rootId,
+    kind: 'root',
     parentId: null,
     ancestorIds: [],
-    ...NODE_DIMENSIONS.olt,
-    title: oltLabel,
+    ...NODE_DIMENSIONS.root,
+    title: rootLabel,
     subtitle:
-      oltPowerDbm !== null
-        ? `${formatDbm(oltPowerDbm)} · ${realPonBuckets.length} PON`
-        : `${oltModel} · ${realPonBuckets.length} PON`,
+      rootPowerDbm !== null
+        ? `${formatDbm(rootPowerDbm)} · ${realPonBuckets.length} PON`
+        : `${rootModel} · ${realPonBuckets.length} PON`,
     meta: `${activePonPortCount}/${realPonBuckets.length} Active · ${totalBranchOnlineCount}/${totalBranchLeafCount} Online`,
     status:
       totalBranchLeafCount === 0
-        ? oltPowerDbm !== null
-          ? classifyOpticalSignal(oltPowerDbm).level === 'critical'
+        ? rootPowerDbm !== null
+          ? classifyOpticalSignal(rootPowerDbm).level === 'critical'
             ? 'critical'
             : 'online'
-          : networkSummary?.oltConfigured
-            ? 'online'
-            : 'neutral'
-        : totalBranchOnlineCount === 0 && summary.totals.offlineOrLosTotal > 0
+          : 'neutral'
+        : totalBranchOnlineCount === 0 && totalBranchOfflineCount > 0
           ? 'critical'
-          : summary.totals.losOnus + summary.totals.dyingGaspOnus > 0
-            ? 'warning'
-            : 'online',
+          : 'online',
     hasCollapsibleChildren: false,
-    matchesSearch: buildTextMatchesQuery(['OLT-01', oltLabel, networkSummary?.oltName, oltModel], qLower),
-    oltData: {
-      label: oltLabel,
-      model: oltModel,
-      oltPowerDbm,
+    matchesSearch: buildTextMatchesQuery(['Core Hub', rootLabel, rootModel], qLower),
+    rootData: {
+      label: rootLabel,
+      model: rootModel,
+      rootPowerDbm,
       totalOnus: totalBranchLeafCount,
       onlineOnus: totalBranchOnlineCount,
-      offlineOrLos: summary.totals.offlineOrLosTotal,
-      alerts: summary.totals.activeAlerts,
+      offlineOrLos: totalBranchOfflineCount,
+      alerts: 0,
       ponCount: realPonBuckets.length,
-      tjCount: Math.max(summary.totals.tjCount, tjBoxes.length),
-      avgDistanceMeters: summary.totals.avgDistanceMeters,
+      tjCount: tjBoxes.length,
+      avgDistanceMeters: null,
     },
     children: [],
     subtreeHeight: 0,
@@ -991,9 +763,7 @@ export function buildNetworkTopologyGraph(
       parentTjKey: string | null;
       area?: string;
       splitterRatio?: string;
-      oltToTjMeters: number | null;
       measuredPowerDbm: number | null;
-      tjBreakdown?: TjBoxBreakdown;
       directLeaves: TopologyOnuPayload[];
       childTjs: TjGroupBucket[];
     }
@@ -1004,21 +774,14 @@ export function buildNetworkTopologyGraph(
     for (const tb of bucket.tjBoxes) {
       const canonicalName = formatTjLabel(tb.name) || tb.name;
       const tjKey = `${bucket.branchId}::tj::${canonicalName.toLowerCase()}`;
-      const matchedBreakdown = summary.tjBreakdown.find(
-        (t) =>
-          t.tjLabel.toLowerCase() === canonicalName.toLowerCase() &&
-          (t.portalPonId === tb.ponId || (bucket.ponPort && t.ponPort === bucket.ponPort))
-      );
       const grp: TjGroupBucket = {
         tjKey,
         name: canonicalName,
         tjBox: tb,
         parentTjKey: null,
-        area: tb.area || matchedBreakdown?.areaName || undefined,
+        area: tb.area || undefined,
         splitterRatio: tb.splitterRatio,
-        oltToTjMeters: tb.oltToTjMeters ?? matchedBreakdown?.oltToTjMeters ?? null,
-        measuredPowerDbm: tb.measuredPowerDbm ?? matchedBreakdown?.measuredPowerDbm ?? null,
-        tjBreakdown: matchedBreakdown,
+        measuredPowerDbm: tb.measuredPowerDbm ?? null,
         directLeaves: [],
         childTjs: [],
       };
@@ -1062,28 +825,18 @@ export function buildNetworkTopologyGraph(
       const tjKey = `${bucket.branchId}::tj::${tjLbl.toLowerCase()}`;
       let grp = tjGroupsByKey.get(tjKey);
       if (!grp) {
-        const matchedBreakdown = summary.tjBreakdown.find(
-          (t) =>
-            t.tjLabel.toLowerCase() === tjLbl.toLowerCase() &&
-            (!t.ponPort || !bucket.ponPort || t.ponPort === bucket.ponPort)
-        );
         grp = {
           tjKey,
           name: tjLbl,
           parentTjKey: null,
-          area: leaf.area || matchedBreakdown?.areaName || undefined,
-          oltToTjMeters: leaf.oltToTjMeters ?? matchedBreakdown?.oltToTjMeters ?? null,
-          measuredPowerDbm: matchedBreakdown?.measuredPowerDbm ?? null,
-          tjBreakdown: matchedBreakdown,
+          area: leaf.area || undefined,
+          measuredPowerDbm: null,
           directLeaves: [],
           childTjs: [],
         };
         tjGroupsByKey.set(tjKey, grp);
       } else {
         if (!grp.area && leaf.area) grp.area = leaf.area;
-        if (grp.oltToTjMeters === null && leaf.oltToTjMeters !== null) {
-          grp.oltToTjMeters = leaf.oltToTjMeters;
-        }
       }
       grp.directLeaves.push(leaf);
     }
@@ -1104,7 +857,7 @@ export function buildNetworkTopologyGraph(
     };
     sortTjList(topLevelTjs);
 
-    const ponAncestors = showPonLayer ? [oltRootId, bucket.branchId] : [oltRootId];
+    const ponAncestors = showPonLayer ? [rootId, bucket.branchId] : [rootId];
     const ponAreaSet = new Set<string>();
     if (bucket.portalPonId) {
       for (const a of areas) {
@@ -1124,15 +877,11 @@ export function buildNetworkTopologyGraph(
       ancestors: string[],
       _edgeDistMeters: number | null
     ): InternalTreeNode {
-      const lr = leaf.ledgerRow;
       const vis: TopologyVisualStatus =
         (leaf as TopologyOnuPayload & { _visualStatus?: TopologyVisualStatus })._visualStatus ||
         'neutral';
 
-      const displayName =
-        leaf.customer?.name ||
-        lr?.onu.onuName ||
-        (leaf.onuId ? `ONU #${leaf.onuId}` : 'ONU');
+      const displayName = leaf.customer?.name || 'Subscriber';
       const shortTitle = displayName;
 
       const dBmText = leaf.onuRxDbm !== null ? formatDbm(leaf.onuRxDbm) : '';
@@ -1147,7 +896,7 @@ export function buildNetworkTopologyGraph(
         leaf.pppoeUsername || leaf.customer?.custId || leaf.macOrSn || leaf.statusLabel;
       const subtitle = pppoeDisplay;
       const isLeafOnline =
-        leaf.onuStatus === 'Online' || leaf.pppoeOnline === true || (!lr && vis === 'online');
+        leaf.linkStatus === 'Online' || leaf.pppoeOnline === true || vis === 'online';
       const metaSummary = telemetrySummary || (isLeafOnline ? 'Online' : 'Offline');
 
       const matched = buildTextMatchesQuery(
@@ -1161,7 +910,6 @@ export function buildNetworkTopologyGraph(
           leaf.ponName,
           leaf.ponPort,
           coreInfo?.name,
-          leaf.onuId ? `ONU #${leaf.onuId}` : '',
         ],
         qLower
       );
@@ -1438,7 +1186,7 @@ export function buildNetworkTopologyGraph(
             leaf,
             portKey,
             portAncestors,
-            leaf.tjDistanceMeters ?? leaf.totalOltToUserMeters
+            leaf.tjDistanceMeters
           )
         );
         const primaryLeaf = visibleAttachedLeaves[0] || attachedLeaves[0];
@@ -1452,7 +1200,7 @@ export function buildNetworkTopologyGraph(
         const assignedName =
           primaryLeaf?.customer?.name ||
           primaryLeaf?.pppoeUsername ||
-          `ONU #${primaryLeaf?.onuId || portNum}`;
+          `Port ${portNum}`;
 
         visiblePortCount += 1;
         outNodes.push({
@@ -1510,7 +1258,7 @@ export function buildNetworkTopologyGraph(
             leaf,
             parentId,
             ancestors,
-            leaf.tjDistanceMeters ?? leaf.totalOltToUserMeters
+            leaf.tjDistanceMeters
           )
         );
       }
@@ -1609,7 +1357,7 @@ export function buildNetworkTopologyGraph(
               leaf,
               tjNodeId,
               nextAncestors,
-              leaf.tjDistanceMeters ?? leaf.totalOltToUserMeters
+              leaf.tjDistanceMeters
             )
           );
         }
@@ -1675,20 +1423,14 @@ export function buildNetworkTopologyGraph(
           .map((n) => n.status),
       ];
 
-      const bestDbm =
-        grp.tjBreakdown?.bestOnuRxDbm ??
-        grp.tjBreakdown?.avgOnuRxDbm ??
-        grp.measuredPowerDbm ??
-        null;
+      const bestDbm = grp.measuredPowerDbm ?? null;
       const manualSignal =
         grp.measuredPowerDbm !== null ? classifyOpticalSignal(grp.measuredPowerDbm) : null;
-      const effectiveSignalLevel: SignalHealthLevel =
-        grp.tjBreakdown?.signalHealth.level || manualSignal?.level || 'unknown';
+      const effectiveSignalLevel: SignalHealthLevel = manualSignal?.level || 'unknown';
       const effectiveSignalLabel =
-        grp.tjBreakdown?.signalHealth.label ||
-        (grp.measuredPowerDbm !== null && manualSignal
+        grp.measuredPowerDbm !== null && manualSignal
           ? `${formatDbm(grp.measuredPowerDbm)} (${manualSignal.label})`
-          : 'No Power Data');
+          : 'No Power Data';
 
       const tjSignalFallback: TopologyVisualStatus =
         bestDbm === null
@@ -1713,7 +1455,7 @@ export function buildNetworkTopologyGraph(
       visibleTjCount += 1;
 
       const tjOnlineCount = grp.directLeaves.filter(
-        (l) => l.onuStatus === 'Online' || l.pppoeOnline === true
+        (l) => l.linkStatus === 'Online' || l.pppoeOnline === true
       ).length;
       const tjOfflineCount = grp.directLeaves.length - tjOnlineCount;
       const metaParts = [
@@ -1734,19 +1476,17 @@ export function buildNetworkTopologyGraph(
         parentPortNumber: assignedParentPort,
         splitterRatio: grp.splitterRatio,
         coreColor: grp.tjBox?.coreColor,
-        oltToTjMeters: grp.oltToTjMeters,
         measuredPowerDbm: grp.measuredPowerDbm,
-        bestOnuRxDbm: grp.tjBreakdown?.bestOnuRxDbm ?? null,
-        avgOnuRxDbm: grp.tjBreakdown?.avgOnuRxDbm ?? null,
-        worstOnuRxDbm: grp.tjBreakdown?.worstOnuRxDbm ?? null,
+        bestOnuRxDbm: null,
+        avgOnuRxDbm: null,
+        worstOnuRxDbm: null,
         totalOnus: grp.directLeaves.length,
         onlineOnus: tjOnlineCount,
         offlineOrLos: tjOfflineCount,
-        alerts: grp.tjBreakdown?.alerts ?? 0,
+        alerts: 0,
         signalLevel: effectiveSignalLevel,
         signalLabel: effectiveSignalLabel,
         users: grp.directLeaves,
-        tjBreakdown: grp.tjBreakdown,
         tjBox: grp.tjBox,
       };
 
@@ -1795,7 +1535,7 @@ export function buildNetworkTopologyGraph(
     }
 
     const ponChildNodes: InternalTreeNode[] = [];
-    const directParentId = showPonLayer ? bucket.branchId : oltRootId;
+    const directParentId = showPonLayer ? bucket.branchId : rootId;
     const isPonCollapsed = showPonLayer && collapsedSet.has(bucket.branchId);
     const ponSplitterPorts = parseSplitterPortCount(bucket.splitterRatio);
 
@@ -1833,7 +1573,7 @@ export function buildNetworkTopologyGraph(
               leaf,
               directParentId,
               ponAncestors,
-              leaf.totalOltToUserMeters
+              leaf.tjDistanceMeters
             )
           );
         }
@@ -1856,20 +1596,17 @@ export function buildNetworkTopologyGraph(
     visiblePonCount += 1;
 
     if (!showPonLayer) {
-      oltNode.children.push(...ponChildNodes);
+      rootNode.children.push(...ponChildNodes);
       continue;
     }
 
-    const pb = bucket.ponBreakdown;
-    const totalInBucket = pb?.total ?? bucket.leafItems.length;
-    const onlineInBucket =
-      pb?.online ??
-      bucket.leafItems.filter((l) => l.onuStatus === 'Online' || l.pppoeOnline === true).length;
-    const offlineInBucket =
-      pb?.offlineOrLos ??
-      bucket.leafItems.filter(
-        (l) => l.pppoeOnline === false || (l.onuStatus && l.onuStatus !== 'Online' && l.onuStatus !== 'Pending')
-      ).length;
+    const totalInBucket = bucket.leafItems.length;
+    const onlineInBucket = bucket.leafItems.filter(
+      (l) => l.linkStatus === 'Online' || l.pppoeOnline === true
+    ).length;
+    const offlineInBucket = bucket.leafItems.filter(
+      (l) => l.pppoeOnline === false || (l.linkStatus && l.linkStatus !== 'Online' && l.linkStatus !== 'Pending')
+    ).length;
 
     const ponManualSignal =
       bucket.measuredPowerDbm !== null ? classifyOpticalSignal(bucket.measuredPowerDbm) : null;
@@ -1880,20 +1617,10 @@ export function buildNetworkTopologyGraph(
           ? 'warning'
           : ponManualSignal?.level === 'critical' || ponManualSignal?.level === 'high'
             ? 'critical'
-            : pb && pb.online > 0
-              ? 'online'
-              : 'neutral';
+            : 'neutral';
 
     const ponStatus: TopologyVisualStatus = isPonCollapsed
-      ? pb
-        ? pb.online === 0 && pb.total > 0
-          ? 'critical'
-          : pb.alerts > 0 || pb.offlineOrLos > 0
-            ? 'warning'
-            : pb.online > 0
-              ? 'online'
-              : 'neutral'
-        : ponManualStatusFallback
+      ? ponManualStatusFallback
       : summarizeBranchStatus(
           ponChildNodes.map((n) => n.status),
           ponManualStatusFallback
@@ -1907,17 +1634,12 @@ export function buildNetworkTopologyGraph(
       ? `${ponDisplayBase} (${bucket.splitterRatio})`
       : ponDisplayBase;
     const areaList = Array.from(ponAreaSet).sort((a, b) => a.localeCompare(b));
-    const useOnuLabel = oltOnus.length > 0 || Boolean(networkSummary?.oltConfigured);
     const connectedLabel =
       totalInBucket > 0
-        ? useOnuLabel
-          ? `${totalInBucket} ONU${totalInBucket === 1 ? '' : 's'} Connected (${onlineInBucket} Online)`
-          : `${totalInBucket} User${totalInBucket === 1 ? '' : 's'} (${onlineInBucket} Online)`
-        : useOnuLabel
-          ? '0 ONUs Connected'
-          : bucket.splitterRatio
-            ? `Splitter ${bucket.splitterRatio} · Ready`
-            : `${tjGroupsByKey.size} TJs · 0 Users`;
+        ? `${totalInBucket} User${totalInBucket === 1 ? '' : 's'} (${onlineInBucket} Online)`
+        : bucket.splitterRatio
+          ? `Splitter ${bucket.splitterRatio} · Ready`
+          : `${tjGroupsByKey.size} TJs · 0 Users`;
 
     const ponCoreInfo = resolveCoreColorInfo(bucket.coreColor);
     const leafDbmValues = bucket.leafItems
@@ -1927,18 +1649,16 @@ export function buildNetworkTopologyGraph(
       leafDbmValues.length > 0
         ? Number((leafDbmValues.reduce((s, v) => s + v, 0) / leafDbmValues.length).toFixed(2))
         : null;
-    const effectivePonDbm = pb?.avgOnuRxDbm ?? bucket.measuredPowerDbm ?? avgLeafDbm ?? null;
+    const effectivePonDbm = bucket.measuredPowerDbm ?? avgLeafDbm ?? null;
 
     const ponMetaParts = [
       effectivePonDbm !== null ? formatDbm(effectivePonDbm) : '',
       ponCoreInfo ? `${ponCoreInfo.shortLabel} ${ponCoreInfo.name}` : '',
-      pb && pb.offlineOrLos > 0
-        ? `LOS/Off: ${pb.offlineOrLos}`
-        : areaList.length > 0
-          ? areaList.slice(0, 2).join(', ')
-          : totalInBucket > 0
-            ? `${tjGroupsByKey.size} TJs`
-            : bucket.description || 'Port Idle · Ready',
+      areaList.length > 0
+        ? areaList.slice(0, 2).join(', ')
+        : totalInBucket > 0
+          ? `${tjGroupsByKey.size} TJs`
+          : bucket.description || 'Port Idle · Ready',
     ].filter(Boolean);
 
     const ponBadge = isPonCollapsed
@@ -1964,19 +1684,18 @@ export function buildNetworkTopologyGraph(
       totalOnus: totalInBucket,
       onlineOnus: onlineInBucket,
       offlineOrLos: offlineInBucket,
-      alerts: pb?.alerts ?? 0,
+      alerts: 0,
       avgOnuRxDbm: effectivePonDbm,
-      minDistanceMeters: pb?.minDistanceMeters ?? null,
-      maxDistanceMeters: pb?.maxDistanceMeters ?? null,
+      minDistanceMeters: null,
+      maxDistanceMeters: null,
       tjCount: tjGroupsByKey.size,
-      ponBreakdown: pb,
     };
 
-    oltNode.children.push({
+    rootNode.children.push({
       id: bucket.branchId,
       kind: 'pon',
-      parentId: oltRootId,
-      ancestorIds: [oltRootId],
+      parentId: rootId,
+      ancestorIds: [rootId],
       ...NODE_DIMENSIONS.pon,
       title: ponDisplayTitle,
       subtitle: connectedLabel,
@@ -2001,24 +1720,24 @@ export function buildNetworkTopologyGraph(
     });
   }
 
-  // Update OLT visual status to reflect filtered view if filters active
-  if (oltNode.children.length > 0) {
-    oltNode.status = summarizeBranchStatus(
-      oltNode.children.map((c) => c.status),
-      oltNode.status
+  // Update root visual status to reflect filtered view if filters active
+  if (rootNode.children.length > 0) {
+    rootNode.status = summarizeBranchStatus(
+      rootNode.children.map((c) => c.status),
+      rootNode.status
     );
   }
-  if (oltNode.oltData) {
-    oltNode.meta = `${visibleOnlineCount}/${visibleOnuCount || totalBranchLeafCount} Online`;
+  if (rootNode.rootData) {
+    rootNode.meta = `${visibleOnlineCount}/${visibleOnuCount || totalBranchLeafCount} Online`;
   }
 
   // Run horizontal tidy tree layout
-  measureSubtree(oltNode);
-  placeSubtree(oltNode, MARGIN_X, MARGIN_Y);
+  measureSubtree(rootNode);
+  placeSubtree(rootNode, MARGIN_X, MARGIN_Y);
 
   const nodes: TopologyNode[] = [];
   const edges: TopologyEdge[] = [];
-  collectNodesAndEdges(oltNode, nodes, edges);
+  collectNodesAndEdges(rootNode, nodes, edges);
 
   // Apply persisted manual node coordinates verbatim so dragged nodes never displace siblings
   const positionOverrides = networkDiagram?.positions || {};
@@ -2060,10 +1779,10 @@ export function buildNetworkTopologyGraph(
     }
   }
 
-  let minX = 0;
-  let minY = 0;
-  let maxX = MARGIN_X + oltNode.width;
-  let maxY = MARGIN_Y + oltNode.height;
+  let minX = nodes.length > 0 ? Infinity : 0;
+  let minY = nodes.length > 0 ? Infinity : 0;
+  let maxX = nodes.length > 0 ? -Infinity : MARGIN_X + rootNode.width;
+  let maxY = nodes.length > 0 ? -Infinity : MARGIN_Y + rootNode.height;
   for (const n of nodes) {
     minX = Math.min(minX, n.x - MARGIN_X);
     minY = Math.min(minY, n.y - MARGIN_Y);
@@ -2071,8 +1790,8 @@ export function buildNetworkTopologyGraph(
     maxY = Math.max(maxY, n.y + n.height + MARGIN_Y);
   }
 
-  const width = Math.max(640, maxX - minX);
-  const height = Math.max(400, maxY - minY);
+  const width = Math.max(520, maxX - minX);
+  const height = Math.max(360, maxY - minY);
 
   const matchingNodeIds = nodes.filter((n) => n.matchesSearch).map((n) => n.id);
 
@@ -2089,7 +1808,7 @@ export function buildNetworkTopologyGraph(
     },
     stats: {
       totalNodes: nodes.filter((n) => n.kind !== 'more').length,
-      oltCount: 1,
+      rootCount: 1,
       ponCount: visiblePonCount,
       tjCount: visibleTjCount,
       portCount: visiblePortCount,
@@ -2099,7 +1818,7 @@ export function buildNetworkTopologyGraph(
       offlineCount: visibleOfflineCount,
       weakCount: visibleWeakCount,
       criticalCount: visibleCriticalCount,
-      alertCount: summary.totals.activeAlerts,
+      alertCount: 0,
     },
     matchingNodeIds,
     ponOptions,

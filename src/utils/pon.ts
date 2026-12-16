@@ -6,10 +6,10 @@ import {
 } from './billing.js';
 
 export const DEFAULT_PON_SEEDS: Array<{ id: string; name: string; description: string }> = [
-  { id: 'pon-1', name: 'PON-1', description: 'OLT Port 1' },
-  { id: 'pon-2', name: 'PON-2', description: 'OLT Port 2' },
-  { id: 'pon-3', name: 'PON-3', description: 'OLT Port 3' },
-  { id: 'pon-4', name: 'PON-4', description: 'OLT Port 4' },
+  { id: 'pon-1', name: 'PON-1', description: 'Feeder Port 1' },
+  { id: 'pon-2', name: 'PON-2', description: 'Feeder Port 2' },
+  { id: 'pon-3', name: 'PON-3', description: 'Feeder Port 3' },
+  { id: 'pon-4', name: 'PON-4', description: 'Feeder Port 4' },
 ];
 
 export function createDefaultPonGroups(createdAt: string = new Date().toISOString()): PonGroup[] {
@@ -272,7 +272,6 @@ export interface TjBoxSummary {
   ponName: string;
   name: string;
   area?: string;
-  oltToTjMeters: number | null;
   savedRecord?: PonTjBox;
   customerCount: number;
   activeCount: number;
@@ -311,8 +310,6 @@ export function summarizePonTjs(params: {
       ponName,
       name: normName,
       area: tj.area,
-      oltToTjMeters:
-        tj.oltToTjMeters !== undefined && tj.oltToTjMeters !== null ? tj.oltToTjMeters : null,
       savedRecord: tj,
       customerCount: 0,
       activeCount: 0,
@@ -337,8 +334,6 @@ export function summarizePonTjs(params: {
       ponName,
       name: tjLabel,
       area: c.area?.trim() || undefined,
-      oltToTjMeters:
-        c.oltToTjMeters !== undefined && c.oltToTjMeters !== null ? c.oltToTjMeters : null,
       customerCount: 0,
       activeCount: 0,
       dueCount: 0,
@@ -357,9 +352,6 @@ export function summarizePonTjs(params: {
     existing.totalBill += bill;
     existing.totalDue += due;
     if (!existing.area && c.area?.trim()) existing.area = c.area.trim();
-    if (existing.oltToTjMeters === null && c.oltToTjMeters !== undefined) {
-      existing.oltToTjMeters = c.oltToTjMeters;
-    }
     map.set(key, existing);
   }
 

@@ -33,11 +33,6 @@ const SECTION_META: Record<NavSection, { title: string; mobileTitle?: string; su
     mobileTitle: 'MikroTik API',
     subtitle: 'Online / Offline · Uptime / Downtime · Remote IP · Upload / Download',
   },
-  olt: {
-    title: 'OLT Dashboard',
-    mobileTitle: 'OLT',
-    subtitle: 'OLT management is temporarily unavailable',
-  },
   dataUpload: { title: 'Data Upload', subtitle: '২৯ কলাম এক্সেল ও সিএসভি' },
   appsScript: { title: 'Apps Script', subtitle: 'গুগল শিট ডাটাবেজ API' },
   discord: { title: 'Discord Webhook', mobileTitle: 'Discord', subtitle: 'অটো রিমাইন্ডার ও ওয়েবহুক' },

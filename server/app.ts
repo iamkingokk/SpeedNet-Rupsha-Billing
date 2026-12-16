@@ -11,6 +11,7 @@ import {
   type StoredEmployee,
 } from './seedData.js';
 import {
+  buildNetworkAlertDiscordPayload,
   DEFAULT_DISCORD_SEND_HOUR,
   DEFAULT_DISCORD_SEND_MINUTE,
   DEFAULT_DISCORD_TIMEZONE,
@@ -21,6 +22,7 @@ import {
   getNextIntervalSendDate,
   getResolvedDiscordWebhook,
   getResolvedExpiredDiscordWebhook,
+  getResolvedNetworkDiscordWebhook,
   getZonedClockParts,
   maskDiscordWebhookUrl,
   recordCustomersSentToDiscord,
@@ -30,6 +32,14 @@ import {
   shouldRunScheduledExpiredDiscordReminder,
   validateDiscordWebhookUrl,
 } from './discordReminder.js';
+import {
+  getNeonStatusSnapshot,
+  isNeonPostgresConfigured,
+  loadNeonLiveState,
+  recordNeonNetworkEvents,
+  saveNeonLiveKv,
+  testNeonConnection,
+} from './neonPostgres.js';
 import {
   createSessionToken,
   hasStableSessionKey,
@@ -60,8 +70,10 @@ import {
   pullMikrotikSessionsByConfig,
   reconcileMikrotikSessionHistory,
   resolveEffectiveMikrotikConfig,
+  sanitizeHostInput,
   syncCustomerStatusesFromMikrotik,
   validateExternalHardwareUrl,
+  validateHostTarget,
   verifyConstantTimeSecret,
   type StoredMikrotikConfig,
 } from './networkApi.js';
@@ -74,7 +86,6 @@ import {
   parseMikrotikSyslogPacket,
   syslogMatchesTopics,
 } from './mikrotikSyslog.js';
-import { sanitizeOltHostInput, validateOltHostTarget } from './oltSnmp.js';
 import {
   createTransportHandshake,
   decryptTransportPayload,
@@ -109,6 +120,7 @@ import type {
   NavSection,
   NetworkDiagramConfig,
   NetworkNotificationEventItem,
+  NotificationAlertKind,
   PaymentMethod,
   PaymentReceipt,
   PonArea,
@@ -131,20 +143,37 @@ import {
   formatDowntimeDuration,
   normalizeMacAddress,
   parseMikrotikSessionsPayload,
+  sanitizeRouterWebIp,
+  sanitizeRouterWebPassword,
+  sanitizeRouterWebPort,
+  sanitizeRouterWebProtocol,
 } from '../src/utils/network.js';
 import {
   buildSessionOutageKey,
   clampOfflineNotifyDelaySec,
   DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+  DEFAULT_ROLE_NOTIFICATION_RULES,
+  DEFAULT_TIME_OF_DAY_PERIODS,
   detectNetworkTransitionEvents,
   formatNetworkNotificationEvent,
   isCustomerNotificationEnabled,
+  isNotificationKindAllowedForEmployee,
+  normalizeEmployeeNotificationRules,
   normalizeNotificationMessageTemplates,
+  normalizeRoleNotificationRules,
+  normalizeTimeOfDayPeriods,
+  resolveBroadcastNotificationKind,
+  resolveCustomerFiberCoreDetails,
   type NetworkNotificationEvent,
 } from '../src/utils/networkNotifications.js';
 import {
+  buildSessionOnlineLookup,
+  GLOBAL_FOLLOWUP_RECIPIENT_ID,
+  isUsernameOnlineInMap,
   partitionDueNetworkAlertDeliveries,
+  planGlobalStillOfflineFollowup,
   planPendingNetworkAlertDeliveries,
+  pruneOnlinePendingDeliveries,
 } from './networkAlertRouting.js';
 import { createDefaultPonGroups, formatTjLabel } from '../src/utils/pon.js';
 import { inferPaymentDateFromUpload, mergeUploadedCustomers } from '../src/utils/uploadMerge.js';
@@ -482,30 +511,19 @@ export function getNetworkStreamViewerCount(): number {
 }
 
 function getCurrentNetworkSummary() {
-  const summary = buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), undefined, [], []);
-  return {
-    ...summary,
-    oltConfigured: false,
-    oltModel: '',
-    oltName: undefined,
-    oltVendor: undefined,
-    oltCount: 0,
-    oltEnabledCount: 0,
-    oltPonPortCount: undefined,
-    oltPonPorts: undefined,
-    oltAutoSync: false,
-    oltLastSyncAt: null,
-    oltLastError: null,
-    oltDemo: false,
-  };
+  return buildNetworkConnectionSummary(getMikrotikConfigForRuntime(), {
+    neonConfigured: isNeonPostgresConfigured(),
+  });
 }
 
 function buildLiveNetworkStreamPayload(reason: string): string {
   return JSON.stringify({
     reason,
     updatedAt: new Date().toISOString(),
-    mikrotikSessions: IS_SERVERLESS ? [] : db.mikrotikSessions || [],
-    oltOnus: [],
+    mikrotikSessions:
+      IS_SERVERLESS && !isNeonPostgresConfigured() && !db.mikrotikSessions?.length
+        ? []
+        : db.mikrotikSessions || [],
     networkEvents: recentNetworkEvents.slice(0, 50),
     networkSummary: getCurrentNetworkSummary(),
   });
@@ -658,9 +676,12 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
                 : prev.networkNotificationsEnabled,
             pppoeUsername: rc.pppoeUsername || prev.pppoeUsername,
             onuMac: rc.onuMac || prev.onuMac,
-            oltToTjMeters: rc.oltToTjMeters ?? prev.oltToTjMeters,
             tjDistanceMeters: rc.tjDistanceMeters ?? prev.tjDistanceMeters,
             lastLogout: rc.lastLogout || prev.lastLogout,
+            routerWebIp: rc.routerWebIp || prev.routerWebIp,
+            routerWebPort: rc.routerWebPort ?? prev.routerWebPort,
+            routerWebProtocol: rc.routerWebProtocol || prev.routerWebProtocol,
+            routerWebPassword: rc.routerWebPassword || prev.routerWebPassword,
           };
         })
       : remote.customers;
@@ -670,20 +691,15 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       appsScriptUrl: db.appsScriptUrl,
       discordWebhook: db.discordWebhook,
       discordExpiredWebhook: db.discordExpiredWebhook,
+      discordNetworkWebhook: remote.discordNetworkWebhook || db.discordNetworkWebhook,
       mikrotikConfig: IS_SERVERLESS ? undefined : db.mikrotikConfig,
-      mikrotikSessions: IS_SERVERLESS ? [] : db.mikrotikSessions || [],
-      oltConfig: IS_SERVERLESS ? undefined : db.oltConfig,
-      olts: IS_SERVERLESS ? [] : db.olts || [],
+      mikrotikSessions: db.mikrotikSessions || [],
       customers: mergedCustomers,
       receipts: Array.isArray(remote.receipts) ? remote.receipts : [],
       employees: remote.employees,
       pons: Array.isArray(remote.pons) ? remote.pons : db.pons || createDefaultPonGroups(),
       areas: Array.isArray(remote.areas) ? remote.areas : db.areas || [],
       tjBoxes: Array.isArray(remote.tjBoxes) ? remote.tjBoxes : db.tjBoxes || [],
-      oltOnus:
-        Array.isArray(remote.oltOnus) && remote.oltOnus.length > 0
-          ? remote.oltOnus
-          : db.oltOnus || [],
       networkDiagram: remote.networkDiagram || db.networkDiagram,
       pushVapidKeys: remote.pushVapidKeys || db.pushVapidKeys,
       pushSubscriptions:
@@ -694,6 +710,11 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
         Array.isArray(remote.broadcastNotifications) && remote.broadcastNotifications.length > 0
           ? remote.broadcastNotifications
           : db.broadcastNotifications || [],
+      pendingNetworkAlertDeliveries:
+        Array.isArray(remote.pendingNetworkAlertDeliveries) &&
+        remote.pendingNetworkAlertDeliveries.length > 0
+          ? remote.pendingNetworkAlertDeliveries
+          : db.pendingNetworkAlertDeliveries || [],
       autoPushConfig: remote.autoPushConfig || db.autoPushConfig,
     };
     const { database: cleanMerged, report } = sanitizeAndNormalizeDatabase(mergedDb);
@@ -711,37 +732,77 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
   return false;
 }
 
+async function persistNeonKvSafe(key: string, payload: unknown): Promise<void> {
+  if (!isNeonPostgresConfigured()) return;
+  if (IS_SERVERLESS) {
+    await saveNeonLiveKv(key, payload).catch(() => false);
+  } else {
+    void saveNeonLiveKv(key, payload).catch(() => false);
+  }
+}
+
 /**
- * Ensures the in-memory DB has hydrated from Google Sheets on cold start and stays
- * fresh across Vercel serverless invocations.
+ * Ensures the in-memory DB has hydrated from Google Sheets on cold start and overlays
+ * fresher Neon PostgreSQL live state on top across Vercel serverless invocations.
  */
 export async function ensureHydrated(options?: {
   force?: boolean;
   pushIfEmpty?: boolean;
 }): Promise<boolean> {
+  let hydratedSheets = false;
   const activeUrl = db.appsScriptUrl;
-  if (!isSheetsDatabaseConfigured(activeUrl)) return false;
+  if (isSheetsDatabaseConfigured(activeUrl)) {
+    const force = Boolean(options?.force);
+    const isStale =
+      IS_SERVERLESS && Date.now() - lastHydratedAt > SERVERLESS_HYDRATE_TTL_MS;
 
-  const force = Boolean(options?.force);
-  const isStale =
-    IS_SERVERLESS && Date.now() - lastHydratedAt > SERVERLESS_HYDRATE_TTL_MS;
-
-  if (!force && hasHydratedFromSheets && !isStale) {
-    return false;
+    if (force || !hasHydratedFromSheets || isStale) {
+      if (!hydrationInFlight) {
+        const shouldPushIfEmpty =
+          options?.pushIfEmpty !== undefined ? options.pushIfEmpty : !hasHydratedFromSheets;
+        hydrationInFlight = hydrateFromSheets(shouldPushIfEmpty).finally(() => {
+          hydrationInFlight = null;
+        });
+      }
+      hydratedSheets = await hydrationInFlight;
+    }
   }
 
-  if (hydrationInFlight) {
-    return hydrationInFlight;
+  // Always overlay Neon PostgreSQL live state AFTER Sheets hydration so live telemetry,
+  // Discord network webhook, notification rules, pending 2nd reminders & push devices never get overwritten
+  if (
+    isNeonPostgresConfigured() &&
+    (hydratedSheets || !hasHydratedFromSheets || options?.force || IS_SERVERLESS)
+  ) {
+    const neonState = await loadNeonLiveState().catch(() => null);
+    if (neonState) {
+      if (Array.isArray(neonState.mikrotikSessions) && neonState.mikrotikSessions.length > 0) {
+        db.mikrotikSessions = neonState.mikrotikSessions;
+      }
+      if (neonState.discordNetworkWebhook) {
+        db.discordNetworkWebhook = neonState.discordNetworkWebhook;
+      }
+      if (neonState.autoPushConfig) {
+        db.autoPushConfig = { ...(db.autoPushConfig || {}), ...neonState.autoPushConfig };
+      }
+      if (Array.isArray(neonState.pendingNetworkAlertDeliveries)) {
+        db.pendingNetworkAlertDeliveries = neonState.pendingNetworkAlertDeliveries;
+      }
+      if (Array.isArray(neonState.pushSubscriptions) && neonState.pushSubscriptions.length > 0) {
+        db.pushSubscriptions = neonState.pushSubscriptions;
+      }
+      if (Array.isArray(neonState.networkEvents) && neonState.networkEvents.length > 0) {
+        const existingIds = new Set(recentNetworkEvents.map((e) => e.id));
+        const merged = [
+          ...neonState.networkEvents.filter((e) => !existingIds.has(e.id)),
+          ...recentNetworkEvents,
+        ].slice(0, 100);
+        recentNetworkEvents = merged;
+      }
+    }
   }
 
-  const shouldPushIfEmpty =
-    options?.pushIfEmpty !== undefined ? options.pushIfEmpty : !hasHydratedFromSheets;
-
-  hydrationInFlight = hydrateFromSheets(shouldPushIfEmpty).finally(() => {
-    hydrationInFlight = null;
-  });
-
-  return hydrationInFlight;
+  return hydratedSheets;
 }
 
 function isHttpsRequest(req: Request): boolean {
@@ -966,7 +1027,6 @@ function sanitizePermissions(input: unknown): SectionPermissions {
     pon: Boolean(obj.pon),
     networkDiagram: Boolean(obj.networkDiagram),
     mikrotik: Boolean(obj.mikrotik),
-    olt: obj.olt === undefined ? Boolean(obj.mikrotik) : Boolean(obj.olt),
     dataUpload: Boolean(obj.dataUpload),
     appsScript: Boolean(obj.appsScript),
     discord: Boolean(obj.discord),
@@ -984,6 +1044,7 @@ const DEFAULT_AUTO_PUSH_CONFIG: AutoPushConfig = {
   enabled: true,
   notifyConnectionDown: true,
   notifyConnectionOnline: true,
+  notifyAdminNotice: true,
   notifyHighDb: false,
   includeWeakDb: false,
   highLossThresholdDbm: -28,
@@ -993,9 +1054,13 @@ const DEFAULT_AUTO_PUSH_CONFIG: AutoPushConfig = {
   smsAdminMobile: '',
   smsRelayDiscord: false,
   messageTemplates: DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+  timePeriods: DEFAULT_TIME_OF_DAY_PERIODS,
+  inAppPopupsEnabled: true,
   employeeRoutingEnabled: false,
   employeeAlertRoutes: [],
   stillOfflineFollowupDelaySec: 0,
+  roleNotificationRules: DEFAULT_ROLE_NOTIFICATION_RULES,
+  employeeNotificationRules: {},
 };
 
 function parseEmployeeAlertRoutes(
@@ -1055,6 +1120,10 @@ function getResolvedAutoPushConfig(): AutoPushConfig {
       typeof saved.notifyConnectionOnline === 'boolean'
         ? saved.notifyConnectionOnline
         : DEFAULT_AUTO_PUSH_CONFIG.notifyConnectionOnline,
+    notifyAdminNotice:
+      typeof saved.notifyAdminNotice === 'boolean'
+        ? saved.notifyAdminNotice
+        : DEFAULT_AUTO_PUSH_CONFIG.notifyAdminNotice,
     notifyHighDb:
       typeof saved.notifyHighDb === 'boolean'
         ? saved.notifyHighDb
@@ -1075,6 +1144,11 @@ function getResolvedAutoPushConfig(): AutoPushConfig {
     smsAdminMobile: typeof saved.smsAdminMobile === 'string' ? saved.smsAdminMobile : '',
     smsRelayDiscord: Boolean(saved.smsRelayDiscord),
     messageTemplates: normalizeNotificationMessageTemplates(saved.messageTemplates),
+    timePeriods: normalizeTimeOfDayPeriods(saved.timePeriods),
+    inAppPopupsEnabled:
+      typeof saved.inAppPopupsEnabled === 'boolean'
+        ? saved.inAppPopupsEnabled
+        : DEFAULT_AUTO_PUSH_CONFIG.inAppPopupsEnabled,
     employeeRoutingEnabled:
       typeof saved.employeeRoutingEnabled === 'boolean'
         ? saved.employeeRoutingEnabled
@@ -1085,7 +1159,23 @@ function getResolvedAutoPushConfig(): AutoPushConfig {
     stillOfflineFollowupDelaySec: clampOfflineNotifyDelaySec(
       saved.stillOfflineFollowupDelaySec ?? DEFAULT_AUTO_PUSH_CONFIG.stillOfflineFollowupDelaySec
     ),
+    roleNotificationRules: normalizeRoleNotificationRules(saved.roleNotificationRules),
+    employeeNotificationRules: normalizeEmployeeNotificationRules(saved.employeeNotificationRules),
   };
+}
+
+function filterEligiblePushSubscriptions(
+  subs: StoredPushSubscription[],
+  kinds: NotificationAlertKind | NotificationAlertKind[],
+  autoCfg: AutoPushConfig
+): StoredPushSubscription[] {
+  const kindList = Array.isArray(kinds) ? kinds : [kinds];
+  return subs.filter((sub) => {
+    if (sub.enabled === false) return false;
+    const emp = db.employees.find((e) => e.id === sub.employeeId && e.active);
+    if (!emp) return false;
+    return kindList.some((k) => isNotificationKindAllowedForEmployee(emp, k, autoCfg));
+  });
 }
 
 let lastScheduledNetworkSyncAt = 0;
@@ -1192,6 +1282,8 @@ export function initMikrotikRealtimeRuntime(): void {
   const enabled = Boolean(
     !IS_SERVERLESS &&
       cfg &&
+      !cfg.paused &&
+      !cfg.isDisconnected &&
       cfg.realTimePushEnabled !== false &&
       cfg.syslogEnabled === true
   );
@@ -1207,20 +1299,27 @@ export function initMikrotikRealtimeRuntime(): void {
   });
 }
 
-function getMikrotikPersistenceSource(): 'sheets' | 'env' | 'local' {
+function getMikrotikPersistenceSource(): 'sheets' | 'env' | 'local' | 'neon' | 'device' {
   if (hasAnyMikrotikEnvConfig()) return 'env';
+  if (isNeonPostgresConfigured()) return 'neon';
+  if (IS_SERVERLESS && db.mikrotikConfig?.apiUrl) return 'device';
   return 'local';
 }
 
 function getMikrotikConfigForRuntime() {
-  return IS_SERVERLESS ? undefined : db.mikrotikConfig;
+  if (IS_SERVERLESS && !db.mikrotikConfig?.apiUrl && !db.mikrotikConfig?.paused) {
+    return undefined;
+  }
+  return db.mikrotikConfig;
 }
 
 function getCurrentMikrotikSnapshot() {
   const syslogState = mikrotikSyslogManager.getStatus();
   return buildMikrotikPublicSnapshot(
     getMikrotikConfigForRuntime(),
-    IS_SERVERLESS ? [] : db.mikrotikSessions || [],
+    IS_SERVERLESS && !isNeonPostgresConfigured() && !db.mikrotikSessions?.length
+      ? []
+      : db.mikrotikSessions || [],
     {
       syslogListening: syslogState.listening,
       syslogError: syslogState.error || undefined,
@@ -1228,8 +1327,69 @@ function getCurrentMikrotikSnapshot() {
       persistedVia: getMikrotikPersistenceSource(),
       isServerless: IS_SERVERLESS,
       hasEnvConfig: hasAnyMikrotikEnvConfig(),
+      neonConfigured: isNeonPostgresConfigured(),
     }
   );
+}
+
+function getResolvedDiscordNetworkConfig() {
+  const envEnabledRaw = String(process.env.DISCORD_NETWORK_WEBHOOK_ENABLED || '').trim().toLowerCase();
+  const envEnabled = envEnabledRaw === '' ? true : envEnabledRaw !== 'false';
+  const saved = db.discordNetworkWebhook;
+  const autoCfg = getResolvedAutoPushConfig();
+  const resolved = getResolvedNetworkDiscordWebhook(
+    saved,
+    db.discordWebhook,
+    Boolean(autoCfg.smsRelayDiscord)
+  );
+  return {
+    resolved,
+    enabled: saved ? Boolean(saved.enabled) : Boolean(resolved.url) && envEnabled,
+    notifyOffline: saved ? saved.notifyOffline !== false : true,
+    notifyOnline: saved ? saved.notifyOnline !== false : true,
+    notifyStillOffline: saved ? saved.notifyStillOffline !== false : true,
+    lastSentAt: saved?.lastSentAt || null,
+    lastError: saved?.lastError || null,
+  };
+}
+
+async function sendDiscordNetworkAlert(
+  events: NetworkNotificationEventItem[],
+  kind: 'offline' | 'still_offline' | 'online'
+): Promise<boolean> {
+  if (events.length === 0) return false;
+  const netCfg = getResolvedDiscordNetworkConfig();
+  if (!netCfg.enabled || !netCfg.resolved.url) return false;
+  if (kind === 'offline' && !netCfg.notifyOffline) return false;
+  if (kind === 'still_offline' && !netCfg.notifyStillOffline) return false;
+  if (kind === 'online' && !netCfg.notifyOnline) return false;
+
+  const payload = buildNetworkAlertDiscordPayload(events, kind);
+  try {
+    const resp = await fetch(netCfg.resolved.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(6500),
+    });
+    const nowIso = new Date().toISOString();
+    if (!resp.ok) {
+      if (db.discordNetworkWebhook) {
+        db.discordNetworkWebhook.lastError = `Discord HTTP ${resp.status}`;
+      }
+      return false;
+    }
+    if (db.discordNetworkWebhook) {
+      db.discordNetworkWebhook.lastSentAt = nowIso;
+      db.discordNetworkWebhook.lastError = undefined;
+    }
+    return true;
+  } catch (err) {
+    if (db.discordNetworkWebhook) {
+      db.discordNetworkWebhook.lastError = err instanceof Error ? err.message : String(err);
+    }
+    return false;
+  }
 }
 
 async function sendRoutedNetworkAlert(
@@ -1243,6 +1403,13 @@ async function sendRoutedNetworkAlert(
     throw new Error(`Employee ${employeeId} is no longer active for alert delivery.`);
   }
   const autoCfg = getResolvedAutoPushConfig();
+  const alertKind: NotificationAlertKind =
+    phase === 'followup'
+      ? 'still_offline'
+      : event.type === 'connection_online'
+        ? 'online'
+        : 'offline';
+  const employeeAllowed = isNotificationKindAllowedForEmployee(employee, alertKind, autoCfg);
   const eventToFormat =
     phase === 'followup' && event.outageStartedAt
       ? {
@@ -1250,9 +1417,18 @@ async function sendRoutedNetworkAlert(
           downTime: formatDowntimeDuration(event.outageStartedAt, undefined, Date.now()),
         }
       : event;
-  const formatted = formatNetworkNotificationEvent(eventToFormat, autoCfg.messageTemplates);
+  const formatted = formatNetworkNotificationEvent(
+    eventToFormat,
+    autoCfg.messageTemplates,
+    Date.now(),
+    autoCfg.timePeriods
+  );
   const id = `auto-route-${phase}-${event.id}-${employeeId}`;
-  const subs = (db.pushSubscriptions || []).filter((sub) => sub.employeeId === employeeId);
+  const subs = employeeAllowed
+    ? (db.pushSubscriptions || []).filter(
+        (sub) => sub.employeeId === employeeId && sub.enabled !== false
+      )
+    : [];
   const stats =
     subs.length > 0
       ? await broadcastWebPush(
@@ -1298,46 +1474,125 @@ async function processPendingNetworkAlertDeliveries(): Promise<void> {
   const pending = db.pendingNetworkAlertDeliveries || [];
   if (pending.length === 0) return;
   const autoCfg = getResolvedAutoPushConfig();
+  const hasGlobalFollowup = (autoCfg.stillOfflineFollowupDelaySec || 0) > 0;
   if (
     !autoCfg.enabled ||
     !autoCfg.notifyConnectionDown ||
     autoCfg.linkDownScope === 'off' ||
-    !autoCfg.employeeRoutingEnabled
+    (!autoCfg.employeeRoutingEnabled && !hasGlobalFollowup)
   ) {
     db.pendingNetworkAlertDeliveries = [];
     await persistDatabase(db);
+    if (isNeonPostgresConfigured()) {
+      void saveNeonLiveKv('pending_network_alerts', []);
+    }
     return;
   }
 
   networkAlertDeliveryInFlight = true;
   try {
-    const sessionOnlineByUsername = new Map(
-      (db.mikrotikSessions || []).map((session) => [
-        String(session.username || '').trim().toLowerCase(),
-        session.online,
-      ])
-    );
+    const sessionOnlineByUsername = buildSessionOnlineLookup(db.mikrotikSessions || []);
     const partition = partitionDueNetworkAlertDeliveries(
       pending,
       autoCfg.employeeAlertRoutes || [],
       sessionOnlineByUsername,
-      Boolean(autoCfg.stillOfflineFollowupDelaySec),
-      Date.now()
+      hasGlobalFollowup,
+      Date.now(),
+      { employeeRoutingEnabled: Boolean(autoCfg.employeeRoutingEnabled) }
     );
     const remaining = [...partition.remaining];
     const newRecords: StoredBroadcastNotification[] = [];
     const expiredIds = new Set<string>();
+    const firedGlobalStillOffline: NetworkNotificationEvent[] = [];
     const { keys: vapid, created } = resolveVapidKeys(db.pushVapidKeys);
     if (created || !db.pushVapidKeys) db.pushVapidKeys = vapid;
+    const allSubs = Array.isArray(db.pushSubscriptions) ? db.pushSubscriptions : [];
+
     for (let offset = 0; offset < partition.due.length; offset += 20) {
       const results = await Promise.all(
         partition.due.slice(offset, offset + 20).map(async (delivery) => {
+          // Re-verify live online state immediately before firing 2nd reminder — never fire if user came online!
+          const liveCheckMap = buildSessionOnlineLookup(db.mikrotikSessions || []);
+          if (isUsernameOnlineInMap(delivery.usernameKey, liveCheckMap) === true) {
+            return { delivery, retry: false };
+          }
           const customer = findMatchingCustomerForSession(
             { id: '', username: delivery.usernameKey, online: false },
             db.customers
           );
           if (!customer || !isCustomerNotificationEnabled(autoCfg.linkDownScope, customer)) {
             return { delivery, retry: false };
+          }
+          if (delivery.employeeId === GLOBAL_FOLLOWUP_RECIPIENT_ID) {
+            try {
+              const nowMs = Date.now();
+              const nowIso = new Date(nowMs).toISOString();
+              const downTime = delivery.event.outageStartedAt
+                ? formatDowntimeDuration(delivery.event.outageStartedAt, undefined, nowMs)
+                : delivery.event.downTime;
+              const formatted = formatNetworkNotificationEvent(
+                {
+                  ...delivery.event,
+                  id: `still-offline-${delivery.event.id}-${Math.floor(nowMs / 1000)}`,
+                  severity: 'warning',
+                  messageTemplate: 'connection_still_offline',
+                  statusLabel: downTime ? `Still Offline (${downTime})` : 'Still Offline',
+                  downTime,
+                  timestamp: nowIso,
+                },
+                autoCfg.messageTemplates,
+                nowMs,
+                autoCfg.timePeriods
+              );
+              firedGlobalStillOffline.push(formatted);
+              const id = `auto-followup-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`;
+              const eligibleFollowupSubs = filterEligiblePushSubscriptions(
+                allSubs,
+                'still_offline',
+                autoCfg
+              );
+              const stats =
+                eligibleFollowupSubs.length > 0 && !autoCfg.employeeRoutingEnabled
+                  ? await broadcastWebPush(
+                      eligibleFollowupSubs,
+                      {
+                        title: formatted.title,
+                        body: formatted.body,
+                        tag: `broadcast-${id}`,
+                        severity: 'warning',
+                        priority: 'urgent',
+                        url: '/#networkDiagram',
+                        broadcastId: id,
+                        sentByName: 'Still Offline 2nd Reminder',
+                        timestamp: nowIso,
+                      },
+                      vapid
+                    )
+                  : { targeted: 0, pushDelivered: 0, pushFailed: 0, expiredIds: [] };
+              const record: StoredBroadcastNotification = {
+                id,
+                title: formatted.title,
+                body: formatted.body,
+                priority: 'urgent',
+                targetMode: 'all',
+                sentById: 'system-auto',
+                sentByName: 'Still Offline 2nd Reminder',
+                createdAt: nowIso,
+                delivery: {
+                  targeted: stats.targeted,
+                  pushDelivered: stats.pushDelivered,
+                  pushFailed: stats.pushFailed,
+                  prunedExpired: stats.expiredIds.length,
+                },
+              };
+              return { delivery, retry: false, sent: { record, expiredIds: stats.expiredIds } };
+            } catch (err) {
+              console.warn(
+                '[Auto Network Alert] Global still-offline delivery failed:',
+                err instanceof Error ? err.message : String(err)
+              );
+              return { delivery, retry: true };
+            }
           }
           try {
             return {
@@ -1367,6 +1622,25 @@ async function processPendingNetworkAlertDeliveries(): Promise<void> {
         }
       }
     }
+
+    if (firedGlobalStillOffline.length > 0) {
+      // Final safeguard: drop any user who came online while Web Push was in-flight before broadcasting to Web/Discord
+      const finalLiveMap = buildSessionOnlineLookup(db.mikrotikSessions || []);
+      const stillOfflineVerified = firedGlobalStillOffline.filter(
+        (ev) => !ev.pppoeUsername || isUsernameOnlineInMap(ev.pppoeUsername, finalLiveMap) !== true
+      );
+      const existingIds = new Set(recentNetworkEvents.map((e) => e.id));
+      const uniqueFollowups = stillOfflineVerified.filter((e) => !existingIds.has(e.id));
+      if (uniqueFollowups.length > 0) {
+        recentNetworkEvents = [...uniqueFollowups, ...recentNetworkEvents].slice(0, 100);
+        broadcastNetworkLiveUpdate('still-offline-followup');
+        void sendDiscordNetworkAlert(uniqueFollowups, 'still_offline');
+        if (isNeonPostgresConfigured()) {
+          void recordNeonNetworkEvents(uniqueFollowups);
+        }
+      }
+    }
+
     db.pendingNetworkAlertDeliveries = remaining;
     if (expiredIds.size > 0) {
       db.pushSubscriptions = (db.pushSubscriptions || []).filter((sub) => !expiredIds.has(sub.id));
@@ -1379,6 +1653,9 @@ async function processPendingNetworkAlertDeliveries(): Promise<void> {
     }
     if (newRecords.length > 0 || remaining.length !== pending.length) {
       await persistDatabase(db);
+      if (isNeonPostgresConfigured()) {
+        void saveNeonLiveKv('pending_network_alerts', remaining);
+      }
     }
   } finally {
     networkAlertDeliveryInFlight = false;
@@ -1387,24 +1664,25 @@ async function processPendingNetworkAlertDeliveries(): Promise<void> {
 
 async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEvent[]): Promise<void> {
   const autoCfg = getResolvedAutoPushConfig();
-  if (autoCfg.employeeRoutingEnabled) {
-    const recoveredUsers = new Set(
-      freshEvents
-        .filter((event) => event.type === 'connection_online')
-        .map((event) => String(event.pppoeUsername || '').trim().toLowerCase())
-        .filter(Boolean)
+  const recoveredUsers = new Set(
+    freshEvents
+      .filter((event) => event.type === 'connection_online')
+      .map((event) => String(event.pppoeUsername || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (recoveredUsers.size > 0 && (db.pendingNetworkAlertDeliveries || []).length > 0) {
+    const previousPendingCount = (db.pendingNetworkAlertDeliveries || []).length;
+    db.pendingNetworkAlertDeliveries = (db.pendingNetworkAlertDeliveries || []).filter(
+      (delivery) => !recoveredUsers.has(delivery.usernameKey)
     );
-    if (recoveredUsers.size > 0) {
-      const previousPendingCount = (db.pendingNetworkAlertDeliveries || []).length;
-      db.pendingNetworkAlertDeliveries = (db.pendingNetworkAlertDeliveries || []).filter(
-        (delivery) => !recoveredUsers.has(delivery.usernameKey)
-      );
-      if (db.pendingNetworkAlertDeliveries.length !== previousPendingCount) {
-        await persistDatabase(db);
+    if (db.pendingNetworkAlertDeliveries.length !== previousPendingCount) {
+      await persistDatabase(db);
+      if (isNeonPostgresConfigured()) {
+        void saveNeonLiveKv('pending_network_alerts', db.pendingNetworkAlertDeliveries);
       }
     }
-    await processPendingNetworkAlertDeliveries();
   }
+  await processPendingNetworkAlertDeliveries();
   if (!autoCfg.enabled) return;
 
   const eligible = freshEvents.filter((ev) => {
@@ -1419,8 +1697,11 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
   });
   if (eligible.length === 0) return;
   const formattedEligible = eligible.map((ev) =>
-    formatNetworkNotificationEvent(ev, autoCfg.messageTemplates)
+    formatNetworkNotificationEvent(ev, autoCfg.messageTemplates, Date.now(), autoCfg.timePeriods)
   );
+  if (isNeonPostgresConfigured()) {
+    void recordNeonNetworkEvents(formattedEligible);
+  }
   const routedEvents = autoCfg.employeeRoutingEnabled
     ? eligible.filter((event) =>
         event.type === 'connection_down' || event.type === 'connection_online'
@@ -1445,6 +1726,7 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
     body: string;
     priority: BroadcastPriority;
     severity: 'critical' | 'warning' | 'success';
+    kinds: NotificationAlertKind[];
   }> = [];
 
   if (legacyFormattedEligible.length >= 5) {
@@ -1459,12 +1741,16 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
       .map((e) => `${e.title}\n${e.body}`)
       .join('\n\n')
       .slice(0, 1800);
+    const batchKinds: NotificationAlertKind[] = [];
+    if (downCount > 0) batchKinds.push('offline');
+    if (onlineCount > 0) batchKinds.push('online');
     pushesToSend.push({
       id: `auto-batch-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
       title: `🚨 ${legacyFormattedEligible.length} Network Alerts (${parts.join(' · ')})`,
       body: `${sampleMessages}${legacyFormattedEligible.length > 4 ? `\n\n+${legacyFormattedEligible.length - 4} more alerts` : ''}`,
       priority: downCount > 0 ? 'urgent' : 'info',
       severity: downCount > 0 ? 'critical' : 'success',
+      kinds: batchKinds.length > 0 ? batchKinds : ['offline'],
     });
   } else {
     for (const ev of legacyFormattedEligible) {
@@ -1474,6 +1760,13 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
         body: ev.body,
         priority: ev.severity === 'critical' ? 'urgent' : ev.severity === 'warning' ? 'warning' : 'info',
         severity: ev.severity,
+        kinds: [
+          ev.type === 'connection_online'
+            ? 'online'
+            : ev.messageTemplate === 'connection_still_offline'
+              ? 'still_offline'
+              : 'offline',
+        ],
       });
     }
   }
@@ -1488,15 +1781,16 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
       tag: `broadcast-${item.id}`,
       severity: item.severity,
       priority: item.priority,
-      url: '/#mikrotik',
+      url: '/#networkDiagram',
       broadcastId: item.id,
       sentByName: 'Auto Network Alert',
       timestamp: nowIso,
     };
 
+    const eligibleSubs = filterEligiblePushSubscriptions(subs, item.kinds, autoCfg);
     const stats =
-      subs.length > 0
-        ? await broadcastWebPush(subs, payload, vapid)
+      eligibleSubs.length > 0
+        ? await broadcastWebPush(eligibleSubs, payload, vapid)
         : { targeted: 0, pushDelivered: 0, pushFailed: 0, expiredIds: [] };
     for (const eid of stats.expiredIds) expiredIds.add(eid);
 
@@ -1521,6 +1815,21 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
   let routingQueueChanged = false;
   const pendingNetworkAlerts = db.pendingNetworkAlertDeliveries || [];
   const knownPendingIds = new Set(pendingNetworkAlerts.map((item) => item.id));
+
+  // Schedule global 2nd "Still Offline" reminder for Web Popup + Push + Discord whenever configured
+  const followupSec = autoCfg.stillOfflineFollowupDelaySec || 0;
+  if (followupSec > 0) {
+    for (const ev of eligible) {
+      if (ev.type !== 'connection_down' || ev.id.startsWith('test-down-')) continue;
+      const planned = planGlobalStillOfflineFollowup(ev, followupSec);
+      if (planned && !knownPendingIds.has(planned.id)) {
+        pendingNetworkAlerts.push(planned);
+        knownPendingIds.add(planned.id);
+        routingQueueChanged = true;
+      }
+    }
+  }
+
   const routeNow = async (
     event: NetworkNotificationEvent,
     employeeId: string,
@@ -1583,31 +1892,25 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
       knownPendingIds.add(delivery.id);
       routingQueueChanged = true;
     }
-    if (routingQueueChanged) {
-      db.pendingNetworkAlertDeliveries = pendingNetworkAlerts;
-      await persistDatabase(db);
-      await processPendingNetworkAlertDeliveries();
+  }
+  if (routingQueueChanged) {
+    db.pendingNetworkAlertDeliveries = pendingNetworkAlerts;
+    await persistDatabase(db);
+    if (isNeonPostgresConfigured()) {
+      void saveNeonLiveKv('pending_network_alerts', pendingNetworkAlerts);
     }
+    await processPendingNetworkAlertDeliveries();
   }
 
-  // Relay Link-Down alerts to Discord Webhook if enabled
+  // Relay Offline & Back-Online alerts to Dedicated Discord Network Webhook (or fallback webhook)
   const downAlerts = eligible.filter((e) => e.type === 'connection_down');
   const formattedDownAlerts = formattedEligible.filter((e) => e.type === 'connection_down');
-  if (autoCfg.smsRelayDiscord && downAlerts.length > 0) {
-    const discordResolved = getResolvedDiscordWebhook(db.discordWebhook);
-    if (discordResolved.url) {
-      const lines = formattedDownAlerts
-        .slice(0, 12)
-        .map((e) => `• **${e.title}**\n${e.body}`);
-      await fetch(discordResolved.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          content: `🚨 **Link-Down Alert (${downAlerts.length})**\n${lines.join('\n')}`,
-        }),
-        signal: AbortSignal.timeout(6000),
-      }).catch(() => {});
-    }
+  const formattedOnlineAlerts = formattedEligible.filter((e) => e.type === 'connection_online');
+  if (formattedDownAlerts.length > 0) {
+    await sendDiscordNetworkAlert(formattedDownAlerts, 'offline');
+  }
+  if (formattedOnlineAlerts.length > 0) {
+    await sendDiscordNetworkAlert(formattedOnlineAlerts, 'online');
   }
 
   // Dispatch external HTTP SMS Gateway if configured & link-down events fired
@@ -1694,13 +1997,26 @@ function recordServerNetworkTransitions(params: {
       }
     }
   }
+  // Synchronously cancel any pending 2nd "Still Offline" reminder the instant a user comes back online
+  if ((db.pendingNetworkAlertDeliveries || []).length > 0) {
+    const pruned = pruneOnlinePendingDeliveries(
+      db.pendingNetworkAlertDeliveries || [],
+      nextSessions
+    );
+    if (pruned.length !== (db.pendingNetworkAlertDeliveries || []).length) {
+      db.pendingNetworkAlertDeliveries = pruned;
+      if (isNeonPostgresConfigured()) {
+        void saveNeonLiveKv('pending_network_alerts', pruned);
+      }
+    }
+  }
   const autoCfg = getResolvedAutoPushConfig();
   const detected = detectNetworkTransitionEvents({
-    prevOnus: [],
-    nextOnus: [],
     prevSessions,
     nextSessions,
     customers: db.customers,
+    tjBoxes: db.tjBoxes,
+    pons: db.pons,
     alreadyNotifiedOutageKeys: serverNotifiedOutageKeys,
     onlyPortalCustomers: true,
     prefs: {
@@ -1743,9 +2059,15 @@ export async function runScheduledNetworkSync(force = false): Promise<{
     initMikrotikRealtimeRuntime();
   }
 
+  // Always check due 2nd "Still Offline" reminders & routed deliveries even between router polls
+  await processPendingNetworkAlertDeliveries().catch(() => {});
+
   const now = Date.now();
   const mkCfg = getMikrotikConfigForRuntime();
   const effectiveCfg = resolveEffectiveMikrotikConfig(mkCfg);
+  if (effectiveCfg.paused || effectiveCfg.isDisconnected) {
+    return { mikrotikSynced: false, errors: [] };
+  }
   const mkApiUrl = effectiveCfg.apiUrl;
   const mkMode: MikrotikConnectionMode = effectiveCfg.mode;
   const mkSupportsPull = mkMode === 'rest' || mkMode === 'native' || mkMode === 'hybrid';
@@ -1815,6 +2137,9 @@ export async function runScheduledNetworkSync(force = false): Promise<{
       saveDatabase(db);
     }
     if (mikrotikSynced) {
+      if (isNeonPostgresConfigured()) {
+        void saveNeonLiveKv('mikrotik_sessions', db.mikrotikSessions || []);
+      }
       broadcastNetworkLiveUpdate('scheduled-poll');
     }
   } catch (err) {
@@ -1988,7 +2313,7 @@ export function createApiApp(): express.Express {
   app.use(express.json({ limit: '5mb' }));
 
   const loginFailureLimiter = createSlidingRateLimiter(8, 15 * 60 * 1000);
-  const publicEndpointLimiter = createSlidingRateLimiter(120, 60 * 1000);
+  const publicEndpointLimiter = createSlidingRateLimiter(300, 60 * 1000);
 
   // Global security headers across all responses
   app.use((req, res, next) => {
@@ -2418,7 +2743,6 @@ export function createApiApp(): express.Express {
       tjBoxes: canSeePon ? db.tjBoxes || [] : [],
       networkDiagram: canSeePon ? db.networkDiagram || { positions: {} } : undefined,
       mikrotikSessions: canSeeTelemetry && !IS_SERVERLESS ? db.mikrotikSessions || [] : [],
-      oltOnus: [],
       networkEvents: canSeeTelemetry ? recentNetworkEvents.slice(0, 50) : [],
       broadcasts: getVisibleBroadcastsForEmployee(emp),
       autoPushConfig: getResolvedAutoPushConfig(),
@@ -2669,7 +2993,7 @@ export function createApiApp(): express.Express {
           return;
         }
 
-        // Hydrate live customers, receipts, employees, PONs, Areas, TJ Splitters & ONUs from existing Google Sheet
+        // Hydrate live customers, receipts, employees, PONs, Areas & TJ Splitters from existing Google Sheet
         if (probe.database && Array.isArray(probe.database.customers)) {
           const remote = probe.database;
           const nextDb: PortalDatabase = {
@@ -2687,7 +3011,6 @@ export function createApiApp(): express.Express {
             pons: Array.isArray(remote.pons) ? remote.pons : db.pons || createDefaultPonGroups(),
             areas: Array.isArray(remote.areas) ? remote.areas : db.areas || [],
             tjBoxes: Array.isArray(remote.tjBoxes) ? remote.tjBoxes : db.tjBoxes || [],
-            oltOnus: Array.isArray(remote.oltOnus) ? remote.oltOnus : db.oltOnus || [],
             networkDiagram: remote.networkDiagram || db.networkDiagram,
             mikrotikConfig: IS_SERVERLESS ? undefined : db.mikrotikConfig,
             mikrotikSessions: IS_SERVERLESS ? [] : db.mikrotikSessions || [],
@@ -2842,6 +3165,8 @@ export function createApiApp(): express.Express {
       db.discordExpiredWebhook?.sentKeys
     );
 
+    const netDiscord = getResolvedDiscordNetworkConfig();
+
     res.json({
       configured: Boolean(resolved.url),
       maskedUrl: resolved.rawUrl ? maskDiscordWebhookUrl(resolved.rawUrl) : '',
@@ -2886,7 +3211,246 @@ export function createApiApp(): express.Express {
         alreadySentCount: expTargets.alreadySentCount,
         alreadySentCustIds: expTargets.alreadySentCustIds,
       },
+      networkChannel: {
+        configured: Boolean(netDiscord.resolved.url),
+        maskedUrl: netDiscord.resolved.rawUrl
+          ? maskDiscordWebhookUrl(netDiscord.resolved.rawUrl)
+          : '',
+        source: netDiscord.resolved.source,
+        enabled: netDiscord.enabled,
+        notifyOffline: netDiscord.notifyOffline,
+        notifyOnline: netDiscord.notifyOnline,
+        notifyStillOffline: netDiscord.notifyStillOffline,
+        lastSentAt: netDiscord.lastSentAt,
+        lastError: netDiscord.lastError,
+      },
+      neonStatus: getNeonStatusSnapshot(),
     });
+  });
+
+  // Dedicated Discord Live Network Alerts (Offline / Still-Offline 2nd Alert / Back-Online)
+  app.get('/api/discord/network-status', requireAuth, (_req, res) => {
+    const netDiscord = getResolvedDiscordNetworkConfig();
+    res.json({
+      configured: Boolean(netDiscord.resolved.url),
+      maskedUrl: netDiscord.resolved.rawUrl
+        ? maskDiscordWebhookUrl(netDiscord.resolved.rawUrl)
+        : '',
+      source: netDiscord.resolved.source,
+      enabled: netDiscord.enabled,
+      notifyOffline: netDiscord.notifyOffline,
+      notifyOnline: netDiscord.notifyOnline,
+      notifyStillOffline: netDiscord.notifyStillOffline,
+      lastSentAt: netDiscord.lastSentAt,
+      lastError: netDiscord.lastError,
+      neonStatus: getNeonStatusSnapshot(),
+    });
+  });
+
+  app.post('/api/discord/network-config', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      if (!emp.permissions.discord && !emp.permissions.notifications && emp.role !== 'Admin') {
+        res.status(403).json({ error: 'Discord Network Webhook পরিবর্তনের অনুমতি নেই।' });
+        return;
+      }
+      const rawUrl = String(req.body?.webhookUrl ?? '').trim();
+      const prev = db.discordNetworkWebhook;
+      let finalUrl = prev?.webhookUrl || '';
+      if (rawUrl) {
+        const validated = validateDiscordWebhookUrl(rawUrl);
+        if (!validated) {
+          res.status(400).json({
+            error: 'সঠিক Discord Webhook URL দিন (https://discord.com/api/webhooks/...).',
+          });
+          return;
+        }
+        finalUrl = validated.toString();
+      }
+      const envUrl = (process.env.DISCORD_NETWORK_WEBHOOK_URL || '').trim();
+      if (!finalUrl && !envUrl && !getResolvedDiscordWebhook(db.discordWebhook).url) {
+        res.status(400).json({
+          error: 'Discord Live Network Webhook URL পেস্ট করুন অথবা .env-এ DISCORD_NETWORK_WEBHOOK_URL সেট করুন।',
+        });
+        return;
+      }
+
+      db.discordNetworkWebhook = {
+        webhookUrl: finalUrl,
+        enabled: req.body?.enabled === undefined ? true : Boolean(req.body.enabled),
+        notifyOffline:
+          req.body?.notifyOffline === undefined
+            ? prev?.notifyOffline ?? true
+            : Boolean(req.body.notifyOffline),
+        notifyOnline:
+          req.body?.notifyOnline === undefined
+            ? prev?.notifyOnline ?? true
+            : Boolean(req.body.notifyOnline),
+        notifyStillOffline:
+          req.body?.notifyStillOffline === undefined
+            ? prev?.notifyStillOffline ?? true
+            : Boolean(req.body.notifyStillOffline),
+        lastSentAt: prev?.lastSentAt,
+        lastError: undefined,
+      };
+      await persistDatabase(db);
+      await persistNeonKvSafe('discord_network_webhook', db.discordNetworkWebhook);
+      const netDiscord = getResolvedDiscordNetworkConfig();
+      res.json({
+        ok: true,
+        message: 'Discord লাইভ নেটওয়ার্ক Webhook সংরক্ষণ করা হয়েছে।',
+        networkChannel: {
+          configured: Boolean(netDiscord.resolved.url),
+          maskedUrl: netDiscord.resolved.rawUrl
+            ? maskDiscordWebhookUrl(netDiscord.resolved.rawUrl)
+            : '',
+          source: netDiscord.resolved.source,
+          enabled: netDiscord.enabled,
+          notifyOffline: netDiscord.notifyOffline,
+          notifyOnline: netDiscord.notifyOnline,
+          notifyStillOffline: netDiscord.notifyStillOffline,
+          lastSentAt: netDiscord.lastSentAt,
+          lastError: netDiscord.lastError,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/discord/network-config', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      if (!emp.permissions.discord && !emp.permissions.notifications && emp.role !== 'Admin') {
+        res.status(403).json({ error: 'Discord Network Webhook মুছার অনুমতি নেই।' });
+        return;
+      }
+      db.discordNetworkWebhook = undefined;
+      await persistDatabase(db);
+      await persistNeonKvSafe('discord_network_webhook', null);
+      const netDiscord = getResolvedDiscordNetworkConfig();
+      res.json({
+        ok: true,
+        message: 'Discord লাইভ নেটওয়ার্ক Webhook ডিসকানেক্ট করা হয়েছে।',
+        networkChannel: {
+          configured: Boolean(netDiscord.resolved.url),
+          maskedUrl: netDiscord.resolved.rawUrl
+            ? maskDiscordWebhookUrl(netDiscord.resolved.rawUrl)
+            : '',
+          source: netDiscord.resolved.source,
+          enabled: netDiscord.enabled,
+          notifyOffline: netDiscord.notifyOffline,
+          notifyOnline: netDiscord.notifyOnline,
+          notifyStillOffline: netDiscord.notifyStillOffline,
+          lastSentAt: netDiscord.lastSentAt,
+          lastError: netDiscord.lastError,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/discord/network-test', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      if (!emp.permissions.discord && !emp.permissions.notifications && emp.role !== 'Admin') {
+        res.status(403).json({ error: 'টেস্ট এলার্ট পাঠানোর অনুমতি নেই।' });
+        return;
+      }
+      const netDiscord = getResolvedDiscordNetworkConfig();
+      if (!netDiscord.resolved.url) {
+        res.status(400).json({
+          error: 'আগে Discord Live Network Webhook URL সেভ করুন।',
+        });
+        return;
+      }
+      const autoCfg = getResolvedAutoPushConfig();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const startedIso = new Date(nowMs - 15 * 60 * 1000).toISOString();
+      const kind =
+        req.body?.kind === 'online'
+          ? 'online'
+          : req.body?.kind === 'still_offline'
+            ? 'still_offline'
+            : 'offline';
+      const sampleCustomer = db.customers[0];
+      const sampleFiber = resolveCustomerFiberCoreDetails(sampleCustomer, db.tjBoxes, db.pons);
+      const sample = formatNetworkNotificationEvent(
+        {
+          id: `discord-test-${nowMs}`,
+          type: kind === 'online' ? 'connection_online' : 'connection_down',
+          ...(kind === 'still_offline'
+            ? { messageTemplate: 'connection_still_offline' as const }
+            : {}),
+          severity: kind === 'online' ? 'success' : kind === 'still_offline' ? 'warning' : 'critical',
+          title: '',
+          body: '',
+          customerName: sampleCustomer?.name || 'Test Customer',
+          area: sampleCustomer?.area || 'Rupsha',
+          pppoeUsername: sampleCustomer?.pppoeUsername || 'test_user@sp',
+          ponPort: sampleFiber.ponPort || 'PON-1',
+          tjLabel: sampleFiber.tjLabel || sampleCustomer?.tjNumber || 'TJ-01',
+          tjCoreColor: sampleFiber.tjCoreColor || 'C1 · Blue',
+          fiberCoreColor: sampleFiber.fiberCoreColor || 'C3 · Green',
+          splitterPort: sampleFiber.splitterPort || 2,
+          outageStartedAt: startedIso,
+          downTime: '15m',
+          statusLabel:
+            kind === 'online'
+              ? 'PPPoE Online'
+              : kind === 'still_offline'
+                ? 'Still Offline (15m)'
+                : 'PPPoE Offline',
+          timestamp: nowIso,
+        },
+        autoCfg.messageTemplates,
+        nowMs,
+        autoCfg.timePeriods
+      );
+      const sent = await sendDiscordNetworkAlert([sample], kind);
+      if (!sent) {
+        res.status(502).json({
+          error:
+            db.discordNetworkWebhook?.lastError ||
+            'Discord Webhook-এ টেস্ট মেসেজ পাঠানো যায়নি। URL ও Enabled স্টেটাস চেক করুন।',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        message: `Discord-এ লাইভ টেস্ট (${kind === 'online' ? 'Back Online' : kind === 'still_offline' ? 'Still Offline 2nd Reminder' : 'User Offline'}) সফলভাবে পাঠানো হয়েছে!`,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Neon PostgreSQL Live Telemetry & Webhook Store status & test
+  app.get('/api/neon/status', requireAuth, (_req, res) => {
+    res.json(getNeonStatusSnapshot());
+  });
+
+  app.post('/api/neon/test', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      if (req.employee!.role !== 'Admin' && !req.employee!.permissions.mikrotik) {
+        res.status(403).json({ error: 'Only Admin or MikroTik operators can test Neon PostgreSQL.' });
+        return;
+      }
+      const result = await testNeonConnection();
+      if (result.ok) {
+        await saveNeonLiveKv('mikrotik_sessions', db.mikrotikSessions || []);
+        await saveNeonLiveKv('auto_push_config', getResolvedAutoPushConfig());
+        await saveNeonLiveKv('push_subscriptions', db.pushSubscriptions || []);
+        if (db.discordNetworkWebhook) {
+          await saveNeonLiveKv('discord_network_webhook', db.discordNetworkWebhook);
+        }
+      }
+      res.status(result.ok ? 200 : 502).json(result);
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Save or update Discord Webhook URL and daily schedule (defaults to 10:00 AM Bangladesh Time)
@@ -3305,13 +3869,6 @@ export function createApiApp(): express.Express {
         rawPonId && (db.pons || []).some((p) => p.id === rawPonId) ? rawPonId : undefined;
       const area = String(req.body?.area ?? '').trim().slice(0, 80);
       const tjNumber = String(req.body?.tjNumber ?? '').trim().slice(0, 40);
-      const rawOltToTj = req.body?.oltToTjMeters;
-      const parsedOltToTj =
-        rawOltToTj !== undefined && rawOltToTj !== null && rawOltToTj !== ''
-          ? Number(rawOltToTj)
-          : Number.NaN;
-      const oltToTjMeters =
-        Number.isFinite(parsedOltToTj) && parsedOltToTj >= 0 ? Math.round(parsedOltToTj) : undefined;
       const rawTjDist = req.body?.tjDistanceMeters;
       const parsedTjDist =
         rawTjDist !== undefined && rawTjDist !== null && rawTjDist !== ''
@@ -3322,6 +3879,10 @@ export function createApiApp(): express.Express {
       const pppoeUsername = String(req.body?.pppoeUsername ?? '').trim().slice(0, 80);
       const rawOnuMac = String(req.body?.onuMac ?? '').trim().slice(0, 40);
       const onuMac = rawOnuMac ? normalizeMacAddress(rawOnuMac) : '';
+      const routerWebIp = sanitizeRouterWebIp(req.body?.routerWebIp);
+      const routerWebPort = sanitizeRouterWebPort(req.body?.routerWebPort);
+      const routerWebProtocol = sanitizeRouterWebProtocol(req.body?.routerWebProtocol);
+      const routerWebPassword = sanitizeRouterWebPassword(req.body?.routerWebPassword);
       const rawManualPower = req.body?.manualPowerDbm;
       const parsedManualPower =
         rawManualPower !== undefined && rawManualPower !== null && rawManualPower !== ''
@@ -3376,7 +3937,6 @@ export function createApiApp(): express.Express {
         ...(validPonId ? { ponId: validPonId } : {}),
         area,
         ...(tjNumber ? { tjNumber } : {}),
-        ...(oltToTjMeters !== undefined ? { oltToTjMeters } : {}),
         ...(tjDistanceMeters !== undefined ? { tjDistanceMeters } : {}),
         ...(manualPowerDbm !== undefined ? { manualPowerDbm } : {}),
         ...(fiberCoreColor ? { fiberCoreColor } : {}),
@@ -3385,6 +3945,10 @@ export function createApiApp(): express.Express {
         ...(linkDownMuted ? { linkDownMuted: true } : {}),
         ...(pppoeUsername ? { pppoeUsername } : {}),
         ...(onuMac ? { onuMac } : {}),
+        ...(routerWebIp ? { routerWebIp } : {}),
+        ...(routerWebPort !== undefined ? { routerWebPort } : {}),
+        ...(routerWebProtocol ? { routerWebProtocol } : {}),
+        ...(routerWebPassword ? { routerWebPassword } : {}),
         ...(lastPaymentDate ? { lastPaymentDate } : {}),
         ...(newConnectionUntil ? { newConnectionUntil } : {}),
         updatedAt: new Date().toISOString(),
@@ -3425,16 +3989,6 @@ export function createApiApp(): express.Express {
       const area = String(req.body?.area ?? target.area ?? '').trim().slice(0, 80);
       const hasTjField = req.body?.tjNumber !== undefined;
       const tjNumber = hasTjField ? String(req.body.tjNumber ?? '').trim().slice(0, 40) : target.tjNumber || '';
-      const hasOltToTjField = req.body?.oltToTjMeters !== undefined;
-      const parsedOltToTj =
-        hasOltToTjField && req.body.oltToTjMeters !== null && req.body.oltToTjMeters !== ''
-          ? Number(req.body.oltToTjMeters)
-          : Number.NaN;
-      const oltToTjMeters = hasOltToTjField
-        ? Number.isFinite(parsedOltToTj) && parsedOltToTj >= 0
-          ? Math.round(parsedOltToTj)
-          : undefined
-        : target.oltToTjMeters;
       const hasTjDistField = req.body?.tjDistanceMeters !== undefined;
       const parsedTjDist =
         hasTjDistField && req.body.tjDistanceMeters !== null && req.body.tjDistanceMeters !== ''
@@ -3454,6 +4008,22 @@ export function createApiApp(): express.Express {
         ? String(req.body.onuMac ?? '').trim().slice(0, 40)
         : target.onuMac || '';
       const onuMac = rawOnuMac ? normalizeMacAddress(rawOnuMac) : '';
+      const hasRouterWebIpField = req.body?.routerWebIp !== undefined;
+      const routerWebIp = hasRouterWebIpField
+        ? sanitizeRouterWebIp(req.body.routerWebIp)
+        : target.routerWebIp;
+      const hasRouterWebPortField = req.body?.routerWebPort !== undefined;
+      const routerWebPort = hasRouterWebPortField
+        ? sanitizeRouterWebPort(req.body.routerWebPort)
+        : target.routerWebPort;
+      const hasRouterWebProtocolField = req.body?.routerWebProtocol !== undefined;
+      const routerWebProtocol = hasRouterWebProtocolField
+        ? sanitizeRouterWebProtocol(req.body.routerWebProtocol)
+        : target.routerWebProtocol;
+      const hasRouterWebPasswordField = req.body?.routerWebPassword !== undefined;
+      const routerWebPassword = hasRouterWebPasswordField
+        ? sanitizeRouterWebPassword(req.body.routerWebPassword)
+        : target.routerWebPassword;
       const hasManualPowerField = req.body?.manualPowerDbm !== undefined;
       const parsedManualPower =
         hasManualPowerField &&
@@ -3528,11 +4098,6 @@ export function createApiApp(): express.Express {
       ) {
         delete db.networkDiagram.positions[`cust::${target.id}`];
       }
-      if (oltToTjMeters !== undefined) {
-        target.oltToTjMeters = oltToTjMeters;
-      } else if (hasOltToTjField) {
-        delete target.oltToTjMeters;
-      }
       if (tjDistanceMeters !== undefined) {
         target.tjDistanceMeters = tjDistanceMeters;
       } else if (hasTjDistField) {
@@ -3547,6 +4112,26 @@ export function createApiApp(): express.Express {
         target.onuMac = onuMac;
       } else if (hasOnuMacField) {
         delete target.onuMac;
+      }
+      if (routerWebIp) {
+        target.routerWebIp = routerWebIp;
+      } else if (hasRouterWebIpField) {
+        delete target.routerWebIp;
+      }
+      if (routerWebPort !== undefined) {
+        target.routerWebPort = routerWebPort;
+      } else if (hasRouterWebPortField) {
+        delete target.routerWebPort;
+      }
+      if (routerWebProtocol) {
+        target.routerWebProtocol = routerWebProtocol;
+      } else if (hasRouterWebProtocolField) {
+        delete target.routerWebProtocol;
+      }
+      if (routerWebPassword) {
+        target.routerWebPassword = routerWebPassword;
+      } else if (hasRouterWebPasswordField) {
+        delete target.routerWebPassword;
       }
       if (manualPowerDbm !== undefined) {
         target.manualPowerDbm = manualPowerDbm;
@@ -3979,13 +4564,6 @@ export function createApiApp(): express.Express {
       const area = String(req.body?.area ?? '').trim().slice(0, 80);
       const rawParentTjId = String(req.body?.parentTjId ?? '').trim();
       const splitterRatio = String(req.body?.splitterRatio ?? '').trim().slice(0, 16);
-      const rawOltDist = req.body?.oltToTjMeters;
-      const parsedOltDist =
-        rawOltDist !== undefined && rawOltDist !== null && rawOltDist !== ''
-          ? Number(rawOltDist)
-          : Number.NaN;
-      const oltToTjMeters =
-        Number.isFinite(parsedOltDist) && parsedOltDist >= 0 ? Math.round(parsedOltDist) : undefined;
       const rawMeasPower = req.body?.measuredPowerDbm;
       const parsedMeasPower =
         rawMeasPower !== undefined && rawMeasPower !== null && rawMeasPower !== ''
@@ -4035,7 +4613,6 @@ export function createApiApp(): express.Express {
         ...(validParentTj ? { parentTjId: validParentTj.id } : {}),
         ...(parentSplitterPort !== undefined ? { parentSplitterPort } : {}),
         ...(splitterRatio ? { splitterRatio } : {}),
-        ...(oltToTjMeters !== undefined ? { oltToTjMeters } : {}),
         ...(measuredPowerDbm !== undefined ? { measuredPowerDbm } : {}),
         ...(coreColor ? { coreColor } : {}),
         createdAt: new Date().toISOString(),
@@ -4078,16 +4655,6 @@ export function createApiApp(): express.Express {
       const splitterRatio = hasSplitterRatio
         ? String(req.body.splitterRatio ?? '').trim().slice(0, 16)
         : target.splitterRatio || '';
-      const hasOltDist = req.body?.oltToTjMeters !== undefined;
-      const parsedOltDist =
-        hasOltDist && req.body.oltToTjMeters !== null && req.body.oltToTjMeters !== ''
-          ? Number(req.body.oltToTjMeters)
-          : Number.NaN;
-      const oltToTjMeters = hasOltDist
-        ? Number.isFinite(parsedOltDist) && parsedOltDist >= 0
-          ? Math.round(parsedOltDist)
-          : undefined
-        : target.oltToTjMeters;
       const hasMeasPower = req.body?.measuredPowerDbm !== undefined;
       const parsedMeasPower =
         hasMeasPower && req.body.measuredPowerDbm !== null && req.body.measuredPowerDbm !== ''
@@ -4171,8 +4738,6 @@ export function createApiApp(): express.Express {
       else if (hasParentPort) delete target.parentSplitterPort;
       if (splitterRatio) target.splitterRatio = splitterRatio;
       else delete target.splitterRatio;
-      if (oltToTjMeters !== undefined) target.oltToTjMeters = oltToTjMeters;
-      else delete target.oltToTjMeters;
       if (measuredPowerDbm !== undefined) target.measuredPowerDbm = measuredPowerDbm;
       else delete target.measuredPowerDbm;
       if (coreColor) target.coreColor = coreColor;
@@ -4186,8 +4751,6 @@ export function createApiApp(): express.Express {
           c.ponId = ponId;
           c.tjNumber = formattedName;
           if (area) c.area = area;
-          if (oltToTjMeters !== undefined) c.oltToTjMeters = oltToTjMeters;
-          else if (hasOltDist) delete c.oltToTjMeters;
           customersUpdated = true;
         }
       }
@@ -4263,15 +4826,6 @@ export function createApiApp(): express.Express {
       const areaName = hasArea ? String(req.body.area ?? '').trim().slice(0, 80) : undefined;
       const hasTj = req.body?.tjNumber !== undefined;
       const tjNumber = hasTj ? String(req.body.tjNumber ?? '').trim().slice(0, 40) : undefined;
-      const hasOltToTj = req.body?.oltToTjMeters !== undefined;
-      const parsedOltToTj =
-        hasOltToTj && req.body.oltToTjMeters !== null && req.body.oltToTjMeters !== ''
-          ? Number(req.body.oltToTjMeters)
-          : Number.NaN;
-      const oltToTjMeters =
-        hasOltToTj && Number.isFinite(parsedOltToTj) && parsedOltToTj >= 0
-          ? Math.round(parsedOltToTj)
-          : undefined;
       const hasTjDist = req.body?.tjDistanceMeters !== undefined;
       const parsedTjDist =
         hasTjDist && req.body.tjDistanceMeters !== null && req.body.tjDistanceMeters !== ''
@@ -4348,7 +4902,6 @@ export function createApiApp(): express.Express {
           c.area = '';
           delete c.tjNumber;
           delete c.splitterPort;
-          delete c.oltToTjMeters;
           delete c.tjDistanceMeters;
           if (hasManualPower && manualPowerDbm === undefined) {
             delete c.manualPowerDbm;
@@ -4366,13 +4919,6 @@ export function createApiApp(): express.Express {
               c.tjNumber = tjNumber;
             } else {
               delete c.tjNumber;
-            }
-          }
-          if (hasOltToTj) {
-            if (oltToTjMeters !== undefined) {
-              c.oltToTjMeters = oltToTjMeters;
-            } else {
-              delete c.oltToTjMeters;
             }
           }
           if (hasTjDist) {
@@ -4427,7 +4973,7 @@ export function createApiApp(): express.Express {
     }
   );
 
-  // Manual Fiber Diagram Layout, OLT Root Label & Manual Power Persistence
+  // Manual Fiber Diagram Layout, Main Hub Label & Manual Power Persistence
   app.get(
     '/api/diagram/config',
     requireAuth,
@@ -4449,23 +4995,23 @@ export function createApiApp(): express.Express {
         unknown
       >;
       const next: NetworkDiagramConfig = {
-        ...(cur.oltLabel ? { oltLabel: cur.oltLabel } : {}),
-        ...(cur.oltPowerDbm !== undefined ? { oltPowerDbm: cur.oltPowerDbm } : {}),
+        ...(cur.rootLabel ? { rootLabel: cur.rootLabel } : {}),
+        ...(cur.rootPowerDbm !== undefined ? { rootPowerDbm: cur.rootPowerDbm } : {}),
         positions: { ...(cur.positions || {}) },
       };
 
-      if (body.oltLabel !== undefined) {
-        const cleanedLabel = String(body.oltLabel ?? '').trim().slice(0, 60);
-        if (cleanedLabel) next.oltLabel = cleanedLabel;
-        else delete next.oltLabel;
+      if (body.rootLabel !== undefined) {
+        const cleanedLabel = String(body.rootLabel ?? '').trim().slice(0, 60);
+        if (cleanedLabel) next.rootLabel = cleanedLabel;
+        else delete next.rootLabel;
       }
-      if (body.oltPowerDbm !== undefined) {
+      if (body.rootPowerDbm !== undefined) {
         const p =
-          body.oltPowerDbm === null || body.oltPowerDbm === '' ? Number.NaN : Number(body.oltPowerDbm);
+          body.rootPowerDbm === null || body.rootPowerDbm === '' ? Number.NaN : Number(body.rootPowerDbm);
         if (Number.isFinite(p) && p >= -60 && p <= 15) {
-          next.oltPowerDbm = Number(p.toFixed(2));
+          next.rootPowerDbm = Number(p.toFixed(2));
         } else {
-          delete next.oltPowerDbm;
+          delete next.rootPowerDbm;
         }
       }
       if (body.positions !== undefined && body.positions && typeof body.positions === 'object') {
@@ -4800,8 +5346,8 @@ export function createApiApp(): express.Express {
       });
       return check.ok ? { ok: true } : { ok: false, error: check.error };
     }
-    const cleanHost = sanitizeOltHostInput(trimmed);
-    const hostCheck = await validateOltHostTarget(cleanHost, {
+    const cleanHost = sanitizeHostInput(trimmed);
+    const hostCheck = await validateHostTarget(cleanHost, {
       allowPrivateLan: ALLOW_PRIVATE_LAN,
     });
     return hostCheck.ok ? { ok: true } : { ok: false, error: hostCheck.error };
@@ -4820,10 +5366,11 @@ export function createApiApp(): express.Express {
     requireAuth,
     requirePermission('mikrotik'),
     async (req, res) => {
-      if (IS_SERVERLESS) {
+      const storageMode = String(req.body?.storageMode || 'local').trim();
+      if (IS_SERVERLESS && storageMode !== 'device' && !isNeonPostgresConfigured()) {
         res.status(409).json({
           error:
-            'MikroTik API configuration is local-only and is not saved to Google Sheets. Configure it on your local host, or use Vercel Environment Variables for a separate cloud connection.',
+            'Vercel Serverless-এ MikroTik কানেক্ট করতে Device-Local Secret Vault চালু রাখুন অথবা Vercel Environment Variables / NEON_DATABASE_URL সেট করুন।',
         });
         return;
       }
@@ -4910,12 +5457,20 @@ export function createApiApp(): express.Express {
         routerInfo: prev?.routerInfo,
         lastError: undefined,
         isDemoPreview: prev?.isDemoPreview,
+        isDisconnected: false,
+        paused: false,
       };
       initMikrotikRealtimeRuntime();
-      const persistRes = await persistDatabase(db, { awaitSheets: true });
-      const message = persistRes.ok
-        ? 'MikroTik API কনফিগারেশন এই local host-এ সেভ হয়েছে; এটি Google Sheets-এ শেয়ার করা হয় না।'
-        : `MikroTik কনফিগারেশন local host-এ সেভ হয়েছে, তবে portal data sync ব্যর্থ: ${persistRes.error || 'Sync failed'}`;
+      const persistRes =
+        storageMode === 'device' && IS_SERVERLESS
+          ? { ok: true }
+          : await persistDatabase(db, { awaitSheets: true });
+      const message =
+        storageMode === 'device'
+          ? 'MikroTik API এই ডিভাইসের এনক্রিপ্টেড App Vault-এ নিরাপদে কানেক্ট হয়েছে (অ্যাপ আনইনস্টল করলে স্বয়ংক্রিয়ভাবে মুছে যাবে)।'
+          : persistRes.ok
+            ? 'MikroTik API কনফিগারেশন নিরাপদে সেভ ও কানেক্ট হয়েছে।'
+            : `MikroTik কনফিগারেশন local host-এ সেভ হয়েছে, তবে portal data sync ব্যর্থ: ${persistRes.error || 'Sync failed'}`;
 
       res.json({
         ok: true,
@@ -4925,11 +5480,44 @@ export function createApiApp(): express.Express {
     }
   );
 
+  // Turn Off (Disconnect/Pause) or Turn On (Resume) MikroTik monitoring without deleting credentials
+  app.post(
+    '/api/mikrotik/power',
+    requireAuth,
+    requirePermission('mikrotik'),
+    async (req, res) => {
+      const enable = Boolean(req.body?.enabled);
+      const effective = resolveEffectiveMikrotikConfig(getMikrotikConfigForRuntime());
+      if (!effective.apiUrl && !effective.ingestSecret && !db.mikrotikConfig) {
+        res.status(400).json({ error: 'কোনো MikroTik API কনফিগারেশন পাওয়া যায়নি।' });
+        return;
+      }
+      db.mikrotikConfig = {
+        ...effective,
+        paused: !enable,
+        isDisconnected: false,
+        lastError: undefined,
+      };
+      initMikrotikRealtimeRuntime();
+      if (!IS_SERVERLESS) {
+        await persistDatabase(db, { awaitSheets: false });
+      }
+      broadcastNetworkLiveUpdate(enable ? 'mikrotik-resumed' : 'mikrotik-paused');
+      res.json({
+        ok: true,
+        message: enable
+          ? 'MikroTik লাইভ কানেকশন পুনরায় চালু (Turn On) করা হয়েছে।'
+          : 'MikroTik লাইভ কানেকশন সাময়িকভাবে বন্ধ (Disconnect / Turn Off) করা হয়েছে। ক্রেডেনশিয়াল নিরাপদে সংরক্ষিত আছে।',
+        snapshot: getCurrentMikrotikSnapshot(),
+      });
+    }
+  );
+
   app.delete('/api/mikrotik/config', requireAuth, requirePermission('mikrotik'), async (_req, res) => {
-    if (IS_SERVERLESS && hasAnyMikrotikEnvConfig()) {
+    if (IS_SERVERLESS && hasAnyMikrotikEnvConfig() && !db.mikrotikConfig?.apiUrl) {
       res.status(409).json({
         error:
-          'Vercel Environment Variables অ্যাপ থেকে মুছতে পারে না। Vercel Project Settings থেকে সব MIKROTIK_* variables মুছে redeploy করুন; shared Google Sheets config আর ব্যবহার করা হবে না।',
+          'Vercel Environment Variables অ্যাপ থেকে মুছতে পারে না। Vercel Project Settings থেকে সব MIKROTIK_* variables মুছে redeploy করুন।',
       });
       return;
     }
@@ -4937,24 +5525,33 @@ export function createApiApp(): express.Express {
     db.mikrotikConfig = {
       apiUrl: '',
       username: '',
+      password: '',
+      ingestSecret: '',
       routerName: 'SpeedNet Core MikroTik',
       mode: 'rest',
       autoSyncEnabled: false,
       isDisconnected: true,
+      paused: false,
     };
     db.mikrotikSessions = [];
     recentMikrotikLogs = [];
     initMikrotikRealtimeRuntime();
-    const persistRes = await persistDatabase(db, { awaitSheets: true });
+    if (isNeonPostgresConfigured()) {
+      void saveNeonLiveKv('mikrotik_sessions', []);
+    }
+    const persistRes = IS_SERVERLESS
+      ? { ok: true }
+      : await persistDatabase(db, { awaitSheets: true });
     if (!persistRes.ok) {
       res.status(503).json({
-        error: `MikroTik Disconnect locally হয়েছে, তবে portal data sync ব্যর্থ: ${persistRes.error || 'Sync failed'}`,
+        error: `MikroTik Delete locally হয়েছে, তবে portal data sync ব্যর্থ: ${persistRes.error || 'Sync failed'}`,
       });
       return;
     }
+    broadcastNetworkLiveUpdate('mikrotik-deleted');
     res.json({
       ok: true,
-      message: 'MikroTik রাউটার Disconnect ও local configuration reset করা হয়েছে।',
+      message: 'MikroTik API ক্রেডেনশিয়াল ও লাইভ সেশন সম্পূর্ণভাবে ডিলিট করা হয়েছে।',
       snapshot: getCurrentMikrotikSnapshot(),
     });
   });
@@ -5259,6 +5856,14 @@ export function createApiApp(): express.Express {
           ''
       ).trim();
       const effectiveConfig = resolveEffectiveMikrotikConfig(getMikrotikConfigForRuntime());
+      if (effectiveConfig.paused || effectiveConfig.isDisconnected) {
+        res.json({
+          ok: true,
+          ignored: true,
+          message: 'MikroTik monitoring is currently disconnected (turned off).',
+        });
+        return;
+      }
       const expectedSecret = effectiveConfig.ingestSecret || '';
       const tokenOk = Boolean(
         providedToken && expectedSecret && verifyConstantTimeSecret(providedToken, expectedSecret)
@@ -5344,7 +5949,7 @@ export function createApiApp(): express.Express {
         const isDown =
           rawEvent === 'netwatch-down' ||
           String(body.status ?? req.query?.status ?? '').toLowerCase() === 'down';
-        const label = target || 'POP / OLT Node';
+        const label = target || 'POP / Router Node';
         const logMsg = customMessage || `Netwatch ${label} is ${isDown ? 'DOWN (Host Unreachable)' : 'UP (Recovered)'}`;
         pushMikrotikLog({
           timestamp: nowIso,
@@ -5358,7 +5963,7 @@ export function createApiApp(): express.Express {
             id: `netwatch-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${isDown ? 'down' : 'up'}-${Math.floor(Date.now() / 5000)}`,
             type: isDown ? 'connection_down' : 'connection_online',
             severity: isDown ? 'critical' : 'success',
-            title: isDown ? `⚠️ POP/OLT Down: ${label}` : `✅ POP/OLT Online: ${label}`,
+            title: isDown ? `⚠️ POP/Router Down: ${label}` : `✅ POP/Router Online: ${label}`,
             body: logMsg,
             customerName: label,
             pppoeUsername: target || undefined,
@@ -5473,6 +6078,7 @@ export function createApiApp(): express.Express {
       } else {
         saveDatabase(db);
       }
+      await persistNeonKvSafe('mikrotik_sessions', db.mikrotikSessions || []);
       broadcastNetworkLiveUpdate('webhook-pppoe');
 
       res.json({
@@ -5499,6 +6105,14 @@ export function createApiApp(): express.Express {
         req.get('x-ingest-secret') ?? req.body?.secret ?? ''
       ).trim();
       const effectiveConfig = resolveEffectiveMikrotikConfig(getMikrotikConfigForRuntime());
+      if (effectiveConfig.paused || effectiveConfig.isDisconnected) {
+        res.json({
+          ok: true,
+          ignored: true,
+          message: 'MikroTik monitoring is currently disconnected (turned off).',
+        });
+        return;
+      }
       const expectedSecret = effectiveConfig.ingestSecret || '';
       const secretOk = Boolean(
         providedSecret && expectedSecret && verifyConstantTimeSecret(providedSecret, expectedSecret)
@@ -5579,7 +6193,6 @@ export function createApiApp(): express.Express {
             : 'কোনো Enabled MikroTik কানেকশন পাওয়া যায়নি।',
       customers: db.customers,
       mikrotikSessions: db.mikrotikSessions || [],
-      oltOnus: [],
       networkEvents: recentNetworkEvents.slice(0, 50),
       networkSummary: getCurrentNetworkSummary(),
     });
@@ -5620,7 +6233,6 @@ export function createApiApp(): express.Express {
       ok: true,
       message: `${sessions.length}টি MikroTik PPPoE সেশনের স্যাম্পল প্রিভিউ লোড হয়েছে।`,
       mikrotikSessions: db.mikrotikSessions,
-      oltOnus: [],
       networkSummary: getCurrentNetworkSummary(),
     });
   });
@@ -5642,6 +6254,7 @@ export function createApiApp(): express.Express {
       employeeRole: sub.employeeRole,
       deviceLabel: sub.deviceLabel,
       endpointHost,
+      enabled: sub.enabled !== false,
       createdAt: sub.createdAt,
       lastUsedAt: sub.lastUsedAt,
     };
@@ -5652,14 +6265,21 @@ export function createApiApp(): express.Express {
     if (emp.role === 'Admin') {
       return all.slice(0, 50);
     }
+    const autoCfg = getResolvedAutoPushConfig();
     return all
-      .filter((b) =>
-        isSubscriptionTargetedByBroadcast(
-          { employeeId: emp.id, employeeRole: emp.role },
-          b.targetMode,
-          b.targetValue
-        )
-      )
+      .filter((b) => {
+        if (
+          !isSubscriptionTargetedByBroadcast(
+            { employeeId: emp.id, employeeRole: emp.role },
+            b.targetMode,
+            b.targetValue
+          )
+        ) {
+          return false;
+        }
+        const kind = resolveBroadcastNotificationKind(b);
+        return isNotificationKindAllowedForEmployee(emp, kind, autoCfg);
+      })
       .slice(0, 50);
   }
 
@@ -5771,6 +6391,7 @@ export function createApiApp(): express.Express {
           ? rawFollowupDelay
           : cur.stillOfflineFollowupDelaySec || 0;
       if (
+        employeeRoutingEnabled &&
         stillOfflineFollowupDelaySec > 0 &&
         employeeAlertRoutes.some((route) => route.delaySec >= stillOfflineFollowupDelaySec)
       ) {
@@ -5790,6 +6411,10 @@ export function createApiApp(): express.Express {
           typeof body.notifyConnectionOnline === 'boolean'
             ? body.notifyConnectionOnline
             : cur.notifyConnectionOnline,
+        notifyAdminNotice:
+          typeof body.notifyAdminNotice === 'boolean'
+            ? body.notifyAdminNotice
+            : cur.notifyAdminNotice ?? true,
         notifyHighDb:
           typeof body.notifyHighDb === 'boolean' ? body.notifyHighDb : cur.notifyHighDb,
         includeWeakDb:
@@ -5814,24 +6439,43 @@ export function createApiApp(): express.Express {
         messageTemplates: normalizeNotificationMessageTemplates(
           body.messageTemplates ?? cur.messageTemplates
         ),
+        timePeriods: normalizeTimeOfDayPeriods(body.timePeriods ?? cur.timePeriods),
+        inAppPopupsEnabled:
+          typeof body.inAppPopupsEnabled === 'boolean'
+            ? body.inAppPopupsEnabled
+            : cur.inAppPopupsEnabled ?? true,
         employeeRoutingEnabled,
         employeeAlertRoutes,
         stillOfflineFollowupDelaySec,
+        roleNotificationRules: normalizeRoleNotificationRules(
+          body.roleNotificationRules ?? cur.roleNotificationRules
+        ),
+        employeeNotificationRules: normalizeEmployeeNotificationRules(
+          body.employeeNotificationRules ?? cur.employeeNotificationRules,
+          new Set(db.employees.map((e) => e.id))
+        ),
       };
       db.autoPushConfig = nextCfg;
       const selectedEmployeeIds = new Set(employeeAlertRoutes.map((route) => route.employeeId));
       db.pendingNetworkAlertDeliveries =
-        employeeRoutingEnabled &&
         nextCfg.enabled &&
         nextCfg.notifyConnectionDown &&
-        nextCfg.linkDownScope !== 'off'
-        ? (db.pendingNetworkAlertDeliveries || []).filter(
-            (delivery) =>
-              selectedEmployeeIds.has(delivery.employeeId) &&
-              (delivery.phase !== 'followup' || stillOfflineFollowupDelaySec > 0)
-          )
-        : [];
+        nextCfg.linkDownScope !== 'off' &&
+        (employeeRoutingEnabled || stillOfflineFollowupDelaySec > 0)
+          ? (db.pendingNetworkAlertDeliveries || []).filter((delivery) => {
+              if (delivery.employeeId === GLOBAL_FOLLOWUP_RECIPIENT_ID) {
+                return stillOfflineFollowupDelaySec > 0;
+              }
+              return (
+                employeeRoutingEnabled &&
+                selectedEmployeeIds.has(delivery.employeeId) &&
+                (delivery.phase !== 'followup' || stillOfflineFollowupDelaySec > 0)
+              );
+            })
+          : [];
       await persistDatabase(db);
+      await persistNeonKvSafe('auto_push_config', nextCfg);
+      await persistNeonKvSafe('pending_network_alerts', db.pendingNetworkAlertDeliveries);
       res.json({ ok: true, autoPushConfig: nextCfg });
     } catch (err) {
       next(err);
@@ -5855,6 +6499,7 @@ export function createApiApp(): express.Express {
       const nowIso = new Date().toISOString();
       const name = targetCustomer?.name || 'Test Subscriber';
       const pppoe = targetCustomer?.pppoeUsername || targetCustomer?.custId || 'test-pppoe';
+      const fiber = resolveCustomerFiberCoreDetails(targetCustomer, db.tjBoxes, db.pons);
       const testEv: NetworkNotificationEvent = {
         id: `test-down-${Date.now()}`,
         type: 'connection_down',
@@ -5863,14 +6508,20 @@ export function createApiApp(): express.Express {
         body: `${pppoe} · MikroTik Link Down (Test Message)`,
         customerName: name,
         area: targetCustomer?.area,
+        customerId: targetCustomer?.id,
         pppoeUsername: pppoe,
-        tjLabel: formatTjLabel(targetCustomer?.tjNumber) || undefined,
+        ponPort: fiber.ponPort,
+        tjLabel: fiber.tjLabel || formatTjLabel(targetCustomer?.tjNumber) || undefined,
+        tjCoreColor: fiber.tjCoreColor,
+        fiberCoreColor: fiber.fiberCoreColor,
+        splitterPort: fiber.splitterPort,
         outageStartedAt: nowIso,
         downTime: '0s',
         statusLabel: 'Test Link Down',
         timestamp: nowIso,
       };
       recentNetworkEvents = [testEv, ...recentNetworkEvents].slice(0, 100);
+      broadcastNetworkLiveUpdate('test-link-down');
       await dispatchAutoNetworkPushEvents([testEv]);
       res.json({
         ok: true,
@@ -5925,6 +6576,7 @@ export function createApiApp(): express.Express {
           employeeRole: emp.role,
           deviceLabel: deviceLabel || subs[existingIdx].deviceLabel,
           userAgent,
+          enabled: subs[existingIdx].enabled !== false,
           lastUsedAt: nowIso,
         };
       } else {
@@ -5938,6 +6590,7 @@ export function createApiApp(): express.Express {
           employeeRole: emp.role,
           deviceLabel: deviceLabel || 'Web Device',
           userAgent,
+          enabled: true,
           createdAt: nowIso,
           lastUsedAt: nowIso,
         });
@@ -5945,6 +6598,7 @@ export function createApiApp(): express.Express {
 
       db.pushSubscriptions = subs.slice(0, 150);
       await persistDatabase(db);
+      await persistNeonKvSafe('push_subscriptions', db.pushSubscriptions);
 
       res.json({
         ok: true,
@@ -5976,8 +6630,48 @@ export function createApiApp(): express.Express {
       if (nextSubs.length !== prev.length) {
         db.pushSubscriptions = nextSubs;
         await persistDatabase(db);
+        await persistNeonKvSafe('push_subscriptions', db.pushSubscriptions);
       }
       res.json({ ok: true, registeredDevicesCount: (db.pushSubscriptions || []).length });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/notifications/push-devices/:id', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      const targetId = String(req.params.id || '').trim();
+      const subs = Array.isArray(db.pushSubscriptions) ? [...db.pushSubscriptions] : [];
+      const idx = subs.findIndex((s) => s.id === targetId);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Registered notification device not found.' });
+        return;
+      }
+      if (emp.role !== 'Admin' && subs[idx].employeeId !== emp.id) {
+        res.status(403).json({ error: 'You can only toggle notifications for your own registered devices.' });
+        return;
+      }
+      const nextEnabled =
+        typeof req.body?.enabled === 'boolean'
+          ? req.body.enabled
+          : subs[idx].enabled === false;
+      subs[idx] = {
+        ...subs[idx],
+        enabled: nextEnabled,
+      };
+      db.pushSubscriptions = subs;
+      await persistDatabase(db);
+      await persistNeonKvSafe('push_subscriptions', db.pushSubscriptions);
+      res.json({
+        ok: true,
+        device: toPublicPushDevice(subs[idx]),
+        registeredDevicesCount: db.pushSubscriptions.length,
+        devices: (emp.role === 'Admin'
+          ? db.pushSubscriptions
+          : db.pushSubscriptions.filter((s) => s.employeeId === emp.id)
+        ).map(toPublicPushDevice),
+      });
     } catch (err) {
       next(err);
     }
@@ -5994,6 +6688,7 @@ export function createApiApp(): express.Express {
       const prev = Array.isArray(db.pushSubscriptions) ? db.pushSubscriptions : [];
       db.pushSubscriptions = prev.filter((s) => s.id !== targetId);
       await persistDatabase(db);
+      await persistNeonKvSafe('push_subscriptions', db.pushSubscriptions);
       res.json({
         ok: true,
         registeredDevicesCount: db.pushSubscriptions.length,
@@ -6057,13 +6752,24 @@ export function createApiApp(): express.Express {
         return;
       }
 
+      if (getResolvedAutoPushConfig().notifyAdminNotice === false) {
+        res.status(400).json({
+          error:
+            'Admin Notice notification বর্তমানে OFF করা আছে। নোটিশ পাঠাতে চাইলে আগে Admin Notice সুইচ ON করুন।',
+        });
+        return;
+      }
+
       const vapid = await ensureVapidKeysReady();
       const nowIso = new Date().toISOString();
       const broadcastId = `bc-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
 
+      const autoCfg = getResolvedAutoPushConfig();
       const allSubs = Array.isArray(db.pushSubscriptions) ? db.pushSubscriptions : [];
-      const targetSubs = allSubs.filter((s) =>
-        isSubscriptionTargetedByBroadcast(s, targetMode, targetValue)
+      const targetSubs = filterEligiblePushSubscriptions(
+        allSubs.filter((s) => isSubscriptionTargetedByBroadcast(s, targetMode, targetValue)),
+        'admin_notice',
+        autoCfg
       );
 
       const severity: 'critical' | 'warning' | 'success' =

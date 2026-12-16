@@ -200,7 +200,6 @@ test('getTjsForPon, summarizePonTjs, and filterCustomersByPonAndArea organize TJ
       ponId: 'pon-1',
       name: 'TJ-01',
       area: 'Rupsha Bazar',
-      oltToTjMeters: 365,
       createdAt: '2026-12-08T00:00:00Z',
     },
     {
@@ -208,7 +207,6 @@ test('getTjsForPon, summarizePonTjs, and filterCustomersByPonAndArea organize TJ
       ponId: 'pon-2',
       name: 'TJ-08',
       area: 'Naihati',
-      oltToTjMeters: 790,
       createdAt: '2026-12-08T00:00:00Z',
     },
   ];
@@ -227,7 +225,6 @@ test('getTjsForPon, summarizePonTjs, and filterCustomersByPonAndArea organize TJ
   });
   assert.equal(summary.length, 2); // TJ-01 (saved) and TJ-12 (derived from CUSTOMERS[0])
   assert.equal(summary[0].name, 'TJ-01');
-  assert.equal(summary[0].oltToTjMeters, 365);
   assert.equal(summary[1].name, 'TJ-12');
   assert.equal(summary[1].customerCount, 1);
 

@@ -3,31 +3,23 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
-  buildDemoVsolOnus,
   buildMikrotikPublicSnapshot,
   buildNetworkConnectionSummary,
-  buildVsolOltPublicSnapshot,
-  correlateOltOnusWithMikrotikAndCustomers,
   hasAnyMikrotikEnvConfig,
   isPrivateOrReservedIp,
   maskSecretPreview,
-  mergeIncomingVsolOnus,
   pullMikrotikRestSessions,
   reconcileMikrotikSessionHistory,
   resolveEffectiveMikrotikConfig,
-  resolveOltPonPorts,
-  resolveStoredOlts,
   syncCustomerStatusesFromMikrotik,
   validateHardwareApiUrlSyntax,
   verifyConstantTimeSecret,
 } from './networkApi.js';
 import {
-  findMatchingCustomerForSession,
   formatDowntimeDuration,
-  getCustomerNetworkTelemetry,
   parseRouterOsTimestampIso,
 } from '../src/utils/network.js';
-import type { Customer, MikrotikSession, VsolOnuRecord } from '../src/types/portal';
+import type { Customer, MikrotikSession } from '../src/types/portal';
 
 test('isPrivateOrReservedIp identifies loopback, RFC1918, CGNAT, and metadata IPs', () => {
   assert.equal(isPrivateOrReservedIp('127.0.0.1'), true);
@@ -108,311 +100,15 @@ test('syncCustomerStatusesFromMikrotik auto-updates customer Active/Expired stat
   assert.equal(customers[1].status, 'Expired');
   assert.equal(customers[1].lastLogout, '2026-12-09 18:00');
 
-  const summary = buildNetworkConnectionSummary(
-    {
-      apiUrl: 'https://mk.example.com',
-      username: 'api',
-      routerName: 'Core CCR',
-      mode: 'rest',
-      autoSyncEnabled: true,
-    },
-    undefined
-  );
+  const summary = buildNetworkConnectionSummary({
+    apiUrl: 'https://mk.example.com',
+    username: 'api',
+    routerName: 'Core CCR',
+    mode: 'rest',
+    autoSyncEnabled: true,
+  });
   assert.equal(summary.mikrotikConfigured, true);
   assert.equal(summary.mikrotikAutoSync, true);
-  assert.equal(summary.oltConfigured, false);
-});
-
-test('buildDemoVsolOnus includes consistent OLT->TJ and TJ->User fiber distances', () => {
-  const demoOnus = buildDemoVsolOnus([]);
-  assert.equal(demoOnus.length, 6);
-  const tj3Onus = demoOnus.filter((o) => o.tjNumber === 'TJ-03');
-  assert.equal(tj3Onus.length, 2);
-  assert.equal(tj3Onus[0].oltToTjMeters, 795);
-  assert.equal(tj3Onus[0].tjDistanceMeters, 95);
-  assert.equal(tj3Onus[0].distanceMeters, 890);
-  assert.equal(tj3Onus[1].oltToTjMeters, 795);
-  assert.equal(tj3Onus[1].tjDistanceMeters, 70);
-  assert.equal(tj3Onus[1].distanceMeters, 865);
-});
-
-test('mergeIncomingVsolOnus preserves saved TJ box, distances, and PPPoE links during live OLT refresh', () => {
-  const existing = [
-    {
-      id: 'onu-saved-1',
-      ponPort: 'EPON0/1',
-      onuId: '1',
-      onuName: 'Jakir-15011',
-      macOrSn: 'E0:67:B3:11:22:33',
-      status: 'Online' as const,
-      onuRxDbm: -19.5,
-      oltRxDbm: -21.2,
-      distanceMeters: 420,
-      tjNumber: 'TJ-01',
-      oltToTjMeters: 365,
-      tjDistanceMeters: 55,
-      custId: '15011',
-      pppoeUsername: 'jakir_15011',
-    },
-  ];
-
-  // Fresh live OLT poll only sends optical signal & updated distance (no TJ or PPPoE fields)
-  const incoming = [
-    {
-      id: 'vsol-live-99',
-      ponPort: 'EPON0/1',
-      onuId: '1',
-      macOrSn: 'e0:67:b3:11:22:33',
-      status: 'LOS' as const,
-      onuRxDbm: -32.1,
-      oltRxDbm: null,
-      distanceMeters: 422,
-    },
-  ];
-
-  const merged = mergeIncomingVsolOnus(existing, incoming);
-  assert.equal(merged.length, 1);
-  assert.equal(merged[0].id, 'onu-saved-1');
-  assert.equal(merged[0].status, 'LOS');
-  assert.equal(merged[0].onuRxDbm, -32.1);
-  assert.equal(merged[0].distanceMeters, 422);
-  assert.equal(merged[0].tjNumber, 'TJ-01');
-  assert.equal(merged[0].oltToTjMeters, 365);
-  assert.equal(merged[0].tjDistanceMeters, 55);
-  assert.equal(merged[0].custId, '15011');
-  assert.equal(merged[0].pppoeUsername, 'jakir_15011');
-});
-
-test('correlateOltOnusWithMikrotikAndCustomers binds OLT ONU MAC via MikroTik callerId to PPPoE ID and Customer', () => {
-  const customers: Customer[] = [
-    {
-      id: 'c-10',
-      custId: '15099',
-      name: 'Rahim Mia',
-      mobile: '01711999999',
-      packageName: '40 Mbps',
-      netBill: 500,
-      balance: 0,
-      expDate: '2026-12-25',
-      status: 'Active',
-      pppoeUsername: 'rahim_15099',
-      updatedAt: '2026-12-01T00:00:00Z',
-    },
-  ];
-  const sessions: MikrotikSession[] = [
-    {
-      id: 'mk-10',
-      username: 'rahim_15099',
-      online: true,
-      callerId: 'AA:BB:CC:11:22:33',
-      ipAddress: '10.20.5.99',
-    },
-    {
-      id: 'mk-11',
-      username: 'unlisted_pppoe_user',
-      online: true,
-      callerId: 'DD:EE:FF:44:55:66',
-      ipAddress: '10.20.5.100',
-    },
-  ];
-  const onus = [
-    {
-      id: 'onu-cdata-1',
-      oltId: 'olt-1',
-      oltName: 'C-Data Main',
-      vendor: 'C-Data' as const,
-      ponPort: 'EPON0/1',
-      onuId: '5',
-      macOrSn: 'aa:bb:cc:11:22:33',
-      status: 'Online' as const,
-      onuRxDbm: -20.2,
-      oltRxDbm: -22.0,
-      distanceMeters: 540,
-    },
-    {
-      id: 'onu-bdcom-2',
-      oltId: 'olt-2',
-      oltName: 'BDCOM Branch',
-      vendor: 'BDCOM' as const,
-      ponPort: 'EPON0/2',
-      onuId: '8',
-      macOrSn: '00:11:22:33:44:55',
-      clientMacs: ['DD:EE:FF:44:55:66'],
-      status: 'Online' as const,
-      onuRxDbm: -22.5,
-      oltRxDbm: -24.1,
-      distanceMeters: 780,
-    },
-  ];
-
-  const corr = correlateOltOnusWithMikrotikAndCustomers({
-    onus,
-    mikrotikSessions: sessions,
-    customers,
-  });
-
-  assert.equal(corr.matchedPppoeCount, 2);
-  assert.equal(corr.customersChanged, true);
-  assert.equal(corr.onus[0].pppoeUsername, 'rahim_15099');
-  assert.equal(corr.onus[0].custId, '15099');
-  assert.equal(customers[0].onuMac, 'AA:BB:CC:11:22:33');
-  // Second ONU matched via learned clientMac -> MikroTik callerId even without billing customer
-  assert.equal(corr.onus[1].pppoeUsername, 'unlisted_pppoe_user');
-});
-
-test('multi-OLT snapshot & mergeIncomingVsolOnus isolate per-OLT ONUs and mask webPassword', () => {
-  const existing = [
-    {
-      id: 'onu-olt1-1',
-      oltId: 'olt-1',
-      ponPort: 'EPON0/1',
-      onuId: '1',
-      macOrSn: 'AA:AA:AA:00:00:01',
-      status: 'Online' as const,
-      onuRxDbm: -19,
-      oltRxDbm: -21,
-      distanceMeters: 300,
-    },
-    {
-      id: 'onu-olt2-1',
-      oltId: 'olt-2',
-      ponPort: 'EPON0/1',
-      onuId: '1',
-      macOrSn: 'BB:BB:BB:00:00:02',
-      status: 'Online' as const,
-      onuRxDbm: -21,
-      oltRxDbm: -23,
-      distanceMeters: 600,
-    },
-  ];
-  const merged = mergeIncomingVsolOnus(
-    existing,
-    [
-      {
-        id: 'new-olt1-1',
-        oltId: 'olt-1',
-        ponPort: 'EPON0/1',
-        onuId: '1',
-        macOrSn: 'AA:AA:AA:00:00:01',
-        status: 'LOS' as const,
-        onuRxDbm: -31,
-        oltRxDbm: null,
-        distanceMeters: 305,
-      },
-    ],
-    'olt-1'
-  );
-  assert.equal(merged.length, 2);
-  assert.ok(merged.some((o) => o.oltId === 'olt-2' && o.macOrSn === 'BB:BB:BB:00:00:02'));
-  assert.ok(merged.some((o) => o.oltId === 'olt-1' && o.status === 'LOS'));
-
-  const snap = buildVsolOltPublicSnapshot(undefined, merged, [
-    {
-      id: 'olt-1',
-      clientOwner: 'SpeedNet Rupsha',
-      name: 'Main HSGQ',
-      ipHost: '192.168.10.2',
-      vendor: 'HSGQ',
-      snmpCommunity: 'public',
-      snmpPort: 161,
-      snmpProfile: 'HSGQ EPON',
-      webTelnetUser: 'admin',
-      webPassword: 'super-secret-password',
-      httpPort: 80,
-      enabled: true,
-      mode: 'snmp',
-      createdAt: '2026-12-01T00:00:00Z',
-      updatedAt: '2026-12-01T00:00:00Z',
-    },
-  ]);
-  assert.equal(snap.olts.length, 1);
-  assert.equal(snap.olts[0].hasWebPassword, true);
-  assert.equal(snap.olts[0].hasSnmpCommunity, true);
-  assert.equal(snap.olts[0].snmpCommunity, 'public');
-  assert.equal(snap.olts[0].onuCount, 1);
-  assert.equal((snap.olts[0] as unknown as Record<string, unknown>).webPassword, undefined);
-});
-
-test('Customer ID (15000) or PPPoE (bakkar15000@sp) matches MikroTik, carries MAC to OLT ONU ledger, and updates full telemetry', () => {
-  const customers: Customer[] = [
-    {
-      id: 'c-other',
-      custId: '5000',
-      name: 'Other User',
-      mobile: '01700000001',
-      packageName: '20 Mbps',
-      netBill: 500,
-      balance: 0,
-      expDate: '2026-12-30',
-      status: 'Active',
-      updatedAt: '2026-12-01T00:00:00Z',
-    },
-    {
-      id: 'c-bakkar',
-      custId: '15000',
-      name: 'Abu Bakkar',
-      mobile: '01700015000',
-      packageName: '50 Mbps',
-      netBill: 1000,
-      balance: 0,
-      expDate: '2026-12-30',
-      status: 'Active',
-      updatedAt: '2026-12-01T00:00:00Z',
-    },
-  ];
-
-  const sessions: MikrotikSession[] = [
-    {
-      id: 'mk-bakkar',
-      username: 'bakkar15000@sp',
-      online: true,
-      ipAddress: '10.10.15.2',
-      callerId: 'EC:41:18:AA:BB:CC',
-      uptime: '3d 04:12:00',
-      uploadBytes: 524_288_000,
-      downloadBytes: 2_147_483_648,
-      accountStatus: 'Active',
-    },
-  ];
-
-  // 1) Smart suffix boundary avoids collision ("5000" must NOT match "bakkar15000@sp")
-  const matchedCust = findMatchingCustomerForSession(sessions[0], customers);
-  assert.equal(matchedCust?.id, 'c-bakkar');
-
-  // 2) MikroTik callerId MAC matches OLT ONU and binds customer + PPPoE ID + OLT optical telemetry
-  const onus: VsolOnuRecord[] = [
-    {
-      id: 'olt-onu-15000',
-      ponPort: 'EPON0/2',
-      onuId: '7',
-      macOrSn: 'ec41.18aa.bbcc',
-      status: 'Online',
-      onuRxDbm: -19.8,
-      oltRxDbm: -22.1,
-      distanceMeters: 640,
-    },
-  ];
-
-  syncCustomerStatusesFromMikrotik(customers, sessions, '2026-12-10');
-  const corr = correlateOltOnusWithMikrotikAndCustomers({
-    onus,
-    mikrotikSessions: sessions,
-    customers,
-  });
-
-  assert.equal(corr.onus[0].pppoeUsername, 'bakkar15000@sp');
-  assert.equal(corr.onus[0].custId, '15000');
-  assert.equal(customers[1].pppoeUsername, 'bakkar15000@sp');
-  assert.equal(customers[1].onuMac, 'EC:41:18:AA:BB:CC');
-
-  const tel = getCustomerNetworkTelemetry(customers[1], sessions, corr.onus);
-  assert.equal(tel.online, true);
-  assert.equal(tel.uptime, '3d 04:12:00');
-  assert.equal(tel.uploadBytes, 524_288_000);
-  assert.equal(tel.downloadBytes, 2_147_483_648);
-  assert.equal(tel.onuRxDbm, -19.8);
-  assert.equal(tel.ponPort, 'EPON0/2');
-  assert.equal(tel.totalOltDistanceMeters, 640);
 });
 
 test('reconcileMikrotikSessionHistory computes live throughput rates, retains MAC on disconnect, and tracks Downtime', () => {
@@ -435,7 +131,6 @@ test('reconcileMikrotikSessionHistory computes live throughput rates, retains MA
     },
   ];
 
-  // After 10 seconds online (+1,250,000 bytes DL => 1 Mbps, +250,000 bytes UL => 200 Kbps)
   const poll2 = reconcileMikrotikSessionHistory(
     poll1,
     [
@@ -456,7 +151,6 @@ test('reconcileMikrotikSessionHistory computes live throughput rates, retains MA
   assert.equal(poll2[0].downloadRateBps, 1_000_000);
   assert.equal(poll2[0].uploadRateBps, 200_000);
 
-  // User drops out of /ppp/active (active-only pull returns empty): retains MAC & marks Offline with offlineSince = t3
   const poll3 = reconcileMikrotikSessionHistory(poll2, [], t3);
   assert.equal(poll3.length, 1);
   assert.equal(poll3[0].online, false);
@@ -551,83 +245,6 @@ test('pullMikrotikRestSessions reads /rest/ppp/active, /rest/ppp/secret, and /re
   }
 });
 
-test('resolveStoredOlts respects empty deleted olts array and strips repeated vendor prefixes', () => {
-  const legacy = {
-    apiUrl: 'http://192.168.10.2',
-    oltModel: 'VSOL · VSOL · Rupsha Demo OLT',
-    username: 'admin',
-    password: '',
-    opticalEndpointPath: '/api/olt/onus',
-    mode: 'api' as const,
-    autoSyncEnabled: true,
-    isDemoPreview: true,
-  };
-  // After explicit deletion (olts === []), must NOT resurrect legacy/demo OLT
-  assert.deepEqual(resolveStoredOlts(legacy, []), []);
-
-  // Legacy migration when olts === undefined cleans repeated "VSOL · VSOL · " prefix
-  const migrated = resolveStoredOlts(legacy, undefined);
-  assert.equal(migrated.length, 1);
-  assert.equal(migrated[0].name, 'Rupsha Demo OLT');
-});
-
-test('resolveOltPonPorts & buildNetworkConnectionSummary use detected OLT ports, not a configured port-count guess', () => {
-  const ports = resolveOltPonPorts(
-    { snmpProfile: 'VSOL EPON', ponPortCount: 8, ponPorts: ['EPON0/1', 'EPON0/3'] },
-    [
-      {
-        id: 'onu-1',
-        ponPort: 'EPON0/1',
-        onuId: '1',
-        macOrSn: 'AA:BB:CC:00:00:01',
-        status: 'Online',
-        onuRxDbm: -19.5,
-        oltRxDbm: -22.0,
-        distanceMeters: 400,
-      },
-    ]
-  );
-  assert.deepEqual(ports, ['EPON0/1', 'EPON0/3']);
-  assert.deepEqual(
-    resolveOltPonPorts({ snmpProfile: 'VSOL EPON', ponPortCount: 16, ponPorts: [] }, [
-      {
-        id: 'onu-live',
-        ponPort: 'EPON0/5',
-        onuId: '4',
-        macOrSn: 'AA:BB:CC:DD:EE:FF',
-        status: 'Online',
-        onuRxDbm: -19.8,
-        oltRxDbm: null,
-        distanceMeters: null,
-      },
-    ]),
-    ['EPON0/5']
-  );
-
-  const summary = buildNetworkConnectionSummary(undefined, undefined, [
-    {
-      id: 'olt-1',
-      clientOwner: 'SpeedNet Rupsha',
-      name: 'Main OLT',
-      ipHost: '192.168.10.2',
-      vendor: 'VSOL',
-      snmpCommunity: 'public',
-      snmpPort: 161,
-      snmpProfile: 'VSOL EPON',
-      webTelnetUser: 'admin',
-      httpPort: 80,
-      enabled: true,
-      mode: 'snmp',
-      ponPortCount: 8,
-      ponPorts: ['EPON0/1', 'EPON0/3'],
-      createdAt: '2026-12-10T00:00:00Z',
-      updatedAt: '2026-12-10T00:00:00Z',
-    },
-  ]);
-  assert.equal(summary.oltPonPortCount, 2);
-  assert.deepEqual(summary.oltPonPorts, ['EPON0/1', 'EPON0/3']);
-});
-
 test('resolveEffectiveMikrotikConfig and buildMikrotikPublicSnapshot persist config via MIKROTIK_* env vars', () => {
   const keys = [
     'MIKROTIK_API_URL',
@@ -707,7 +324,7 @@ test('resolveEffectiveMikrotikConfig and buildMikrotikPublicSnapshot persist con
     assert.equal(snap.useSsl, true);
     assert.equal(snap.pollingIntervalSec, 5);
 
-    const summary = buildNetworkConnectionSummary(undefined, undefined);
+    const summary = buildNetworkConnectionSummary(undefined);
     assert.equal(summary.mikrotikConfigured, true);
     assert.equal(summary.mikrotikRouterName, 'Vercel Core CCR');
     assert.equal(summary.mikrotikMode, 'hybrid');
@@ -720,80 +337,3 @@ test('resolveEffectiveMikrotikConfig and buildMikrotikPublicSnapshot persist con
     }
   }
 });
-
-test('correlateOltOnusWithMikrotikAndCustomers matches Google Sheet customer.onuMac directly and mergeIncomingVsolOnus preserves lastKnownOnuRxDbm', () => {
-  const sheetCustomers: Customer[] = [
-    {
-      id: 'sheet-c1',
-      custId: '15077',
-      name: 'Rupsha Fiber User',
-      mobile: '01711007777',
-      packageName: '40 Mbps',
-      netBill: 600,
-      balance: 0,
-      expDate: '2026-12-30',
-      status: 'Active',
-      pppoeUsername: 'rupsha15077',
-      onuMac: 'C4:70:0B:12:34:56',
-      updatedAt: '2026-12-01T00:00:00Z',
-    },
-  ];
-
-  // MikroTik router has a DIFFERENT WAN MAC on callerId, so Google Sheet onuMac must match directly
-  const mkSessions: MikrotikSession[] = [
-    {
-      id: 'mk-77',
-      username: 'rupsha15077',
-      online: true,
-      callerId: '99:88:77:66:55:44',
-      ipAddress: '10.10.77.2',
-    },
-  ];
-
-  const poll1Onus: VsolOnuRecord[] = [
-    {
-      id: 'onu-77',
-      oltId: 'olt-main',
-      ponPort: 'EPON0/1',
-      onuId: '4',
-      macOrSn: 'c470.0b12.3456',
-      status: 'Online',
-      onuRxDbm: -29.3,
-      oltRxDbm: -30.1,
-      distanceMeters: 845,
-    },
-  ];
-
-  const corr = correlateOltOnusWithMikrotikAndCustomers({
-    onus: poll1Onus,
-    mikrotikSessions: mkSessions,
-    customers: sheetCustomers,
-  });
-  assert.equal(corr.onus[0].custId, '15077');
-  assert.equal(corr.onus[0].pppoeUsername, 'rupsha15077');
-  assert.equal(corr.matchedPppoeCount, 1);
-
-  const mergedPoll1 = mergeIncomingVsolOnus([], corr.onus, 'olt-main');
-  assert.equal(mergedPoll1[0].lastKnownOnuRxDbm, -29.3);
-
-  // Next poll: ONU goes Offline with null live onuRxDbm -> lastKnownOnuRxDbm (-29.3) MUST be preserved
-  const poll2Onus: VsolOnuRecord[] = [
-    {
-      id: 'onu-77',
-      oltId: 'olt-main',
-      ponPort: 'EPON0/1',
-      onuId: '4',
-      macOrSn: 'C4:70:0B:12:34:56',
-      status: 'Offline',
-      onuRxDbm: null,
-      oltRxDbm: null,
-      distanceMeters: null,
-    },
-  ];
-
-  const mergedPoll2 = mergeIncomingVsolOnus(mergedPoll1, poll2Onus, 'olt-main');
-  assert.equal(mergedPoll2[0].onuRxDbm, null);
-  assert.equal(mergedPoll2[0].lastKnownOnuRxDbm, -29.3);
-  assert.equal(mergedPoll2[0].distanceMeters, 845);
-});
-

@@ -16,7 +16,17 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
-import type { Customer } from '../types/portal';
+import type {
+  AutoPushConfig,
+  Customer,
+  DiscordNetworkWebhookPublicStatus,
+  NeonPostgresStatusSnapshot,
+} from '../types/portal';
+import {
+  formatNetworkNotificationEvent,
+  formatOfflineDelayLabel,
+} from '../utils/networkNotifications';
+import { formatTjLabel } from '../utils/pon';
 import {
   addDaysToISO,
   formatLongDate,
@@ -30,6 +40,7 @@ import {
 interface DiscordViewProps {
   customers: Customer[];
   referenceDate: string;
+  autoPushConfig?: AutoPushConfig;
 }
 
 const SETUP_STEPS = [
@@ -59,7 +70,7 @@ const SETUP_STEPS = [
   },
 ];
 
-export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
+export function DiscordView({ customers, referenceDate, autoPushConfig }: DiscordViewProps) {
   const [loading, setLoading] = useState(true);
 
   // Channel 1: 1-Day-Before Expiring Reminder (Daily 10:00 AM BD Time)
@@ -103,8 +114,27 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
   const [expAlreadySentCount, setExpAlreadySentCount] = useState(0);
   const [expAlreadySentCustIds, setExpAlreadySentCustIds] = useState<string[]>([]);
 
+  // Channel 3: Dedicated Live Network Alerts Webhook (User Offline / Still Offline 2nd Reminder / Back Online)
+  const [netStatus, setNetStatus] = useState<DiscordNetworkWebhookPublicStatus | null>(null);
+  const [neonStatus, setNeonStatus] = useState<NeonPostgresStatusSnapshot | null>(null);
+  const [netWebhookInput, setNetWebhookInput] = useState('');
+  const [netEnabled, setNetEnabled] = useState(true);
+  const [netNotifyOffline, setNetNotifyOffline] = useState(true);
+  const [netNotifyStillOffline, setNetNotifyStillOffline] = useState(true);
+  const [netNotifyOnline, setNetNotifyOnline] = useState(true);
+  const [netSaving, setNetSaving] = useState(false);
+  const [netTesting, setNetTesting] = useState<string | null>(null);
+  const [netFeedback, setNetFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
+    null
+  );
+  const [netPreviewTab, setNetPreviewTab] = useState<'offline' | 'still_offline' | 'online'>(
+    'offline'
+  );
+
   // Live Discord Preview tab switcher
-  const [previewChannel, setPreviewChannel] = useState<'upcoming' | 'expired'>('upcoming');
+  const [previewChannel, setPreviewChannel] = useState<'network' | 'upcoming' | 'expired'>(
+    'network'
+  );
 
   async function applyStatusFromServer() {
     const status = await api.getDiscordStatus();
@@ -135,6 +165,18 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
       setExpLastError(status.expiredChannel.lastError);
       setExpAlreadySentCount(status.expiredChannel.alreadySentCount || 0);
       setExpAlreadySentCustIds(status.expiredChannel.alreadySentCustIds || []);
+    }
+
+    // Channel 3: Live Network Alerts
+    if (status.networkChannel) {
+      setNetStatus(status.networkChannel);
+      setNetEnabled(status.networkChannel.enabled);
+      setNetNotifyOffline(status.networkChannel.notifyOffline);
+      setNetNotifyStillOffline(status.networkChannel.notifyStillOffline);
+      setNetNotifyOnline(status.networkChannel.notifyOnline);
+    }
+    if (status.neonStatus) {
+      setNeonStatus(status.neonStatus);
     }
   }
 
@@ -204,6 +246,94 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
       expiredTotalAmount,
     };
   }, [customers, referenceDate, alreadySentCustIds, expAlreadySentCustIds]);
+
+  // Live Discord Network Alert Preview (Offline / 2nd Still-Offline Reminder / Back Online)
+  const networkDiscordPreviews = useMemo(() => {
+    const sampleCust =
+      customers.find((c) => Boolean(c.pppoeUsername)) || customers[0] || null;
+    const followupSec = autoPushConfig?.stillOfflineFollowupDelaySec || 900;
+    const followupLabel = formatOfflineDelayLabel(followupSec);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const startedMs = nowMs - followupSec * 1000;
+    const startedIso = new Date(startedMs).toISOString();
+    const base = {
+      customerName: sampleCust?.name || 'Rahim Uddin',
+      area: sampleCust?.area || 'Rupsha East',
+      pppoeUsername: sampleCust?.pppoeUsername || sampleCust?.custId || 'rahim15000@sp',
+      ponPort: 'PON-1',
+      tjLabel: formatTjLabel(sampleCust?.tjNumber) || 'TJ-01',
+    };
+
+    const offline = formatNetworkNotificationEvent(
+      {
+        id: 'preview-discord-offline',
+        type: 'connection_down',
+        severity: 'critical',
+        title: '',
+        body: '',
+        ...base,
+        outageStartedAt: nowIso,
+        downTime: '0s',
+        statusLabel: 'PPPoE Offline',
+        timestamp: nowIso,
+      },
+      autoPushConfig?.messageTemplates,
+      nowMs,
+      autoPushConfig?.timePeriods
+    );
+
+    const stillOffline = formatNetworkNotificationEvent(
+      {
+        id: 'preview-discord-still-offline',
+        type: 'connection_down',
+        messageTemplate: 'connection_still_offline',
+        severity: 'warning',
+        title: '',
+        body: '',
+        ...base,
+        outageStartedAt: startedIso,
+        downTime: followupLabel,
+        statusLabel: `Still Offline (${followupLabel})`,
+        timestamp: nowIso,
+      },
+      autoPushConfig?.messageTemplates,
+      nowMs,
+      autoPushConfig?.timePeriods
+    );
+
+    const online = formatNetworkNotificationEvent(
+      {
+        id: 'preview-discord-online',
+        type: 'connection_online',
+        severity: 'success',
+        title: '',
+        body: '',
+        ...base,
+        outageStartedAt: startedIso,
+        downTime: followupLabel,
+        statusLabel: 'PPPoE Online',
+        timestamp: nowIso,
+      },
+      autoPushConfig?.messageTemplates,
+      nowMs,
+      autoPushConfig?.timePeriods
+    );
+
+    return {
+      offline,
+      stillOffline,
+      online,
+      followupSec: autoPushConfig?.stillOfflineFollowupDelaySec || 0,
+      followupLabel,
+      location: [base.ponPort, base.tjLabel, base.area].filter(Boolean).join(' · '),
+    };
+  }, [
+    autoPushConfig?.messageTemplates,
+    autoPushConfig?.stillOfflineFollowupDelaySec,
+    autoPushConfig?.timePeriods,
+    customers,
+  ]);
 
   // Channel 1 Handlers
   async function handleSaveUpcoming(e: React.FormEvent) {
@@ -395,8 +525,334 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
     }
   }
 
+  async function handleSaveNetworkChannel(e: React.FormEvent) {
+    e.preventDefault();
+    setNetSaving(true);
+    setNetFeedback(null);
+    try {
+      const res = await api.saveDiscordNetworkConfig({
+        webhookUrl: netWebhookInput.trim() || undefined,
+        enabled: netEnabled,
+        notifyOffline: netNotifyOffline,
+        notifyStillOffline: netNotifyStillOffline,
+        notifyOnline: netNotifyOnline,
+      });
+      setNetStatus(res.networkChannel);
+      setNetWebhookInput('');
+      setNetFeedback({ type: 'success', text: res.message });
+    } catch (err) {
+      setNetFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Live Network Webhook সেভ করা যায়নি।',
+      });
+    } finally {
+      setNetSaving(false);
+    }
+  }
+
+  async function handleDisconnectNetworkChannel() {
+    setNetSaving(true);
+    setNetFeedback(null);
+    try {
+      const res = await api.clearDiscordNetworkConfig();
+      setNetStatus(res.networkChannel);
+      setNetWebhookInput('');
+      setNetFeedback({ type: 'success', text: res.message });
+    } catch (err) {
+      setNetFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'ডিসকানেক্ট করা যায়নি।',
+      });
+    } finally {
+      setNetSaving(false);
+    }
+  }
+
+  async function handleTestNetworkChannel(kind: 'offline' | 'still_offline' | 'online') {
+    setNetTesting(kind);
+    setNetFeedback(null);
+    try {
+      const res = await api.testDiscordNetworkWebhook(kind);
+      setNetFeedback({ type: 'success', text: res.message });
+    } catch (err) {
+      setNetFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'টেস্ট মেসেজ পাঠানো যায়নি।',
+      });
+    } finally {
+      setNetTesting(null);
+    }
+  }
+
   return (
     <div className="space-y-6">
+      {/* CHANNEL 3: Live User Offline / Still-Offline (2nd Reminder) / Back-Online Alerts */}
+      <section className="glass-panel rounded-3xl p-5 sm:p-7 space-y-4 border-emerald-500/25">
+        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+          <div className="flex items-start gap-3.5">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-lg shadow-emerald-500/25">
+              <WifiOff className="h-6 w-6" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                  Live Network Channel · Offline / 2nd Still-Offline / Online
+                </p>
+                {neonStatus?.configured && (
+                  <span className="rounded-full bg-indigo-500/15 px-2 py-0.5 text-[10px] font-extrabold text-indigo-700 dark:text-indigo-300">
+                    Neon PostgreSQL Synced
+                  </span>
+                )}
+              </div>
+              <h2 className="text-base sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight mt-0.5">
+                ইউজার Offline, Still Offline (২য় রিমাইন্ডার) এবং Online এলার্ট
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-1 max-w-2xl leading-relaxed">
+                গ্রাহক অফলাইন হলে, নির্ধারিত সময়েও ব্যাক না করলে ২য় বার (কতক্ষণ ধরে অফ আছে তা সহ) এবং পুনরায় অনলাইন হলে সরাসরি এই Discord চ্যানেলে অটো মেসেজ যাবে। এনভায়রনমেন্ট ভ্যারিয়েবল: <code className="font-mono text-xs">DISCORD_NETWORK_WEBHOOK_URL</code>
+              </p>
+              <p className="text-xs font-semibold mt-2 text-slate-600 dark:text-slate-400">
+                Status:{' '}
+                <span
+                  className={
+                    netStatus?.configured && netEnabled
+                      ? 'text-emerald-700 dark:text-emerald-400 font-bold'
+                      : 'text-slate-600 dark:text-slate-400 font-bold'
+                  }
+                >
+                  {netStatus?.configured
+                    ? `${netEnabled ? 'Connected & Active' : 'Paused'} (${netStatus.source}) · ${netStatus.maskedUrl}`
+                    : 'Not Connected — Paste Live Network Discord Webhook URL below'}
+                </span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={!netStatus?.configured || netTesting !== null}
+              onClick={() => void handleTestNetworkChannel('offline')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-50 px-3 py-2 text-xs font-extrabold text-rose-700 dark:text-rose-300"
+            >
+              <FlaskConical className="h-3.5 w-3.5" />
+              {netTesting === 'offline' ? 'Sending...' : 'Test Offline'}
+            </button>
+            <button
+              type="button"
+              disabled={!netStatus?.configured || netTesting !== null}
+              onClick={() => void handleTestNetworkChannel('still_offline')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/20 disabled:opacity-50 px-3 py-2 text-xs font-extrabold text-amber-800 dark:text-amber-300"
+            >
+              <Clock className="h-3.5 w-3.5" />
+              {netTesting === 'still_offline' ? 'Sending...' : 'Test 2nd Alert'}
+            </button>
+            <button
+              type="button"
+              disabled={!netStatus?.configured || netTesting !== null}
+              onClick={() => void handleTestNetworkChannel('online')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-50 px-3 py-2 text-xs font-extrabold text-emerald-700 dark:text-emerald-300"
+            >
+              <Send className="h-3.5 w-3.5" />
+              {netTesting === 'online' ? 'Sending...' : 'Test Online'}
+            </button>
+          </div>
+        </div>
+
+        <form onSubmit={(e) => void handleSaveNetworkChannel(e)} className="space-y-3">
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <input
+              type="url"
+              value={netWebhookInput}
+              onChange={(e) => setNetWebhookInput(e.target.value)}
+              placeholder={
+                netStatus?.configured
+                  ? 'নতুন Webhook URL দিলে রিপ্লেস হবে (খালি রাখলে আগেরটি থাকবে)'
+                  : 'https://discord.com/api/webhooks/...'
+              }
+              className="flex-1 glass-input rounded-xl px-3.5 py-2.5 text-xs sm:text-sm font-mono outline-none"
+            />
+            <button
+              type="submit"
+              disabled={netSaving}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:brightness-105 disabled:opacity-60 px-4 py-2.5 text-xs sm:text-sm font-extrabold text-white shadow-sm whitespace-nowrap"
+            >
+              <Link2 className="h-4 w-4" />
+              {netSaving ? 'Saving...' : 'Save Live Webhook'}
+            </button>
+            {netStatus?.configured && netStatus.source === 'portal' && (
+              <button
+                type="button"
+                disabled={netSaving}
+                onClick={() => void handleDisconnectNetworkChannel()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/30 px-3.5 py-2.5 text-xs font-bold text-rose-700 dark:text-rose-300"
+              >
+                <Unlink className="h-4 w-4" />
+                Disconnect
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs font-bold text-slate-700 dark:text-slate-200">
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={netEnabled}
+                onChange={(e) => setNetEnabled(e.target.checked)}
+                className="h-4 w-4 accent-emerald-600 rounded"
+              />
+              Enable Channel
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={netNotifyOffline}
+                onChange={(e) => setNetNotifyOffline(e.target.checked)}
+                className="h-4 w-4 accent-rose-600 rounded"
+              />
+              🔴 User Offline
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={netNotifyStillOffline}
+                onChange={(e) => setNetNotifyStillOffline(e.target.checked)}
+                className="h-4 w-4 accent-amber-600 rounded"
+              />
+              🟠 Still Offline (2nd Reminder)
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={netNotifyOnline}
+                onChange={(e) => setNetNotifyOnline(e.target.checked)}
+                className="h-4 w-4 accent-emerald-600 rounded"
+              />
+              🟢 User Back Online
+            </label>
+          </div>
+
+          <p className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span>
+              <strong>অটো ক্যানসেল গ্যারান্টি:</strong> ২য় রিমাইন্ডার (
+              {networkDiscordPreviews.followupSec > 0
+                ? formatOfflineDelayLabel(networkDiscordPreviews.followupSec)
+                : 'Notifications → Auto-Push & Rules থেকে সেট করুন'}
+              ) পাঠানোর আগে ইউজার পুনরায় অনলাইন হয়ে গেলে ২য় নোটিফিকেশন স্বয়ংক্রিয়ভাবে বাতিল হয়ে যাবে।
+            </span>
+          </p>
+
+          {netFeedback && (
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 text-xs font-semibold ${
+                netFeedback.type === 'success'
+                  ? 'border-emerald-300 bg-emerald-50/90 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200'
+                  : 'border-rose-300 bg-rose-50/90 text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200'
+              }`}
+            >
+              {netFeedback.text}
+            </div>
+          )}
+        </form>
+
+        {/* Instant Inline Discord Preview for Offline / Still Offline (2nd Reminder) / Online */}
+        {(() => {
+          const activeEvent =
+            netPreviewTab === 'offline'
+              ? networkDiscordPreviews.offline
+              : netPreviewTab === 'still_offline'
+                ? networkDiscordPreviews.stillOffline
+                : networkDiscordPreviews.online;
+          const accentBorder =
+            netPreviewTab === 'offline'
+              ? 'border-rose-500'
+              : netPreviewTab === 'still_offline'
+                ? 'border-amber-500'
+                : 'border-emerald-500';
+          const headerLine =
+            netPreviewTab === 'offline'
+              ? '🔴 User Offline Alert (1)'
+              : netPreviewTab === 'still_offline'
+                ? '🟠 Still Offline — 2nd Reminder (1)'
+                : '🟢 User Back Online (1)';
+          return (
+            <div className="rounded-2xl bg-[#2b2d31] text-[#dbdee1] p-4 space-y-3 border border-slate-700/80 shadow-inner">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-600 text-[10px] font-extrabold text-white">
+                    SN
+                  </span>
+                  <span className="text-xs font-bold text-white">SpeedNet Rupsha Live Alerts</span>
+                  <span className="rounded bg-[#5865f2] px-1.5 py-0.5 text-[9.5px] font-extrabold text-white">
+                    APP
+                  </span>
+                  <span className="text-[10.5px] text-[#949ba4]">Live Discord Preview</span>
+                </div>
+                <div className="inline-flex rounded-lg bg-[#1e1f22] p-1 gap-1">
+                  {(
+                    [
+                      { id: 'offline', label: '🔴 Offline', activeCls: 'bg-rose-600 text-white' },
+                      {
+                        id: 'still_offline',
+                        label: '🟠 Still Offline (২য়)',
+                        activeCls: 'bg-amber-600 text-white',
+                      },
+                      { id: 'online', label: '🟢 Online', activeCls: 'bg-emerald-600 text-white' },
+                    ] as const
+                  ).map((sub) => (
+                    <button
+                      key={`inline-${sub.id}`}
+                      type="button"
+                      onClick={() => setNetPreviewTab(sub.id)}
+                      className={`rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                        netPreviewTab === sub.id
+                          ? sub.activeCls
+                          : 'text-[#b5bac1] hover:text-white hover:bg-[#313338]'
+                      }`}
+                    >
+                      {sub.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pl-0 sm:pl-9 space-y-2 max-w-2xl">
+                <p className="text-xs font-bold text-white">{headerLine}</p>
+                <div className={`rounded-lg bg-[#313338] border-l-4 ${accentBorder} p-3.5 space-y-2.5`}>
+                  <p className="text-xs sm:text-sm font-extrabold text-white">{activeEvent.title}</p>
+                  <p className="text-xs text-[#dbdee1] whitespace-pre-line leading-relaxed">
+                    {activeEvent.body}
+                  </p>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-2 border-t border-[#4e5058] text-xs">
+                    <div>
+                      <p className="text-[10px] font-bold text-[#949ba4]">Customer</p>
+                      <p className="font-semibold text-white truncate">{activeEvent.customerName}</p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-bold text-[#949ba4]">PPPoE ID</p>
+                      <p className="font-mono-num text-[#dbdee1] bg-[#1e1f22] inline-block px-1.5 py-0.5 rounded text-[11px]">
+                        {activeEvent.pppoeUsername}
+                      </p>
+                    </div>
+                    {activeEvent.downTime && (
+                      <div>
+                        <p className="text-[10px] font-bold text-[#949ba4]">Offline Duration</p>
+                        <p className="font-mono-num font-semibold text-white">
+                          {activeEvent.downTime}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-[#949ba4]">
+                    SpeedNet Rupsha · Live Network Monitor · {networkDiscordPreviews.location}
+                  </p>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+      </section>
+
       {/* CHANNEL 1: 1-Day-Before Expiring Reminder (Daily 10:00 AM BD Time) */}
       <section className="glass-panel rounded-3xl p-5 sm:p-7 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
@@ -975,8 +1431,21 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
           <div
             role="tablist"
             aria-label="Discord preview channel"
-            className="inline-flex rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-white/70 dark:bg-slate-800/70 p-1 gap-1 shrink-0"
+            className="inline-flex flex-wrap rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-white/70 dark:bg-slate-800/70 p-1 gap-1 shrink-0"
           >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={previewChannel === 'network'}
+              onClick={() => setPreviewChannel('network')}
+              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all whitespace-nowrap ${
+                previewChannel === 'network'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-700/60'
+              }`}
+            >
+              Live Offline / 2nd / Online
+            </button>
             <button
               type="button"
               role="tab"
@@ -1008,31 +1477,141 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
 
         {/* Discord Channel Simulation Container */}
         <div className="rounded-2xl bg-[#2b2d31] text-[#dbdee1] p-4 sm:p-5 space-y-3 border border-slate-700/80 shadow-inner">
-          <div className="flex items-center gap-2.5">
-            <div
-              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-white font-extrabold text-xs ${
-                previewChannel === 'expired' ? 'bg-rose-600' : 'bg-indigo-500'
-              }`}
-            >
-              SN
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5">
+              <div
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-white font-extrabold text-xs ${
+                  previewChannel === 'network'
+                    ? 'bg-emerald-600'
+                    : previewChannel === 'expired'
+                      ? 'bg-rose-600'
+                      : 'bg-indigo-500'
+                }`}
+              >
+                SN
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-sm font-bold text-white">
+                  {previewChannel === 'network'
+                    ? 'SpeedNet Rupsha Live Alerts'
+                    : previewChannel === 'expired'
+                      ? 'SpeedNet Rupsha Expired Alert'
+                      : 'SpeedNet Rupsha Reminder'}
+                </span>
+                <span className="rounded bg-[#5865f2] px-1.5 py-0.5 text-[10px] font-extrabold text-white tracking-wide">
+                  APP
+                </span>
+                <span className="text-[11px] text-[#949ba4] ml-1">
+                  {previewChannel === 'network'
+                    ? 'Real-Time Webhook'
+                    : `Today at ${previewChannel === 'expired' ? expSendTime : sendTime}`}
+                </span>
+              </div>
             </div>
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="text-sm font-bold text-white">
-                {previewChannel === 'expired'
-                  ? 'SpeedNet Rupsha Expired Alert'
-                  : 'SpeedNet Rupsha Reminder'}
-              </span>
-              <span className="rounded bg-[#5865f2] px-1.5 py-0.5 text-[10px] font-extrabold text-white tracking-wide">
-                APP
-              </span>
-              <span className="text-[11px] text-[#949ba4] ml-1">
-                Today at {previewChannel === 'expired' ? expSendTime : sendTime}
-              </span>
-            </div>
+
+            {previewChannel === 'network' && (
+              <div className="inline-flex rounded-lg bg-[#1e1f22] p-1 gap-1">
+                {(
+                  [
+                    { id: 'offline', label: '🔴 Offline', activeCls: 'bg-rose-600 text-white' },
+                    {
+                      id: 'still_offline',
+                      label: '🟠 Still Offline (২য়)',
+                      activeCls: 'bg-amber-600 text-white',
+                    },
+                    { id: 'online', label: '🟢 Online', activeCls: 'bg-emerald-600 text-white' },
+                  ] as const
+                ).map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => setNetPreviewTab(sub.id)}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                      netPreviewTab === sub.id
+                        ? sub.activeCls
+                        : 'text-[#b5bac1] hover:text-white hover:bg-[#313338]'
+                    }`}
+                  >
+                    {sub.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="pl-0 sm:pl-11">
-            {previewChannel === 'upcoming' ? (
+            {previewChannel === 'network' ? (
+              (() => {
+                const activeEvent =
+                  netPreviewTab === 'offline'
+                    ? networkDiscordPreviews.offline
+                    : netPreviewTab === 'still_offline'
+                      ? networkDiscordPreviews.stillOffline
+                      : networkDiscordPreviews.online;
+                const accentBorder =
+                  netPreviewTab === 'offline'
+                    ? 'border-rose-500'
+                    : netPreviewTab === 'still_offline'
+                      ? 'border-amber-500'
+                      : 'border-emerald-500';
+                const headerLine =
+                  netPreviewTab === 'offline'
+                    ? '🔴 User Offline Alert (1)'
+                    : netPreviewTab === 'still_offline'
+                      ? '🟠 Still Offline — 2nd Reminder (1)'
+                      : '🟢 User Back Online (1)';
+
+                return (
+                  <div className="space-y-2.5 max-w-xl">
+                    <p className="text-xs sm:text-sm font-bold text-white">{headerLine}</p>
+                    <div
+                      className={`rounded-lg bg-[#313338] border-l-4 ${accentBorder} p-4 space-y-3`}
+                    >
+                      <p className="text-xs sm:text-sm font-extrabold text-white">
+                        {activeEvent.title}
+                      </p>
+                      <p className="text-xs text-[#dbdee1] whitespace-pre-line leading-relaxed">
+                        {activeEvent.body}
+                      </p>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-2 border-t border-[#4e5058] text-xs">
+                        <div>
+                          <p className="text-[10.5px] font-bold text-[#949ba4]">Customer</p>
+                          <p className="font-semibold text-white truncate">
+                            {activeEvent.customerName}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[10.5px] font-bold text-[#949ba4]">PPPoE ID</p>
+                          <p className="font-mono-num text-[#dbdee1] bg-[#1e1f22] inline-block px-1.5 py-0.5 rounded text-[11px] mt-0.5">
+                            {activeEvent.pppoeUsername}
+                          </p>
+                        </div>
+                        {activeEvent.downTime && (
+                          <div>
+                            <p className="text-[10.5px] font-bold text-[#949ba4]">
+                              Offline Duration
+                            </p>
+                            <p className="font-mono-num font-semibold text-white">
+                              {activeEvent.downTime}
+                            </p>
+                          </div>
+                        )}
+                        <div className="col-span-2 sm:col-span-3">
+                          <p className="text-[10.5px] font-bold text-[#949ba4]">Location</p>
+                          <p className="text-[#dbdee1]">{networkDiscordPreviews.location}</p>
+                        </div>
+                      </div>
+                      <p className="text-[10.5px] text-[#949ba4] pt-1">
+                        SpeedNet Rupsha · Live Network Monitor ·{' '}
+                        {netPreviewTab === 'still_offline'
+                          ? 'ইউজার অনলাইন হয়ে গেলে এই ২য় রিমাইন্ডার অটো বাতিল হবে'
+                          : 'Custom Bengali Time Period Active'}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })()
+            ) : previewChannel === 'upcoming' ? (
               <div className="max-w-lg rounded-lg bg-[#313338] border-l-4 border-sky-500 p-4 space-y-3">
                 <p className="text-xs sm:text-sm font-extrabold text-white">
                   ⏰ স্পিডনেট রূপসা — আসন্ন মেয়াদ শেষ হবে ১ দিন পরে

@@ -9,6 +9,7 @@ import { DueAlertView } from './components/DueAlertView';
 import { EmployeesView } from './components/EmployeesView';
 import { HeaderBar } from './components/HeaderBar';
 import { InvoiceModal } from './components/InvoiceModal';
+import { LiveAlertPopupStack, type LiveAlertPopupItem } from './components/LiveAlertPopupStack';
 import { LoginPage } from './components/LoginPage';
 import { MikrotikView } from './components/MikrotikView';
 import { MobileBottomNav } from './components/MobileBottomNav';
@@ -35,18 +36,23 @@ import type {
   PonTjBox,
   PushDevicePublic,
   UploadPreviewRow,
-  VsolOnuRecord,
 } from './types/portal';
-import { getDaysUntilExpiry, getLocalISODate } from './utils/billing';
+import { getDaysUntilExpiry, getLocalISODate, UPCOMING_EXPIRY_ALERT_DAYS } from './utils/billing';
 import { findMatchingCustomerForSession } from './utils/network';
 import {
   buildSessionOutageKey,
   clampOfflineNotifyDelaySec,
   DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
   DEFAULT_NETWORK_NOTIFICATION_PREFS,
+  DEFAULT_ROLE_NOTIFICATION_RULES,
+  DEFAULT_TIME_OF_DAY_PERIODS,
   detectNetworkTransitionEvents,
   formatNetworkNotificationEvent,
   isCustomerNotificationEnabled,
+  isNotificationKindAllowedForEmployee,
+  resolveBroadcastNotificationKind,
+  resolveCustomerFiberCoreDetails,
+  resolveNetworkEventNotificationKind,
   type NetworkNotificationEvent,
   type NetworkNotificationPrefs,
 } from './utils/networkNotifications';
@@ -85,9 +91,6 @@ export default function App() {
   const [tjBoxes, setTjBoxes] = useState<PonTjBox[]>([]);
   const [networkDiagram, setNetworkDiagram] = useState<NetworkDiagramConfig>({ positions: {} });
   const [mikrotikSessions, setMikrotikSessions] = useState<MikrotikSession[]>([]);
-  const [oltOnus, setOltOnus] = useState<VsolOnuRecord[]>([]);
-  const latestOltOnusRef = useRef<VsolOnuRecord[]>([]);
-  latestOltOnusRef.current = oltOnus;
   const [networkSummary, setNetworkSummary] = useState<NetworkConnectionSummary | undefined>(
     undefined
   );
@@ -96,7 +99,6 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
 
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
-  const previousSectionBeforeNotifications = useRef<NavSection>('dashboard');
   const [dueBucketFilter, setDueBucketFilter] = useState<ExpiryCategory | 'all'>('all');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -136,10 +138,17 @@ export default function App() {
   const [pushVapidKey, setPushVapidKey] = useState<string | null>(null);
   const [pushDeviceRegistered, setPushDeviceRegistered] = useState(false);
   const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
+  const [livePopups, setLivePopups] = useState<LiveAlertPopupItem[]>([]);
+  const [inAppPopupsPaused, setInAppPopupsPaused] = useState(false);
+  const [diagramLocateTarget, setDiagramLocateTarget] = useState<{
+    query: string;
+    nonce: number;
+  } | null>(null);
   const [autoPushConfig, setAutoPushConfig] = useState<AutoPushConfig>({
     enabled: true,
     notifyConnectionDown: true,
     notifyConnectionOnline: true,
+    notifyAdminNotice: true,
     notifyHighDb: true,
     includeWeakDb: false,
     highLossThresholdDbm: -28,
@@ -149,9 +158,13 @@ export default function App() {
     smsAdminMobile: '',
     smsRelayDiscord: false,
     messageTemplates: DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES,
+    timePeriods: DEFAULT_TIME_OF_DAY_PERIODS,
+    inAppPopupsEnabled: true,
     employeeRoutingEnabled: false,
     employeeAlertRoutes: [],
     stillOfflineFollowupDelaySec: 0,
+    roleNotificationRules: DEFAULT_ROLE_NOTIFICATION_RULES,
+    employeeNotificationRules: {},
   });
 
   const seenBroadcastIdsRef = useRef<Set<string>>(
@@ -203,13 +216,11 @@ export default function App() {
   const prevTelemetryRef = useRef<{
     initialized: boolean;
     sessions: MikrotikSession[];
-    onus: VsolOnuRecord[];
     seenEventIds: Set<string>;
     notifiedOutageKeys: Set<string>;
   }>({
     initialized: false,
     sessions: [],
-    onus: [],
     seenEventIds: new Set(notifEvents.map((e) => e.id)),
     notifiedOutageKeys: new Set<string>(),
   });
@@ -220,6 +231,9 @@ export default function App() {
       offlineNotifyDelaySec: clampOfflineNotifyDelaySec(next.offlineNotifyDelaySec),
     };
     setNotifPrefs(normalized);
+    if (normalized.notifyAdminNotice === false) {
+      setLivePopups((prev) => prev.filter((item) => item.event.type !== 'admin_broadcast'));
+    }
     try {
       localStorage.setItem('speednet_network_notif_prefs', JSON.stringify(normalized));
     } catch {
@@ -248,16 +262,61 @@ export default function App() {
   );
   const messageTemplatesRef = useRef(autoPushConfig.messageTemplates);
   messageTemplatesRef.current = autoPushConfig.messageTemplates;
+  const timePeriodsRef = useRef(autoPushConfig.timePeriods);
+  timePeriodsRef.current = autoPushConfig.timePeriods;
+  const inAppPopupsAllowedRef = useRef(
+    autoPushConfig.inAppPopupsEnabled !== false && !inAppPopupsPaused
+  );
+  inAppPopupsAllowedRef.current =
+    autoPushConfig.inAppPopupsEnabled !== false && !inAppPopupsPaused;
+
+  const currentEmployeeRef = useRef<EmployeePublic | null>(employee);
+  currentEmployeeRef.current = employee;
+  const latestTjBoxesRef = useRef<PonTjBox[]>(tjBoxes);
+  latestTjBoxesRef.current = tjBoxes;
+  const latestPonsRef = useRef<PonGroup[]>(pons);
+  latestPonsRef.current = pons;
+
+  const enqueueLivePopups = useCallback((eventsToPopup: NetworkNotificationEvent[]) => {
+    if (!inAppPopupsAllowedRef.current || eventsToPopup.length === 0) return;
+    const emp = currentEmployeeRef.current;
+    const cfg = autoPushConfigRef.current;
+    const filteredEvents = eventsToPopup.filter((ev) => {
+      if (ev.type === 'admin_broadcast' && notifPrefsRef.current.notifyAdminNotice === false) {
+        return false;
+      }
+      const kind = resolveNetworkEventNotificationKind(ev);
+      return isNotificationKindAllowedForEmployee(emp, kind, cfg);
+    });
+    if (filteredEvents.length === 0) return;
+    const now = Date.now();
+    const freshItems: LiveAlertPopupItem[] = filteredEvents.slice(0, 4).map((ev, idx) => ({
+      id: `${ev.id}::${now}::${idx}`,
+      event: ev,
+      createdAtMs: now,
+      durationMs:
+        ev.type === 'connection_down' || ev.messageTemplate === 'connection_still_offline'
+          ? 12_000
+          : 8_500,
+    }));
+    setLivePopups((prev) => [...freshItems, ...prev].slice(0, 6));
+  }, []);
+
+  const dismissLivePopup = useCallback((id: string) => {
+    setLivePopups((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const dismissAllLivePopups = useCallback(() => {
+    setLivePopups([]);
+  }, []);
 
   const processNetworkTelemetryUpdate = useCallback(
     (params: {
       nextSessions: MikrotikSession[];
-      nextOnus?: VsolOnuRecord[];
       nextCustomers: Customer[];
       serverEvents?: NetworkNotificationEvent[];
     }) => {
-      const { nextSessions, nextOnus = latestOltOnusRef.current, nextCustomers, serverEvents = [] } =
-        params;
+      const { nextSessions, nextCustomers, serverEvents = [] } = params;
       const state = prevTelemetryRef.current;
       const prefs = notifPrefsRef.current;
       const employeeRoutingEnabled = Boolean(
@@ -293,7 +352,6 @@ export default function App() {
       if (!state.initialized) {
         state.initialized = true;
         state.sessions = nextSessions;
-        state.onus = nextOnus;
         for (const s of nextSessions) {
           if (!s.online && s.offlineSince) {
             state.notifiedOutageKeys.add(buildSessionOutageKey(s.username, s.offlineSince));
@@ -307,7 +365,12 @@ export default function App() {
               ...portalServerEvents
                 .filter((s) => !existing.has(s.id))
                 .map((event) =>
-                  formatNetworkNotificationEvent(event, messageTemplatesRef.current)
+                  formatNetworkNotificationEvent(
+                    event,
+                    messageTemplatesRef.current,
+                    Date.now(),
+                    timePeriodsRef.current
+                  )
                 ),
               ...prev,
             ].slice(0, 60);
@@ -332,11 +395,11 @@ export default function App() {
       }
 
       const localDetected = detectNetworkTransitionEvents({
-        prevOnus: state.onus,
-        nextOnus,
         prevSessions: state.sessions,
         nextSessions,
         customers: nextCustomers,
+        tjBoxes: latestTjBoxesRef.current,
+        pons: latestPonsRef.current,
         alreadyNotifiedOutageKeys: state.notifiedOutageKeys,
         onlyPortalCustomers: true,
         prefs: {
@@ -356,23 +419,46 @@ export default function App() {
       }
 
       state.sessions = nextSessions;
-      state.onus = nextOnus;
 
+      const emp = currentEmployeeRef.current;
+      const cfg = autoPushConfigRef.current;
       const filteredServerEvents = portalServerEvents.filter((ev) => {
         if (ev.type === 'connection_down') {
           if (!prefs.notifyConnectionDown || activeScope === 'off') return false;
-          return true;
+          return isNotificationKindAllowedForEmployee(
+            emp,
+            resolveNetworkEventNotificationKind(ev),
+            cfg
+          );
         }
-        if (ev.type === 'connection_online' && !prefs.notifyConnectionOnline) return false;
+        if (ev.type === 'connection_online') {
+          if (!prefs.notifyConnectionOnline) return false;
+          return isNotificationKindAllowedForEmployee(emp, 'online', cfg);
+        }
+        if (ev.type === 'admin_broadcast') {
+          if (prefs.notifyAdminNotice === false) return false;
+          return isNotificationKindAllowedForEmployee(emp, 'admin_notice', cfg);
+        }
         if (ev.type === 'db_high' && !prefs.notifyHighDb) return false;
         return true;
       });
 
+      const allowedLocalDetected = localDetected.filter((ev) =>
+        isNotificationKindAllowedForEmployee(emp, resolveNetworkEventNotificationKind(ev), cfg)
+      );
+
       const combinedFresh: NetworkNotificationEvent[] = [];
-      for (const ev of [...localDetected, ...filteredServerEvents]) {
+      for (const ev of [...allowedLocalDetected, ...filteredServerEvents]) {
         if (state.seenEventIds.has(ev.id)) continue;
         state.seenEventIds.add(ev.id);
-        combinedFresh.push(formatNetworkNotificationEvent(ev, messageTemplatesRef.current));
+        combinedFresh.push(
+          formatNetworkNotificationEvent(
+            ev,
+            messageTemplatesRef.current,
+            Date.now(),
+            timePeriodsRef.current
+          )
+        );
       }
 
       if (combinedFresh.length === 0) return;
@@ -384,23 +470,27 @@ export default function App() {
       });
       setUnreadNotifIds((prev) => [...combinedFresh.map((e) => e.id), ...prev].slice(0, 60));
 
+      // Pop up live right-side notification cards inside the software & Network Diagram
+      enqueueLivePopups(combinedFresh);
+
+      if (prefs.soundEnabled) {
+        const topSeverity = combinedFresh.some((e) => e.severity === 'critical')
+          ? 'critical'
+          : combinedFresh.some((e) => e.severity === 'warning')
+            ? 'warning'
+            : 'success';
+        playAlertChime(topSeverity);
+      }
+
       if (prefs.enabled) {
         // Dispatch native Windows & Mobile OS notifications (capped at 5 per tick to avoid flood)
         const toDispatch = combinedFresh.slice(0, 5);
         for (const ev of toDispatch) {
           void showOsNotification(ev);
         }
-        if (prefs.soundEnabled) {
-          const topSeverity = toDispatch.some((e) => e.severity === 'critical')
-            ? 'critical'
-            : toDispatch.some((e) => e.severity === 'warning')
-              ? 'warning'
-              : 'success';
-          playAlertChime(topSeverity);
-        }
       }
     },
-    [persistNotifEvents]
+    [enqueueLivePopups, persistNotifEvents]
   );
 
   // Sync Tailwind v4 .dark class on <html>
@@ -447,7 +537,6 @@ export default function App() {
           }
         }
         setMikrotikSessions(data.mikrotikSessions || []);
-        setOltOnus(data.oltOnus || []);
         setNetworkSummary(data.networkSummary);
         setReferenceDate(data.referenceDate || getLocalISODate());
         if (Array.isArray(data.broadcasts)) {
@@ -455,7 +544,6 @@ export default function App() {
         }
         processNetworkTelemetryUpdate({
           nextSessions: data.mikrotikSessions || [],
-          nextOnus: data.oltOnus || [],
           nextCustomers: data.customers,
           serverEvents: data.networkEvents || [],
         });
@@ -469,13 +557,7 @@ export default function App() {
   );
 
   const selectSection = useCallback((sec: NavSection) => {
-    if (sec === 'notifications') {
-      previousSectionBeforeNotifications.current =
-        activeSection === 'notifications' ? 'dashboard' : activeSection;
-      setNotifDrawerOpen(true);
-    } else {
-      setNotifDrawerOpen(false);
-    }
+    setNotifDrawerOpen(false);
     setActiveSection(sec);
     if (sec === 'dueAlert') setDueBucketFilter('all');
     try {
@@ -486,7 +568,7 @@ export default function App() {
     } catch {
       // ignore history restrictions
     }
-  }, [activeSection]);
+  }, []);
 
   const handleAuthSuccess = useCallback(
     (emp: EmployeePublic) => {
@@ -500,14 +582,7 @@ export default function App() {
       );
       const firstPermitted = NAV_ITEMS.find((item) => emp.permissions[item.id]);
       const nextSection = hashItem ? hashItem.id : firstPermitted ? firstPermitted.id : 'dashboard';
-      if (nextSection === 'notifications') {
-        previousSectionBeforeNotifications.current =
-          NAV_ITEMS.find((item) => item.id !== 'notifications' && emp.permissions[item.id])?.id ||
-          'dashboard';
-        setNotifDrawerOpen(true);
-      } else {
-        setNotifDrawerOpen(false);
-      }
+      setNotifDrawerOpen(false);
       setActiveSection(nextSection);
       void loadPortalData();
     },
@@ -517,7 +592,21 @@ export default function App() {
   const loadAuthStatus = useCallback(async () => {
     setAuthLoading(true);
     try {
-      const status = await api.getAuthStatus();
+      let status: Awaited<ReturnType<typeof api.getAuthStatus>> | null = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          status = await api.getAuthStatus();
+          break;
+        } catch {
+          if (attempt === 0) {
+            await new Promise((r) => window.setTimeout(r, 450));
+          }
+        }
+      }
+      if (!status) {
+        setNeedsSetup(false);
+        return;
+      }
       setNeedsSetup(status.needsSetup);
       setSheetsWarning(status.sheetsWarning || null);
       if (status.employee) {
@@ -544,7 +633,6 @@ export default function App() {
       setAreas([]);
       setTjBoxes([]);
       setMikrotikSessions([]);
-      setOltOnus([]);
       setNetworkSummary(undefined);
       clearSensitiveLocalCaches();
       void loadAuthStatus();
@@ -566,7 +654,6 @@ export default function App() {
     setPons([]);
     setAreas([]);
     setMikrotikSessions([]);
-    setOltOnus([]);
     setNetworkSummary(undefined);
     clearSensitiveLocalCaches();
     try {
@@ -579,10 +666,12 @@ export default function App() {
     void loadAuthStatus();
   }, [loadAuthStatus]);
 
-  // Alert count for sidebar badge (expired + expiring within 5 days)
+  // Alert count for sidebar badge (expired + expiring within 3 days)
   const alertCount = useMemo(() => {
     return customers.filter(
-      (c) => c.status !== 'Disabled' && getDaysUntilExpiry(c.expDate, referenceDate) <= 5
+      (c) =>
+        c.status !== 'Disabled' &&
+        getDaysUntilExpiry(c.expDate, referenceDate) <= UPCOMING_EXPIRY_ALERT_DAYS
     ).length;
   }, [customers, referenceDate]);
 
@@ -606,23 +695,10 @@ export default function App() {
         (prevCust.ponId !== res.customer.ponId || prevCust.tjNumber !== res.customer.tjNumber)
       ) {
         const key = `cust::${res.customer.id}`;
-        const matchedOnuIds = latestOltOnusRef.current
-          .filter(
-            (o) =>
-              (o.custId &&
-                res.customer.custId &&
-                o.custId.trim().toLowerCase() === res.customer.custId.trim().toLowerCase()) ||
-              (o.pppoeUsername &&
-                res.customer.pppoeUsername &&
-                o.pppoeUsername.trim().toLowerCase() ===
-                  res.customer.pppoeUsername.trim().toLowerCase())
-          )
-          .map((o) => `onu::${o.id}`);
         setNetworkDiagram((prev) => {
-          const keysToClear = [key, ...matchedOnuIds].filter((k) => Boolean(prev.positions?.[k]));
-          if (keysToClear.length === 0) return prev;
+          if (!prev.positions?.[key]) return prev;
           const nextPositions = { ...prev.positions };
-          for (const k of keysToClear) delete nextPositions[k];
+          delete nextPositions[key];
           return { ...prev, positions: nextPositions };
         });
       }
@@ -713,6 +789,9 @@ export default function App() {
         ...(optimistic.notifyConnectionOnline !== undefined
           ? { notifyConnectionOnline: optimistic.notifyConnectionOnline }
           : {}),
+        ...(optimistic.notifyAdminNotice !== undefined
+          ? { notifyAdminNotice: optimistic.notifyAdminNotice }
+          : {}),
         ...(optimistic.linkDownScope !== undefined
           ? { linkDownScope: optimistic.linkDownScope }
           : {}),
@@ -735,6 +814,9 @@ export default function App() {
           ...(res.autoPushConfig.notifyConnectionOnline !== undefined
             ? { notifyConnectionOnline: res.autoPushConfig.notifyConnectionOnline }
             : {}),
+          ...(res.autoPushConfig.notifyAdminNotice !== undefined
+            ? { notifyAdminNotice: res.autoPushConfig.notifyAdminNotice }
+            : {}),
           ...(res.autoPushConfig.linkDownScope !== undefined
             ? { linkDownScope: res.autoPushConfig.linkDownScope }
             : {}),
@@ -752,6 +834,7 @@ export default function App() {
             ...notifPrefsRef.current,
             notifyConnectionDown: previous.notifyConnectionDown,
             notifyConnectionOnline: previous.notifyConnectionOnline,
+            notifyAdminNotice: previous.notifyAdminNotice,
             linkDownScope: previous.linkDownScope,
             offlineNotifyDelaySec: previous.offlineNotifyDelaySec,
           });
@@ -923,7 +1006,6 @@ export default function App() {
       parentTjId?: string;
       parentSplitterPort?: number;
       splitterRatio?: string;
-      oltToTjMeters?: number;
       measuredPowerDbm?: number;
       coreColor?: string;
     }) => {
@@ -944,7 +1026,6 @@ export default function App() {
         parentTjId?: string | null;
         parentSplitterPort?: number | null;
         splitterRatio?: string | null;
-        oltToTjMeters?: number | null;
         measuredPowerDbm?: number | null;
         coreColor?: string | null;
       }
@@ -988,7 +1069,6 @@ export default function App() {
       unassign?: boolean;
       area?: string;
       tjNumber?: string;
-      oltToTjMeters?: number;
       tjDistanceMeters?: number;
       manualPowerDbm?: number | null;
       fiberCoreColor?: string | null;
@@ -1009,15 +1089,9 @@ export default function App() {
   );
 
   const handleOpenNotificationDrawer = useCallback(() => setNotifDrawerOpen(true), []);
-  const handleNotificationDrawerOpenChange = useCallback(
-    (open: boolean) => {
-      setNotifDrawerOpen(open);
-      if (!open && activeSection === 'notifications') {
-        selectSection(previousSectionBeforeNotifications.current);
-      }
-    },
-    [activeSection, selectSection]
-  );
+  const handleNotificationDrawerOpenChange = useCallback((open: boolean) => {
+    setNotifDrawerOpen(open);
+  }, []);
 
   const handleSaveDiagramConfig = useCallback(
     async (patch: Partial<NetworkDiagramConfig>, successMsg?: string) => {
@@ -1048,7 +1122,27 @@ export default function App() {
       if (fresh.length === 0) return;
       persistSeenBroadcastIds();
 
-      const freshEvents = fresh.map(broadcastToEvent);
+      const prefs = notifPrefsRef.current;
+      const emp = currentEmployeeRef.current;
+      const cfg = autoPushConfigRef.current;
+      const allowedFresh = fresh.filter((bc) => {
+        const kind = resolveBroadcastNotificationKind(bc);
+        if (kind === 'admin_notice' && prefs.notifyAdminNotice === false) return false;
+        return isNotificationKindAllowedForEmployee(emp, kind, cfg);
+      });
+
+      if (allowedFresh.length === 0) {
+        if (
+          prefs.notifyAdminNotice === false ||
+          !isNotificationKindAllowedForEmployee(emp, 'admin_notice', cfg)
+        ) {
+          setLivePopups((prev) => prev.filter((item) => item.event.type !== 'admin_broadcast'));
+        }
+        return;
+      }
+
+      const freshEvents = allowedFresh.map(broadcastToEvent);
+
       setNotifEvents((prev) => {
         const existing = new Set(prev.map((e) => e.id));
         const nextList = [...freshEvents.filter((e) => !existing.has(e.id)), ...prev].slice(0, 60);
@@ -1059,9 +1153,9 @@ export default function App() {
 
       if (!triggerAlerts) return;
 
-      const latest = fresh[0];
+      enqueueLivePopups(freshEvents);
+      const latest = allowedFresh[0];
       showToast(`📢 ${latest.title}: ${latest.body}`);
-      const prefs = notifPrefsRef.current;
       if (getOsNotificationSupport().permission === 'granted') {
         for (const ev of freshEvents.slice(0, 3)) {
           void showOsNotification(ev);
@@ -1147,26 +1241,37 @@ export default function App() {
       if (p.broadcastId) {
         seenBroadcastIdsRef.current.add(p.broadcastId);
         persistSeenBroadcastIds();
-        const ev = broadcastToEvent({
+        const syntheticRecord: AdminBroadcastRecord = {
           id: p.broadcastId,
           title: p.title || 'SpeedNet Rupsha Alert',
           body: p.body || '',
           priority: p.priority || 'info',
           targetMode: 'all',
-          sentById: 'admin',
+          sentById: String(p.broadcastId).startsWith('auto-') ? 'system-auto' : 'admin',
           sentByName: p.sentByName || 'Admin',
           createdAt: p.timestamp || new Date().toISOString(),
-        });
-        setNotifEvents((prev) => {
-          if (prev.some((x) => x.id === ev.id)) return prev;
-          const next = [ev, ...prev].slice(0, 60);
-          persistNotifEvents(next);
-          return next;
-        });
-        setUnreadNotifIds((prev) => (prev.includes(ev.id) ? prev : [ev.id, ...prev].slice(0, 60)));
-        showToast(`📢 ${ev.title}`);
-        if (notifPrefsRef.current.soundEnabled) {
-          playAlertChime(ev.severity);
+        };
+        const pushKind = resolveBroadcastNotificationKind(syntheticRecord);
+        const allowPush =
+          !(pushKind === 'admin_notice' && notifPrefsRef.current.notifyAdminNotice === false) &&
+          isNotificationKindAllowedForEmployee(
+            currentEmployeeRef.current,
+            pushKind,
+            autoPushConfigRef.current
+          );
+        if (allowPush) {
+          const ev = broadcastToEvent(syntheticRecord);
+          setNotifEvents((prev) => {
+            if (prev.some((x) => x.id === ev.id)) return prev;
+            const next = [ev, ...prev].slice(0, 60);
+            persistNotifEvents(next);
+            return next;
+          });
+          setUnreadNotifIds((prev) => (prev.includes(ev.id) ? prev : [ev.id, ...prev].slice(0, 60)));
+          showToast(`📢 ${ev.title}`);
+          if (notifPrefsRef.current.soundEnabled) {
+            playAlertChime(ev.severity);
+          }
         }
       }
       void api
@@ -1237,19 +1342,12 @@ export default function App() {
             const nextSessions = Array.isArray(snap.mikrotikSessions)
               ? snap.mikrotikSessions
               : [];
-            const nextOnus = Array.isArray(snap.oltOnus)
-              ? snap.oltOnus
-              : latestOltOnusRef.current;
             setMikrotikSessions(nextSessions);
-            if (Array.isArray(snap.oltOnus)) {
-              setOltOnus(snap.oltOnus);
-            }
             if (snap.networkSummary) {
               setNetworkSummary(snap.networkSummary);
             }
             processNetworkTelemetryUpdate({
               nextSessions,
-              nextOnus,
               nextCustomers: latestCustomersRef.current,
               serverEvents: snap.networkEvents || [],
             });
@@ -1276,7 +1374,7 @@ export default function App() {
     };
   }, [employee, processNetworkTelemetryUpdate]);
 
-  // Auto-fetch live status periodically when MikroTik / OLT API is connected or Live Notifications are ON
+  // Auto-fetch live status periodically when MikroTik API is connected or Live Notifications are ON
   useEffect(() => {
     if (!employee) return;
     const hasPullApi =
@@ -1315,7 +1413,6 @@ export default function App() {
         const data = await api.getPortalData(shouldRefreshNetwork);
         setCustomers(data.customers);
         setMikrotikSessions(data.mikrotikSessions || []);
-        setOltOnus(data.oltOnus || []);
         setNetworkSummary(data.networkSummary);
         if (data.autoPushConfig) {
           if (!sameAutoPushConfig(autoPushConfigRef.current, data.autoPushConfig)) {
@@ -1329,7 +1426,6 @@ export default function App() {
         }
         processNetworkTelemetryUpdate({
           nextSessions: data.mikrotikSessions || [],
-          nextOnus: data.oltOnus || [],
           nextCustomers: data.customers,
           serverEvents: data.networkEvents || [],
         });
@@ -1356,13 +1452,9 @@ export default function App() {
       const res = await api.syncNetworkDashboardNow();
       setCustomers(res.customers);
       setMikrotikSessions(res.mikrotikSessions);
-      if (Array.isArray(res.oltOnus)) {
-        setOltOnus(res.oltOnus);
-      }
       setNetworkSummary(res.networkSummary);
       processNetworkTelemetryUpdate({
         nextSessions: res.mikrotikSessions,
-        nextOnus: Array.isArray(res.oltOnus) ? res.oltOnus : latestOltOnusRef.current,
         nextCustomers: res.customers,
         serverEvents: res.networkEvents || [],
       });
@@ -1399,6 +1491,91 @@ export default function App() {
 
   const canAccessActive = employee.permissions[activeSection];
 
+  const sharedNotificationProps = {
+    employee,
+    employees,
+    prefs: notifPrefs,
+    onUpdatePrefs: handleUpdateNotifPrefs,
+    autoPushConfig,
+    onUpdateAutoPushConfig: handleUpdateAutoPushConfig,
+    events: notifEvents,
+    unreadCount: unreadNotifIds.length,
+    onMarkAllRead: () => setUnreadNotifIds([]),
+    onClearEvents: () => {
+      setNotifEvents([]);
+      setUnreadNotifIds([]);
+      persistNotifEvents([]);
+    },
+    onAddLocalEvent: (ev: NetworkNotificationEvent) => {
+      const formatted = formatNetworkNotificationEvent(
+        ev,
+        messageTemplatesRef.current,
+        Date.now(),
+        timePeriodsRef.current
+      );
+      prevTelemetryRef.current.seenEventIds.add(formatted.id);
+      setNotifEvents((prev) => {
+        const next = [formatted, ...prev].slice(0, 60);
+        persistNotifEvents(next);
+        return next;
+      });
+      enqueueLivePopups([formatted]);
+    },
+    mikrotikSessions,
+    customers,
+    tjBoxes,
+    pons,
+    onToggleCustomerLinkDownAlert: handleToggleCustomerLinkDownAlert,
+    broadcasts,
+    pushDevices,
+    registeredDevicesCount,
+    pushVapidKey,
+    pushDeviceRegistered,
+    onPushDevicesChanged: (
+      nextDevices: PushDevicePublic[],
+      count: number,
+      isReg?: boolean
+    ) => {
+      setPushDevices(nextDevices);
+      setRegisteredDevicesCount(count);
+      if (typeof isReg === 'boolean') {
+        setPushDeviceRegistered(isReg);
+      }
+    },
+    onBroadcastSent: (
+      record: AdminBroadcastRecord,
+      nextDevices: PushDevicePublic[],
+      count: number
+    ) => {
+      seenBroadcastIdsRef.current.add(record.id);
+      persistSeenBroadcastIds();
+      setBroadcasts((prev) =>
+        [record, ...prev.filter((b) => b.id !== record.id)].slice(0, 60)
+      );
+      setPushDevices(nextDevices);
+      setRegisteredDevicesCount(count);
+      const ev = broadcastToEvent(record);
+      setNotifEvents((prev) => {
+        const next = [ev, ...prev.filter((e) => e.id !== ev.id)].slice(0, 60);
+        persistNotifEvents(next);
+        return next;
+      });
+      showToast(
+        `📢 ব্রডকাস্ট পাঠানো হয়েছে (${record.delivery?.pushDelivered ?? 0}টি ডিভাইসে Push)`
+      );
+    },
+    onDeleteBroadcast: async (id: string) => {
+      const res = await api.deleteBroadcastNotification(id);
+      setBroadcasts(res.broadcasts);
+    },
+    onOpenMikrotik: employee.permissions.mikrotik
+      ? () => selectSection('mikrotik')
+      : undefined,
+    onOpenDiagram: employee.permissions.networkDiagram
+      ? () => selectSection('networkDiagram')
+      : undefined,
+  };
+
   return (
     <div className="portal-canvas min-h-screen flex text-slate-900 dark:text-slate-100">
       <Sidebar
@@ -1406,6 +1583,7 @@ export default function App() {
         onSelectSection={selectSection}
         employee={employee}
         alertCount={alertCount}
+        notifBadgeCount={unreadNotifIds.length}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
       />
@@ -1418,73 +1596,15 @@ export default function App() {
           refreshing={refreshing}
           notificationSlot={
             <NotificationCenter
-              employee={employee}
-              employees={employees}
-              prefs={notifPrefs}
-              onUpdatePrefs={handleUpdateNotifPrefs}
-              autoPushConfig={autoPushConfig}
-              onUpdateAutoPushConfig={handleUpdateAutoPushConfig}
-              events={notifEvents}
-              unreadCount={unreadNotifIds.length}
-              onMarkAllRead={() => setUnreadNotifIds([])}
-              onClearEvents={() => {
-                setNotifEvents([]);
-                setUnreadNotifIds([]);
-                persistNotifEvents([]);
-              }}
-              onAddLocalEvent={(ev) => {
-                prevTelemetryRef.current.seenEventIds.add(ev.id);
-                setNotifEvents((prev) => {
-                  const next = [ev, ...prev].slice(0, 60);
-                  persistNotifEvents(next);
-                  return next;
-                });
-              }}
-              oltOnus={oltOnus}
-              mikrotikSessions={mikrotikSessions}
-              customers={customers}
-              onToggleCustomerLinkDownAlert={handleToggleCustomerLinkDownAlert}
-              broadcasts={broadcasts}
-              pushDevices={pushDevices}
-              registeredDevicesCount={registeredDevicesCount}
-              pushVapidKey={pushVapidKey}
-              pushDeviceRegistered={pushDeviceRegistered}
-              onPushDevicesChanged={(nextDevices, count, isReg) => {
-                setPushDevices(nextDevices);
-                setRegisteredDevicesCount(count);
-                if (typeof isReg === 'boolean') {
-                  setPushDeviceRegistered(isReg);
-                }
-              }}
-              onBroadcastSent={(record, nextDevices, count) => {
-                seenBroadcastIdsRef.current.add(record.id);
-                persistSeenBroadcastIds();
-                setBroadcasts((prev) => [record, ...prev.filter((b) => b.id !== record.id)].slice(0, 60));
-                setPushDevices(nextDevices);
-                setRegisteredDevicesCount(count);
-                const ev = broadcastToEvent(record);
-                setNotifEvents((prev) => {
-                  const next = [ev, ...prev.filter((e) => e.id !== ev.id)].slice(0, 60);
-                  persistNotifEvents(next);
-                  return next;
-                });
-                showToast(`📢 ব্রডকাস্ট পাঠানো হয়েছে (${record.delivery?.pushDelivered ?? 0}টি ডিভাইসে Push)`);
-              }}
-              onDeleteBroadcast={async (id) => {
-                const res = await api.deleteBroadcastNotification(id);
-                setBroadcasts(res.broadcasts);
-              }}
-              onOpenMikrotik={
-                employee.permissions.mikrotik ? () => selectSection('mikrotik') : undefined
-              }
-              onOpenDiagram={
-                employee.permissions.networkDiagram
-                  ? () => selectSection('networkDiagram')
+              {...sharedNotificationProps}
+              mode="drawer"
+              onOpenFullPage={
+                employee.permissions.notifications && activeSection !== 'notifications'
+                  ? () => selectSection('notifications')
                   : undefined
               }
               externalOpen={notifDrawerOpen}
               onExternalOpenChange={handleNotificationDrawerOpenChange}
-              focusTemplates={activeSection === 'notifications'}
             />
           }
           onToggleTheme={() => setDarkMode((d) => !d)}
@@ -1511,8 +1631,6 @@ export default function App() {
                   receipts={receipts}
                   pons={pons}
                   areas={areas}
-                  mikrotikSessions={mikrotikSessions}
-                  networkSummary={networkSummary}
                   referenceDate={referenceDate}
                   onOpenWhatsApp={setWhatsAppPayload}
                   onNavigateDueBucket={(bucket) => {
@@ -1521,14 +1639,6 @@ export default function App() {
                       setActiveSection('dueAlert');
                     }
                   }}
-                  onOpenMikrotik={
-                    employee.permissions.mikrotik ? () => selectSection('mikrotik') : undefined
-                  }
-                  onOpenDiagram={
-                    employee.permissions.networkDiagram
-                      ? () => selectSection('networkDiagram')
-                      : undefined
-                  }
                 />
               )}
 
@@ -1548,6 +1658,10 @@ export default function App() {
                       : undefined
                   }
                 />
+              )}
+
+              {activeSection === 'notifications' && (
+                <NotificationCenter {...sharedNotificationProps} mode="page" />
               )}
 
               {activeSection === 'paidCustomers' && (
@@ -1571,7 +1685,6 @@ export default function App() {
                   areas={areas}
                   tjBoxes={tjBoxes}
                   mikrotikSessions={mikrotikSessions}
-                  oltOnus={oltOnus}
                   referenceDate={referenceDate}
                   autoPushConfig={autoPushConfig}
                   notifPrefs={notifPrefs}
@@ -1625,7 +1738,6 @@ export default function App() {
                   areas={areas}
                   tjBoxes={tjBoxes}
                   mikrotikSessions={mikrotikSessions}
-                  oltOnus={oltOnus}
                   networkDiagram={networkDiagram}
                   networkSummary={networkSummary}
                   liveStreamConnected={liveStreamConnected}
@@ -1672,6 +1784,42 @@ export default function App() {
                     employee.permissions.pon ? () => selectSection('pon') : undefined
                   }
                   onOpenWhatsApp={setWhatsAppPayload}
+                  locateTarget={diagramLocateTarget}
+                  livePopupsEnabled={autoPushConfig.inAppPopupsEnabled !== false && !inAppPopupsPaused}
+                  onToggleLivePopups={() => setInAppPopupsPaused((v) => !v)}
+                  onPreviewLivePopup={() => {
+                    const sampleCust = customers[0];
+                    const fiber = resolveCustomerFiberCoreDetails(sampleCust, tjBoxes, pons);
+                    const nowIso = new Date().toISOString();
+                    const startedIso = new Date(Date.now() - 12 * 60 * 1000).toISOString();
+                    const sample = formatNetworkNotificationEvent(
+                      {
+                        id: `preview-popup-${Date.now()}`,
+                        type: 'connection_down',
+                        severity: 'critical',
+                        title: '',
+                        body: '',
+                        customerId: sampleCust?.id,
+                        customerName: sampleCust?.name || 'Sample Customer',
+                        pppoeUsername: sampleCust?.pppoeUsername || sampleCust?.custId || 'user@sp',
+                        area: sampleCust?.area || 'Rupsha',
+                        ponPort: fiber.ponPort || 'PON-1',
+                        tjLabel: fiber.tjLabel || sampleCust?.tjNumber || 'TJ-01',
+                        tjCoreColor: fiber.tjCoreColor || 'C1 · Blue',
+                        fiberCoreColor: fiber.fiberCoreColor || 'C3 · Green',
+                        splitterPort: fiber.splitterPort || 2,
+                        outageStartedAt: startedIso,
+                        downTime: '12m',
+                        statusLabel: 'PPPoE Offline',
+                        timestamp: nowIso,
+                      },
+                      autoPushConfig.messageTemplates,
+                      Date.now(),
+                      autoPushConfig.timePeriods
+                    );
+                    enqueueLivePopups([sample]);
+                    if (notifPrefs.soundEnabled) playAlertChime('critical');
+                  }}
                 />
               )}
 
@@ -1707,7 +1855,11 @@ export default function App() {
               )}
 
               {activeSection === 'discord' && (
-                <DiscordView customers={customers} referenceDate={referenceDate} />
+                <DiscordView
+                  customers={customers}
+                  referenceDate={referenceDate}
+                  autoPushConfig={autoPushConfig}
+                />
               )}
 
               {activeSection === 'employees' && (
@@ -1744,6 +1896,24 @@ export default function App() {
       />
 
       <OfflineIndicator />
+
+      {/* Right-Side In-App Live Notification Popups (Software & Network Diagram) */}
+      <LiveAlertPopupStack
+        popups={livePopups}
+        onDismiss={dismissLivePopup}
+        onDismissAll={dismissAllLivePopups}
+        onLocateCustomer={
+          employee.permissions.networkDiagram
+            ? (ev) => {
+                const query = ev.pppoeUsername || ev.customerName || '';
+                if (query) {
+                  setDiagramLocateTarget({ query, nonce: Date.now() });
+                  selectSection('networkDiagram');
+                }
+              }
+            : undefined
+        }
+      />
 
       {/* Toast Feedback */}
       {toast && (

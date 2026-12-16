@@ -1,6 +1,7 @@
 import type {
   AutoPushConfig,
   Customer,
+  DiscordNetworkWebhookConfig,
   EmployeeRole,
   MikrotikSession,
   NetworkNotificationEventItem,
@@ -10,9 +11,8 @@ import type {
   PonGroup,
   PonTjBox,
   SectionPermissions,
-  VsolOnuRecord,
 } from '../src/types/portal';
-import type { StoredMikrotikConfig, StoredOltConfig, StoredOltDevice } from './networkApi';
+import type { StoredMikrotikConfig } from './networkApi';
 import type {
   StoredBroadcastNotification,
   StoredPushSubscription,
@@ -60,11 +60,9 @@ export interface PortalDatabase {
   appsScriptUrl?: string;
   discordWebhook?: DiscordWebhookConfig;
   discordExpiredWebhook?: DiscordWebhookConfig;
+  discordNetworkWebhook?: DiscordNetworkWebhookConfig;
   mikrotikConfig?: StoredMikrotikConfig;
-  oltConfig?: StoredOltConfig;
-  olts?: StoredOltDevice[];
   mikrotikSessions?: MikrotikSession[];
-  oltOnus?: VsolOnuRecord[];
   customers: Customer[];
   receipts: PaymentReceipt[];
   employees: StoredEmployee[];
@@ -90,7 +88,6 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     pon: true,
     networkDiagram: true,
     mikrotik: true,
-    olt: true,
     dataUpload: true,
     appsScript: true,
     discord: true,
@@ -106,7 +103,6 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     pon: true,
     networkDiagram: true,
     mikrotik: false,
-    olt: false,
     dataUpload: false,
     appsScript: false,
     discord: false,
@@ -122,7 +118,6 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     pon: true,
     networkDiagram: true,
     mikrotik: false,
-    olt: false,
     dataUpload: false,
     appsScript: false,
     discord: false,
@@ -138,7 +133,6 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     pon: true,
     networkDiagram: true,
     mikrotik: true,
-    olt: true,
     dataUpload: false,
     appsScript: false,
     discord: false,

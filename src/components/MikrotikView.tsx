@@ -9,8 +9,10 @@ import {
   Clock,
   Copy,
   Cpu,
+  Database,
   KeyRound,
   Lock,
+  Power,
   Radio,
   RefreshCw,
   Router,
@@ -18,6 +20,7 @@ import {
   Search,
   Server,
   ShieldCheck,
+  Smartphone,
   Terminal,
   Trash2,
   Upload,
@@ -28,10 +31,18 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import {
+  clearMikrotikVaultCredentials,
+  getMikrotikVaultStatus,
+  loadMikrotikVaultCredentials,
+  saveMikrotikVaultCredentials,
+  type DeviceVaultStatus,
+} from '../utils/deviceVault';
+import {
   buildPortalMikrotikCustomerRows,
   formatCombinedBpsRate,
   formatDowntimeDuration,
 } from '../utils/network';
+import { RouterWebAccessChips } from './CustomerTelemetryInline';
 import type {
   Customer,
   MikrotikConnectionMode,
@@ -40,6 +51,7 @@ import type {
   MikrotikSession,
   MikrotikStatusSnapshot,
   MikrotikSyslogTopic,
+  NeonPostgresStatusSnapshot,
 } from '../types/portal';
 
 export interface MikrotikViewProps {
@@ -133,6 +145,19 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [togglingAlertCustId, setTogglingAlertCustId] = useState<string | null>(null);
 
+  // Encrypted Device-Local Secret Vault & Neon PostgreSQL Live Store state
+  const [saveToDeviceVault, setSaveToDeviceVault] = useState(true);
+  const [vaultStatus, setVaultStatus] = useState<DeviceVaultStatus>({
+    supported: false,
+    hasCredentials: false,
+    storagePersisted: false,
+    routerName: '',
+    apiUrlPreview: '',
+    updatedAt: null,
+  });
+  const [neonStatus, setNeonStatus] = useState<NeonPostgresStatusSnapshot | null>(null);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+
   // Table search
   const [search, setSearch] = useState('');
 
@@ -193,6 +218,8 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
 
   useEffect(() => {
     void loadStatus(true);
+    void getMikrotikVaultStatus().then(setVaultStatus).catch(() => {});
+    void api.getNeonStatus().then(setNeonStatus).catch(() => {});
   }, [loadStatus]);
 
   // Keep live logs, stream state, ping latency, and sessions fresh without resetting unsaved form edits
@@ -256,6 +283,13 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     setBusy('save');
     setFeedback(null);
     try {
+      let resolvedPassword = password || undefined;
+      if (!resolvedPassword && vaultStatus.hasCredentials) {
+        const storedVault = await loadMikrotikVaultCredentials();
+        if (storedVault?.password) {
+          resolvedPassword = storedVault.password;
+        }
+      }
       const res = await api.saveMikrotikConfig({
         mode,
         routerName: routerName.trim() || 'SpeedNet Core MikroTik',
@@ -263,7 +297,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
         apiPort: parsedApiPort,
         useSsl,
         username: username.trim(),
-        password: password || undefined,
+        password: resolvedPassword,
         autoSyncEnabled,
         realTimePushEnabled,
         triggerPppoeAlert,
@@ -274,13 +308,111 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
         syslogPort: parsedSyslogPort,
         syslogTopics,
         pollingIntervalSec,
+        storageMode: saveToDeviceVault ? 'device' : 'local',
       });
+
+      if (saveToDeviceVault && apiUrl.trim()) {
+        try {
+          const nextVault = await saveMikrotikVaultCredentials({
+            mode,
+            routerName: routerName.trim() || 'SpeedNet Core MikroTik',
+            apiUrl: apiUrl.trim(),
+            apiPort: parsedApiPort,
+            useSsl,
+            username: username.trim(),
+            password: resolvedPassword || '',
+            autoSyncEnabled,
+            realTimePushEnabled,
+            triggerPppoeAlert,
+            triggerNetwatchAlert,
+            triggerBandwidthTelemetry,
+            syslogEnabled,
+            syslogHost: syslogHost.trim(),
+            syslogPort: parsedSyslogPort,
+            syslogTopics,
+            pollingIntervalSec,
+          });
+          setVaultStatus(nextVault);
+        } catch {
+          // Non-fatal if browser blocks IndexedDB
+        }
+      }
+
       setPassword('');
       hydrateFromSnapshot(res.snapshot, true);
       setFeedback({ type: 'ok', text: res.message });
       onNetworkUpdated?.();
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'সেভ ব্যর্থ।' });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleTogglePower = async () => {
+    if (!status?.configured) return;
+    const nextEnabled = Boolean(status.paused);
+    setBusy('power');
+    setFeedback(null);
+    try {
+      const res = await api.setMikrotikPower(nextEnabled);
+      hydrateFromSnapshot(res.snapshot, false);
+      setFeedback({ type: 'ok', text: res.message });
+      onNetworkUpdated?.();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'পাওয়ার স্টেট পরিবর্তন করা যায়নি।',
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleReconnectFromVault = async () => {
+    setBusy('vault-connect');
+    setFeedback(null);
+    try {
+      const creds = await loadMikrotikVaultCredentials();
+      if (!creds) {
+        setFeedback({
+          type: 'err',
+          text: 'এই ডিভাইসের App Vault-এ কোনো সেভ করা MikroTik ক্রেডেনশিয়াল পাওয়া যায়নি।',
+        });
+        return;
+      }
+      const res = await api.saveMikrotikConfig({
+        ...creds,
+        storageMode: 'device',
+      });
+      hydrateFromSnapshot(res.snapshot, true);
+      setFeedback({
+        type: 'ok',
+        text: 'এনক্রিপ্টেড Device Vault থেকে MikroTik API সফলভাবে রিকানেক্ট হয়েছে!',
+      });
+      onNetworkUpdated?.();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Device Vault থেকে কানেক্ট ব্যর্থ।',
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleTestNeonDb = async () => {
+    setBusy('neon-test');
+    setFeedback(null);
+    try {
+      const res = await api.testNeonConnection();
+      setNeonStatus(res.snapshot);
+      setFeedback({ type: res.ok ? 'ok' : 'err', text: res.message });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Neon PostgreSQL টেস্ট ব্যর্থ।',
+      });
     } finally {
       setBusy(null);
     }
@@ -372,18 +504,24 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
   const handleClearConfig = async () => {
     setBusy('clear-config');
     setFeedback(null);
+    setConfirmDeleteOpen(false);
     try {
+      await clearMikrotikVaultCredentials().catch(() => {});
+      const nextVault = await getMikrotikVaultStatus().catch(() => vaultStatus);
+      setVaultStatus(nextVault);
       const res = await api.clearMikrotikConfig();
       hydrateFromSnapshot(res.snapshot, true);
       setLiveTestInfo(null);
       setPassword('');
       setFeedback({
         type: 'ok',
-        text: res.message || 'MikroTik রাউটার ডিসকানেক্ট ও কনফিগারেশন রিসেট করা হয়েছে।',
+        text:
+          res.message ||
+          'MikroTik API ক্রেডেনশিয়াল, সেশন এবং Device Vault সম্পূর্ণভাবে ডিলিট করা হয়েছে।',
       });
       onNetworkUpdated?.();
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'রিসেট ব্যর্থ।' });
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'ডিলিট ব্যর্থ।' });
     } finally {
       setBusy(null);
     }
@@ -471,6 +609,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     const cleanRouter = (routerName.trim() || status?.routerName || 'SpeedNet Core MikroTik').replace(/\r?\n/g, ' ');
     const cleanSecret = status?.webhookToken || '';
     return [
+      '# --- MikroTik API Credentials ---',
       `MIKROTIK_API_URL=${cleanUrl}`,
       `MIKROTIK_MODE=${mode}`,
       `MIKROTIK_ROUTER_NAME=${cleanRouter}`,
@@ -481,6 +620,15 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
       `MIKROTIK_INGEST_SECRET=${cleanSecret}`,
       `MIKROTIK_AUTO_SYNC=${String(autoSyncEnabled)}`,
       `MIKROTIK_POLLING_INTERVAL_SEC=${pollingIntervalSec}`,
+      `MIKROTIK_CONFIG_KEY=<RANDOM_32_CHAR_SECRET_KEY>`,
+      '',
+      '# --- Neon PostgreSQL Live Data Transfer (Vercel Recommended) ---',
+      `NEON_DATABASE_URL=postgresql://<user>:<password>@<ep-host>.neon.tech/neondb?sslmode=require`,
+      `NEON_ENABLED=true`,
+      '',
+      '# --- Discord Live Offline / Still-Offline / Online Webhook ---',
+      `DISCORD_NETWORK_WEBHOOK_URL=https://discord.com/api/webhooks/<ID>/<TOKEN>`,
+      `DISCORD_NETWORK_WEBHOOK_ENABLED=true`,
     ].join('\n');
   }, [
     apiUrl,
@@ -533,10 +681,11 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     (row) => row.connectionState === 'unlinked'
   ).length;
 
+  const isPaused = Boolean(status?.paused);
   const isApiConnected = Boolean(
-    (status?.configured && !status?.lastError) || (status?.sessions.length || 0) > 0
+    !isPaused && ((status?.configured && !status?.lastError) || (status?.sessions.length || 0) > 0)
   );
-  const isStreamListening = status?.streamStatus === 'listening';
+  const isStreamListening = !isPaused && status?.streamStatus === 'listening';
   const activeRouterInfo = liveTestInfo?.routerInfo || status?.routerInfo || null;
   const activeLatencyMs = liveTestInfo?.latencyMs ?? status?.lastPingMs ?? null;
 
@@ -560,32 +709,32 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold ${
-                status?.persistedVia === 'sheets'
-                  ? 'border-emerald-300/80 bg-emerald-50/90 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
-                  : status?.persistedVia === 'env'
-                    ? 'border-sky-300/80 bg-sky-50/90 text-sky-800 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-300'
-                    : 'border-amber-300/80 bg-amber-50/90 text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
-              }`}
-              title="Vercel ও ক্লাউড রিস্টার্টে সেটিংস সংরক্ষণ অবস্থা"
-            >
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-              {status?.persistedVia === 'sheets'
-                ? 'Local-only · Not Synced to Sheets'
-                : status?.persistedVia === 'env'
-                  ? 'Always Saved · Vercel Env'
-                  : status?.isServerless
-                    ? 'Vercel Env Vars Required'
-                    : 'Saved Locally · Not Synced to Sheets'}
-            </span>
+            {status?.configured && (
+              <button
+                type="button"
+                onClick={() => void handleTogglePower()}
+                disabled={busy !== null}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-extrabold transition-colors shadow-xs ${
+                  isPaused
+                    ? 'border-emerald-500/40 bg-emerald-600 hover:bg-emerald-700 text-white'
+                    : 'border-amber-400/60 bg-amber-50/90 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-300'
+                }`}
+              >
+                <Power className="h-3.5 w-3.5" />
+                {busy === 'power'
+                  ? 'Updating...'
+                  : isPaused
+                    ? 'Turn On (Connect)'
+                    : 'Turn Off (Disconnect)'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setVercelEnvModalOpen(true)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/85 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 px-3.5 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-200 transition-colors"
             >
               <Server className="h-3.5 w-3.5" />
-              Vercel Env Vars
+              Vercel + Neon Env
             </button>
             <button
               type="button"
@@ -594,7 +743,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors"
             >
               <Trash2 className="h-3.5 w-3.5 text-rose-500" />
-              Clear Cached Data
+              Clear Sessions
             </button>
           </div>
         </div>
@@ -618,16 +767,20 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 </p>
                 <p
                   className={`text-xs font-bold ${
-                    isApiConnected
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : 'text-slate-600 dark:text-slate-300'
+                    isPaused
+                      ? 'text-amber-700 dark:text-amber-300'
+                      : isApiConnected
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  {isApiConnected
-                    ? status?.isDemoPreview
-                      ? 'Connected (Sample Preview)'
-                      : 'Connected'
-                    : 'Disconnected'}
+                  {isPaused
+                    ? 'Turned Off (Disconnected)'
+                    : isApiConnected
+                      ? status?.isDemoPreview
+                        ? 'Connected (Sample Preview)'
+                        : 'Connected'
+                      : 'Not Configured'}
                 </p>
               </div>
             </div>
@@ -693,6 +846,97 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
               <Zap className="h-3 w-3" />
               {activeLatencyMs !== null ? `${activeLatencyMs}ms` : '--'}
             </span>
+          </div>
+        </div>
+
+        {/* Encrypted App Device Vault & Neon PostgreSQL Live Transfer Cards */}
+        <div className="mt-3 grid grid-cols-1 lg:grid-cols-2 gap-3">
+          <div className="rounded-xl bg-white/75 dark:bg-slate-800/60 border border-emerald-200/80 dark:border-emerald-800/60 px-3.5 py-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-slate-900 dark:text-white">
+                <Smartphone className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                Encrypted Device Secret Vault (App Only)
+              </span>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
+                  vaultStatus.hasCredentials
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-slate-200/80 dark:bg-slate-700 text-slate-500 dark:text-slate-300'
+                }`}
+              >
+                {vaultStatus.hasCredentials
+                  ? vaultStatus.storagePersisted
+                    ? 'AES-256 · Cache-Clear Safe'
+                    : 'AES-256 Saved'
+                  : 'Empty'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+              ফোন/ল্যাপটপ/পিসি-র এনক্রিপ্টেড App Vault (IndexedDB AES-256-GCM)-এ সিক্রেট সেভ থাকে। ক্যাশ ক্লিয়ার করলেও থাকবে, কিন্তু অ্যাপ বা ব্রাউজার আনইনস্টল করলে সম্পূর্ণ মুছে যাবে।
+            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={saveToDeviceVault}
+                  onChange={(e) => setSaveToDeviceVault(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-emerald-600"
+                />
+                Save secrets in this device&apos;s App Vault
+              </label>
+              <div className="flex items-center gap-1.5">
+                {vaultStatus.hasCredentials && (
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => void handleReconnectFromVault()}
+                    className="rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1 text-[10.5px] font-bold"
+                  >
+                    {busy === 'vault-connect' ? 'Connecting...' : 'Reconnect from Vault'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl bg-white/75 dark:bg-slate-800/60 border border-indigo-200/80 dark:border-indigo-800/60 px-3.5 py-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-slate-900 dark:text-white">
+                <Database className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                Neon PostgreSQL Live Data Transfer
+              </span>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
+                  neonStatus?.configured
+                    ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                    : 'bg-slate-200/80 dark:bg-slate-700 text-slate-500 dark:text-slate-300'
+                }`}
+              >
+                {neonStatus?.configured ? 'Configured' : 'Env Not Set'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+              {neonStatus?.configured
+                ? `Connected Host: ${neonStatus.host} / ${neonStatus.database} — লাইভ MikroTik সেশন, Webhook ও 2nd Still-Offline রিমাইন্ডার সরাসরি Neon PostgreSQL-এ ট্রান্সফার হচ্ছে।`
+                : 'Vercel-এ লাইভ MikroTik ও Discord Webhook ডেটা ট্রান্সফারের জন্য NEON_DATABASE_URL এনভায়রনমেন্ট ভ্যারিয়েবল সেট করুন।'}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void handleTestNeonDb()}
+                className="rounded-lg border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 px-2.5 py-1 text-[10.5px] font-bold text-indigo-700 dark:text-indigo-200"
+              >
+                {busy === 'neon-test' ? 'Testing...' : 'Test Neon Connection'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setVercelEnvModalOpen(true)}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[10.5px] font-bold text-slate-700 dark:text-slate-200"
+              >
+                Copy Env Variables
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1241,15 +1485,56 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => void handleClearConfig()}
-              disabled={busy !== null || !status?.configured}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/30 hover:bg-rose-100 disabled:opacity-50 px-3.5 py-2.5 text-xs font-bold text-rose-700 dark:text-rose-300 transition-colors"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              Disconnect
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {status?.configured && (
+                <button
+                  type="button"
+                  onClick={() => void handleTogglePower()}
+                  disabled={busy !== null}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2.5 text-xs font-bold transition-colors ${
+                    isPaused
+                      ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100'
+                      : 'border-amber-300 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100'
+                  }`}
+                >
+                  <Power className="h-3.5 w-3.5" />
+                  {isPaused ? 'Turn On (Reconnect)' : 'Turn Off (Disconnect)'}
+                </button>
+              )}
+
+              {!confirmDeleteOpen ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteOpen(true)}
+                  disabled={busy !== null || (!status?.configured && !vaultStatus.hasCredentials)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/30 hover:bg-rose-100 disabled:opacity-50 px-3.5 py-2.5 text-xs font-bold text-rose-700 dark:text-rose-300 transition-colors"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete API Permanently
+                </button>
+              ) : (
+                <div className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400 bg-rose-50 dark:bg-rose-950/60 px-2.5 py-1.5">
+                  <span className="text-[11px] font-bold text-rose-700 dark:text-rose-200">
+                    সব API ক্রেডেনশিয়াল মুছবেন?
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleClearConfig()}
+                    disabled={busy !== null}
+                    className="rounded-lg bg-rose-600 hover:bg-rose-700 text-white px-2.5 py-1 text-[11px] font-extrabold"
+                  >
+                    Yes, Delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteOpen(false)}
+                    className="rounded-lg bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </form>
@@ -1472,7 +1757,17 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                       </span>
                     </td>
                     <td className="py-2.5 px-3 font-mono text-slate-700 dark:text-slate-200">
-                      {s?.ipAddress || '--'}
+                      {s?.ipAddress ||
+                      matchedCustomer.routerWebIp ||
+                      matchedCustomer.routerWebPort !== undefined ||
+                      matchedCustomer.routerWebPassword ? (
+                        <RouterWebAccessChips
+                          customer={matchedCustomer}
+                          liveIp={s?.ipAddress}
+                        />
+                      ) : (
+                        '--'
+                      )}
                     </td>
                     <td className="py-2.5 px-3 font-mono font-semibold text-slate-700 dark:text-slate-200">
                       {totalSpeed}

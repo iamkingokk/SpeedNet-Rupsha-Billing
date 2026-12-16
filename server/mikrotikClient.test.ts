@@ -236,9 +236,7 @@ test('buildMikrotikPublicSnapshot & buildNetworkConnectionSummary reflect Hybrid
       realTimePushEnabled: true,
       pollingIntervalSec: 5,
       lastPingMs: 7,
-    },
-    undefined,
-    []
+    }
   );
   assert.equal(summary.mikrotikMode, 'hybrid');
   assert.equal(summary.mikrotikRealTime, true);
@@ -283,7 +281,7 @@ test('POST /api/mikrotik/webhook validates token and processes instant PPPoE on-
     const nwRes = await fetch(`${base}/api/mikrotik/webhook?token=mk_unit_webhook_secret_987654`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ event: 'netwatch-down', host: '192.168.10.2', target: 'OLT-POP-2' }),
+      body: JSON.stringify({ event: 'netwatch-down', host: '192.168.10.2', target: 'ROUTER-POP-2' }),
     });
     assert.equal(nwRes.status, 200);
     const nwJson = (await nwRes.json()) as { ok: boolean; event: string; snapshot: { recentLogs: Array<{ source: string; message: string }> } };

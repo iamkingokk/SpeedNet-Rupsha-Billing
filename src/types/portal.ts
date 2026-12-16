@@ -7,7 +7,6 @@ export type NavSection =
   | 'pon'
   | 'networkDiagram'
   | 'mikrotik'
-  | 'olt'
   | 'dataUpload'
   | 'appsScript'
   | 'discord'
@@ -23,7 +22,6 @@ export interface SectionPermissions {
   pon: boolean;
   networkDiagram: boolean;
   mikrotik: boolean;
-  olt: boolean;
   dataUpload: boolean;
   appsScript: boolean;
   discord: boolean;
@@ -64,8 +62,6 @@ export interface PonTjBox {
   parentSplitterPort?: number;
   /** Optional optical splitter ratio label (e.g. 1:4, 1:8, 1:16) */
   splitterRatio?: string;
-  /** Distance from OLT / PON port to this TJ box in meters */
-  oltToTjMeters?: number;
   /** Optional optical power meter reading (dBm) measured at the TJ splitter */
   measuredPowerDbm?: number;
   /** Fiber core color key for trunk feeding this TJ / splitter */
@@ -87,6 +83,8 @@ export interface EmployeePublic {
 
 export type CustomerStatus = 'Active' | 'Expired' | 'Disabled';
 
+export type RouterWebProtocol = 'http' | 'https';
+
 export interface Customer {
   id: string;
   custId: string;
@@ -102,9 +100,7 @@ export interface Customer {
   ponId?: string;
   area?: string;
   tjNumber?: string;
-  /** Distance from OLT/PON port to the TJ Box in meters */
-  oltToTjMeters?: number;
-  /** Distance from TJ Box to customer ONU in meters */
+  /** Distance from TJ Box to customer device in meters */
   tjDistanceMeters?: number;
   /** Manual optical power reading (dBm) entered on the diagram or customer form */
   manualPowerDbm?: number;
@@ -122,6 +118,14 @@ export interface Customer {
   pppoeUsername?: string;
   /** Optional ONU MAC address or GPON SN */
   onuMac?: string;
+  /** Optional static/override router management IP or host (when blank, uses live MikroTik IP) */
+  routerWebIp?: string;
+  /** Optional remote web login port for customer router (e.g. 2020, 8080, 8443) */
+  routerWebPort?: number;
+  /** Preferred protocol when routing to customer router web login ('http' or 'https') */
+  routerWebProtocol?: RouterWebProtocol;
+  /** Saved customer router web admin password (e.g. S1234567) */
+  routerWebPassword?: string;
   /** Optional last logout / disconnect timestamp from CSV/MikroTik */
   lastLogout?: string;
   lastPaymentDate?: string;
@@ -179,6 +183,8 @@ export interface MikrotikLiveLogItem {
 
 export interface MikrotikStatusSnapshot {
   configured: boolean;
+  /** True when user clicked Turn Off / Disconnect (keeps credentials saved but stops all polling/webhooks/syslog) */
+  paused?: boolean;
   apiUrl: string;
   username: string;
   hasPassword: boolean;
@@ -211,112 +217,12 @@ export interface MikrotikStatusSnapshot {
   routerInfo?: MikrotikRouterInfo | null;
   recentLogs?: MikrotikLiveLogItem[];
   isDemoPreview?: boolean;
-  persistedVia?: 'sheets' | 'env' | 'local';
+  persistedVia?: 'sheets' | 'env' | 'local' | 'neon' | 'device';
   isServerless?: boolean;
   hasEnvConfig?: boolean;
+  neonConfigured?: boolean;
   sessions: MikrotikSession[];
 }
-
-export type OnuLinkStatus = 'Online' | 'Offline' | 'LOS' | 'DyingGasp';
-export type OltVendor = 'C-Data' | 'HSGQ' | 'VSOL' | 'BDCOM';
-export type OltConnectionMode = 'snmp' | 'api' | 'push';
-export type OltWebProtocol = 'both' | 'http' | 'https';
-
-export interface OltDevicePublic {
-  id: string;
-  clientOwner: string;
-  name: string;
-  ipHost: string;
-  vendor: OltVendor;
-  snmpCommunity: string;
-  snmpCommunityPreview?: string;
-  hasSnmpCommunity: boolean;
-  snmpPort: number;
-  snmpProfile: string;
-  webTelnetUser: string;
-  hasWebPassword: boolean;
-  webProtocol?: OltWebProtocol;
-  httpPort: number;
-  httpsPort?: number | null;
-  telnetPort?: number;
-  enabled: boolean;
-  mode: OltConnectionMode;
-  opticalEndpointPath: string;
-  ingestSecretPreview: string;
-  ingestEndpoint: string;
-  lastSyncAt: string | null;
-  lastError: string | null;
-  sysName?: string | null;
-  sysDescr?: string | null;
-  ponPortCount?: number;
-  ponPorts?: string[];
-  onuCount: number;
-  isDemoPreview?: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface VsolOnuRecord {
-  id: string;
-  oltId?: string;
-  oltName?: string;
-  vendor?: OltVendor;
-  clientOwner?: string;
-  ponPort: string;
-  onuId: string;
-  onuName?: string;
-  macOrSn: string;
-  /** Optional learned UNI / bridge client MAC addresses observed behind this ONU */
-  clientMacs?: string[];
-  status: OnuLinkStatus;
-  /** ONU Optical Rx power (dBm) — "ONU er dB" */
-  onuRxDbm: number | null;
-  /** Last valid ONU Optical Rx power observed before an outage/LOS event */
-  lastKnownOnuRxDbm?: number | null;
-  /** OLT Optical Rx / Laser power (dBm) — "Laser koto pacche" */
-  oltRxDbm: number | null;
-  /** Optional ONU Tx bias/laser power (dBm) */
-  txPowerDbm?: number | null;
-  /** Ranging distance from OLT in meters — "OLT theke koto meter dure" */
-  distanceMeters: number | null;
-  /** Optional TJ box label, OLT->TJ distance, and drop distance from TJ box to customer ONU */
-  tjNumber?: string;
-  oltToTjMeters?: number | null;
-  tjDistanceMeters?: number | null;
-  temperatureC?: number | null;
-  description?: string;
-  custId?: string;
-  pppoeUsername?: string;
-  powerStatus?: string;
-  uptime?: string;
-  lastLog?: string;
-  uploadBytes?: number | null;
-  downloadBytes?: number | null;
-  lastUpdatedAt?: string;
-}
-
-export type OltOnuRecord = VsolOnuRecord;
-
-export interface VsolOltStatusSnapshot {
-  configured: boolean;
-  apiUrl: string;
-  oltModel: string;
-  username: string;
-  hasPassword: boolean;
-  opticalEndpointPath: string;
-  mode: OltConnectionMode;
-  autoSyncEnabled: boolean;
-  ingestSecretPreview: string;
-  ingestEndpoint: string;
-  lastSyncAt: string | null;
-  lastError: string | null;
-  isDemoPreview?: boolean;
-  olts: OltDevicePublic[];
-  allowPrivateLan: boolean;
-  onus: VsolOnuRecord[];
-}
-
-export type OltStatusSnapshot = VsolOltStatusSnapshot;
 
 export type PaymentMethod = 'Online' | 'Cash' | 'bKash' | 'Nagad' | 'Bank';
 
@@ -346,8 +252,6 @@ export type ExpiryCategory =
   | '1d'
   | '2d'
   | '3d'
-  | '4d'
-  | '5d'
   | 'safe';
 
 export type DashboardKpiFilter = 'all' | 'received' | 'due' | 'expiring';
@@ -378,6 +282,7 @@ export interface UploadPreviewRow {
 
 export interface NetworkConnectionSummary {
   mikrotikConfigured: boolean;
+  mikrotikPaused?: boolean;
   mikrotikRouterName: string;
   mikrotikMode: MikrotikConnectionMode;
   mikrotikAutoSync: boolean;
@@ -388,19 +293,7 @@ export interface NetworkConnectionSummary {
   mikrotikPollingSec?: MikrotikPollingIntervalSec;
   mikrotikLastError: string | null;
   mikrotikDemo: boolean;
-  oltConfigured: boolean;
-  oltModel: string;
-  oltName?: string;
-  oltVendor?: OltVendor;
-  oltCount?: number;
-  oltEnabledCount?: number;
-  oltPonPortCount?: number;
-  oltPonPorts?: string[];
-  oltMode: OltConnectionMode;
-  oltAutoSync: boolean;
-  oltLastSyncAt: string | null;
-  oltLastError: string | null;
-  oltDemo: boolean;
+  neonConfigured?: boolean;
 }
 
 export type NetworkNotificationEventKind =
@@ -419,8 +312,22 @@ export interface PushDevicePublic {
   employeeRole: string;
   deviceLabel: string;
   endpointHost: string;
+  enabled: boolean;
   createdAt: string;
   lastUsedAt: string;
+}
+
+export type NotificationAlertKind =
+  | 'offline'
+  | 'still_offline'
+  | 'online'
+  | 'admin_notice';
+
+export interface NotificationChannelPrefs {
+  offlineAlert: boolean;
+  stillOfflineReminder: boolean;
+  onlineAlert: boolean;
+  adminNotice: boolean;
 }
 
 export type LinkDownAlertScope = 'all' | 'specific' | 'off';
@@ -440,6 +347,49 @@ export interface EmployeeNetworkAlertRoute {
   delaySec: number;
 }
 
+export type TimeOfDayPeriodId = 'sokal' | 'dupur' | 'sondha' | 'raat' | 'moddhorat';
+
+export interface TimeOfDayPeriodConfig {
+  id: TimeOfDayPeriodId;
+  label: string;
+  /** Inclusive start hour (0..23) in Bangladesh Time (Asia/Dhaka) */
+  startHour: number;
+  /** Inclusive end hour (0..23) in Bangladesh Time (matches through :59) */
+  endHour: number;
+}
+
+export interface DiscordNetworkWebhookConfig {
+  webhookUrl: string;
+  enabled: boolean;
+  notifyOffline: boolean;
+  notifyOnline: boolean;
+  notifyStillOffline: boolean;
+  lastSentAt?: string;
+  lastError?: string;
+}
+
+export interface DiscordNetworkWebhookPublicStatus {
+  configured: boolean;
+  maskedUrl: string;
+  source: 'portal' | 'env' | 'fallback' | 'none';
+  enabled: boolean;
+  notifyOffline: boolean;
+  notifyOnline: boolean;
+  notifyStillOffline: boolean;
+  lastSentAt: string | null;
+  lastError: string | null;
+}
+
+export interface NeonPostgresStatusSnapshot {
+  configured: boolean;
+  enabled: boolean;
+  host: string;
+  database: string;
+  maskedUrl: string;
+  lastSyncAt: string | null;
+  lastError: string | null;
+}
+
 export interface AutoPushConfig {
   enabled: boolean;
   notifyConnectionDown: boolean;
@@ -447,6 +397,8 @@ export interface AutoPushConfig {
   /** Minimum continuous offline duration (seconds) before emitting Link-Down alerts (0 = immediate) */
   offlineNotifyDelaySec?: number;
   notifyConnectionOnline: boolean;
+  /** Toggle Admin Notice / broadcast notifications ON or OFF */
+  notifyAdminNotice?: boolean;
   notifyHighDb: boolean;
   includeWeakDb: boolean;
   highLossThresholdDbm: number;
@@ -454,9 +406,15 @@ export interface AutoPushConfig {
   smsAdminMobile?: string;
   smsRelayDiscord?: boolean;
   messageTemplates?: NotificationMessageTemplates;
+  timePeriods?: TimeOfDayPeriodConfig[];
+  inAppPopupsEnabled?: boolean;
   employeeRoutingEnabled?: boolean;
   employeeAlertRoutes?: EmployeeNetworkAlertRoute[];
   stillOfflineFollowupDelaySec?: number;
+  /** Role-wise notification channel rules (e.g. Support/Technician vs Accounts vs Collector) */
+  roleNotificationRules?: Partial<Record<EmployeeRole, NotificationChannelPrefs>>;
+  /** Per-employee custom overrides (when present, overrides their role default) */
+  employeeNotificationRules?: Record<string, NotificationChannelPrefs>;
 }
 
 export interface DiagramNodePosition {
@@ -465,8 +423,8 @@ export interface DiagramNodePosition {
 }
 
 export interface NetworkDiagramConfig {
-  oltLabel?: string;
-  oltPowerDbm?: number | null;
+  rootLabel?: string;
+  rootPowerDbm?: number | null;
   positions: Record<string, DiagramNodePosition>;
   updatedAt?: string;
 }
@@ -495,11 +453,18 @@ export interface NetworkNotificationEventItem {
   severity: 'critical' | 'warning' | 'success';
   title: string;
   body: string;
+  customerId?: string;
   customerName: string;
   area?: string;
   pppoeUsername?: string;
   ponPort?: string;
   tjLabel?: string;
+  /** Customer drop fiber core color (e.g. "C3 · Green") */
+  fiberCoreColor?: string;
+  /** TJ box feeder fiber core color (e.g. "C1 · Blue") */
+  tjCoreColor?: string;
+  /** Customer splitter port number inside the TJ box */
+  splitterPort?: number;
   outageStartedAt?: string;
   downTime?: string;
   onuRxDbm?: number | null;
@@ -516,7 +481,6 @@ export interface PortalDataSnapshot {
   areas: PonArea[];
   tjBoxes?: PonTjBox[];
   mikrotikSessions?: MikrotikSession[];
-  oltOnus?: VsolOnuRecord[];
   networkEvents?: NetworkNotificationEventItem[];
   broadcasts?: AdminBroadcastRecord[];
   autoPushConfig?: AutoPushConfig;

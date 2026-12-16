@@ -485,7 +485,10 @@ function readAllData() {
     var metaNetworkDiagram = undefined;
     var metaMikrotikConfig = undefined;
     var metaMikrotikSessions = [];
+    var metaDiscordNetworkWebhook = undefined;
+    var metaPendingNetworkAlerts = [];
     var metaCustNetNotifs = undefined;
+    var metaCustRouterAccess = undefined;
     var mRows = readSheetDataRows(metaSheet, 2);
     for (var m = 0; m < mRows.length; m++) {
       var mKey = String(mRows[m][0]);
@@ -535,9 +538,22 @@ function readAllData() {
           var parsedMkSess = JSON.parse(mVal);
           if (Array.isArray(parsedMkSess)) metaMikrotikSessions = parsedMkSess;
         } catch (err) {}
+      } else if (mKey === 'discordNetworkWebhookJson' && mVal) {
+        try {
+          metaDiscordNetworkWebhook = JSON.parse(mVal);
+        } catch (err) {}
+      } else if (mKey === 'pendingNetworkAlertsJson' && mVal) {
+        try {
+          var parsedPending = JSON.parse(mVal);
+          if (Array.isArray(parsedPending)) metaPendingNetworkAlerts = parsedPending;
+        } catch (err) {}
       } else if (mKey === 'customerNetworkNotificationsJson' && mVal) {
         try {
           metaCustNetNotifs = JSON.parse(mVal);
+        } catch (err) {}
+      } else if (mKey === 'customerRouterAccessJson' && mVal) {
+        try {
+          metaCustRouterAccess = JSON.parse(mVal);
         } catch (err) {}
       }
     }
@@ -551,7 +567,29 @@ function readAllData() {
       }
     }
 
-    var resolvedPons = pons.length > 0 ? pons : metaPons;
+    if (metaCustRouterAccess && typeof metaCustRouterAccess === 'object') {
+      for (var ri = 0; ri < customers.length; ri++) {
+        var rCid = customers[ri].id;
+        var ra = metaCustRouterAccess[rCid];
+        if (ra && typeof ra === 'object') {
+          if (ra.ip) customers[ri].routerWebIp = String(ra.ip);
+          if (ra.port !== undefined && ra.port !== null && !isNaN(Number(ra.port))) {
+            customers[ri].routerWebPort = Number(ra.port);
+          }
+          if (ra.proto === 'http' || ra.proto === 'https') {
+            customers[ri].routerWebProtocol = ra.proto;
+          }
+          if (ra.pass) customers[ri].routerWebPassword = String(ra.pass);
+        }
+      }
+    }
+
+    var resolvedPons = (pons.length > 0 ? pons : metaPons || []).map(function (p) {
+      if (p && typeof p.description === 'string') {
+        p.description = p.description.replace(/^OLT Port\b/i, 'Feeder Port');
+      }
+      return p;
+    });
     var resolvedAreas = areas.length > 0 ? areas : metaAreas;
     var resolvedTjs = stripOltDistanceFromTjBoxes(tjBoxes.length > 0 ? tjBoxes : metaTjs);
 
@@ -579,6 +617,8 @@ function readAllData() {
         pushSubscriptions: metaPushSubs,
         broadcastNotifications: metaBroadcasts,
         autoPushConfig: metaAutoPushConfig,
+        discordNetworkWebhook: metaDiscordNetworkWebhook,
+        pendingNetworkAlertDeliveries: metaPendingNetworkAlerts,
         networkDiagram: metaNetworkDiagram,
         mikrotikConfig: metaMikrotikConfig,
         mikrotikSessions: metaMikrotikSessions,
@@ -687,7 +727,7 @@ function writeAllData(db) {
       return [
         p.id || '',
         p.name || '',
-        p.description || '',
+        String(p.description || '').replace(/^OLT Port\b/i, 'Feeder Port'),
         p.createdAt || new Date().toISOString(),
         p.splitterRatio || '',
         p.measuredPowerDbm !== undefined && p.measuredPowerDbm !== null ? Number(p.measuredPowerDbm) : '',
@@ -739,6 +779,26 @@ function writeAllData(db) {
     if (custNetNotifsStr.length <= 40000) {
       metaRows.push(['customerNetworkNotificationsJson', custNetNotifsStr]);
     }
+    var custRouterAccessMap = {};
+    (db.customers || []).forEach(function (c) {
+      if (!c || !c.id) return;
+      var entry = {};
+      if (c.routerWebIp) entry.ip = String(c.routerWebIp);
+      if (c.routerWebPort !== undefined && c.routerWebPort !== null) {
+        entry.port = Number(c.routerWebPort);
+      }
+      if (c.routerWebProtocol === 'http' || c.routerWebProtocol === 'https') {
+        entry.proto = c.routerWebProtocol;
+      }
+      if (c.routerWebPassword) entry.pass = String(c.routerWebPassword);
+      if (Object.keys(entry).length > 0) {
+        custRouterAccessMap[c.id] = entry;
+      }
+    });
+    var custRouterAccessStr = JSON.stringify(custRouterAccessMap);
+    if (custRouterAccessStr.length <= 40000) {
+      metaRows.push(['customerRouterAccessJson', custRouterAccessStr]);
+    }
     // Keep small JSON mirror in Portal_Meta only when safely under Google Sheets 50k cell limit
     var ponsStr = JSON.stringify(db.pons || []);
     if (ponsStr.length <= 40000) metaRows.push(['ponsJson', ponsStr]);
@@ -756,6 +816,13 @@ function writeAllData(db) {
     if (bcStr.length <= 45000) metaRows.push(['broadcastNotificationsJson', bcStr]);
     if (db.autoPushConfig) {
       metaRows.push(['autoPushConfigJson', JSON.stringify(db.autoPushConfig)]);
+    }
+    if (db.discordNetworkWebhook) {
+      metaRows.push(['discordNetworkWebhookJson', JSON.stringify(db.discordNetworkWebhook)]);
+    }
+    if (Array.isArray(db.pendingNetworkAlertDeliveries) && db.pendingNetworkAlertDeliveries.length > 0) {
+      var pendingStr = JSON.stringify(db.pendingNetworkAlertDeliveries.slice(0, 120));
+      if (pendingStr.length <= 45000) metaRows.push(['pendingNetworkAlertsJson', pendingStr]);
     }
     if (db.networkDiagram) {
       var networkDiagramStr = JSON.stringify(db.networkDiagram);

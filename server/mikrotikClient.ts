@@ -15,7 +15,7 @@ import {
   parseRouterOsTimestampIso,
   stripPppoeRealm,
 } from '../src/utils/network.js';
-import { sanitizeOltHostInput, validateOltHostTarget } from './oltSnmp.js';
+import { sanitizeHostInput, validateHostTarget } from './networkApi.js';
 
 export function encodeRouterOsLength(len: number): Buffer {
   if (len < 0x80) {
@@ -318,7 +318,7 @@ export async function pullMikrotikNativeSessions(config: {
   | { ok: true; sessions: MikrotikSession[]; latencyMs: number; routerInfo?: MikrotikRouterInfo }
   | { ok: false; error: string }
 > {
-  const hostCheck = await validateOltHostTarget(sanitizeOltHostInput(config.apiUrl), {
+  const hostCheck = await validateHostTarget(sanitizeHostInput(config.apiUrl), {
     allowPrivateLan: config.allowPrivateLan,
   });
   if (!hostCheck.ok) {
@@ -476,7 +476,7 @@ export async function testMikrotikConnection(config: {
   const tryNative = mode === 'native' || (mode === 'hybrid' && !/^https?:\/\//i.test(config.apiUrl));
 
   if (tryNative) {
-    const hostCheck = await validateOltHostTarget(sanitizeOltHostInput(config.apiUrl), {
+    const hostCheck = await validateHostTarget(sanitizeHostInput(config.apiUrl), {
       allowPrivateLan: config.allowPrivateLan,
     });
     if (!hostCheck.ok) {
@@ -518,7 +518,7 @@ export async function testMikrotikConnection(config: {
   const rawUrl = String(config.apiUrl || '').trim();
   const normalizedUrl = /^https?:\/\//i.test(rawUrl)
     ? rawUrl
-    : `${config.useSsl ? 'https' : 'http'}://${sanitizeOltHostInput(rawUrl)}`;
+    : `${config.useSsl ? 'https' : 'http'}://${sanitizeHostInput(rawUrl)}`;
   const startMs = Date.now();
   const restRoot = buildRestRootUrl(normalizedUrl);
   const headers: Record<string, string> = { Accept: 'application/json' };

@@ -1,11 +1,11 @@
 import {
   AlertCircle,
   ArrowRight,
+  BellOff,
   Clock,
   Megaphone,
   MessageCircle,
   Phone,
-  Radio,
   Search,
   TrendingUp,
   Wallet,
@@ -16,8 +16,6 @@ import type {
   Customer,
   DashboardKpiFilter,
   ExpiryCategory,
-  MikrotikSession,
-  NetworkConnectionSummary,
   PaymentReceipt,
   PonArea,
   PonGroup,
@@ -41,6 +39,7 @@ import {
   sanitizePhoneForTel,
   sortCustomersByExpiryAsc,
   toBengaliDigits,
+  UPCOMING_EXPIRY_ALERT_DAYS,
 } from '../utils/billing';
 import { getCustomerLocationTagParts } from '../utils/pon';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
@@ -50,13 +49,9 @@ interface DashboardViewProps {
   receipts: PaymentReceipt[];
   pons?: PonGroup[];
   areas?: PonArea[];
-  mikrotikSessions?: MikrotikSession[];
-  networkSummary?: NetworkConnectionSummary;
   referenceDate: string;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
   onNavigateDueBucket: (bucket: ExpiryCategory | 'all') => void;
-  onOpenMikrotik?: () => void;
-  onOpenDiagram?: () => void;
 }
 
 export function DashboardView({
@@ -64,16 +59,28 @@ export function DashboardView({
   receipts,
   pons = [],
   areas = [],
-  mikrotikSessions = [],
-  networkSummary,
   referenceDate,
   onOpenWhatsApp,
   onNavigateDueBucket,
-  onOpenMikrotik,
-  onOpenDiagram,
 }: DashboardViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [kpiFilter, setKpiFilter] = useState<DashboardKpiFilter | null>(null);
+  const [noticeBarHidden, setNoticeBarHidden] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('speednet_dashboard_notice_bar_hidden_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  function toggleNoticeBar(nextHidden: boolean) {
+    setNoticeBarHidden(nextHidden);
+    try {
+      localStorage.setItem('speednet_dashboard_notice_bar_hidden_v1', nextHidden ? '1' : '0');
+    } catch {
+      // ignore storage restrictions
+    }
+  }
 
   const metrics = useMemo(
     () => calculateDashboardMetrics(customers, receipts, referenceDate),
@@ -87,29 +94,12 @@ export function DashboardView({
     [customers, receipts, referenceDate]
   );
 
-  const showNetworkStrip =
-    mikrotikSessions.length > 0 || Boolean(networkSummary?.mikrotikConfigured);
-
-  const networkTotals = useMemo(() => {
-    if (!showNetworkStrip) return null;
-    const online = mikrotikSessions.filter((s) => s.online).length;
-    const offline = mikrotikSessions.length - online;
-    const smsTagged = customers.filter((c) => c.linkDownSmsEnabled).length;
-    return {
-      totalSessions: mikrotikSessions.length,
-      online,
-      offline,
-      ponCount: pons.length,
-      smsTagged,
-    };
-  }, [customers, mikrotikSessions, pons.length, showNetworkStrip]);
-
-  // Upcoming List: All overdue + expiring within 5 days ordered serially by expDate ascending
+  // Upcoming List: All overdue + expiring within 3 days ordered serially by expDate ascending
   const upcomingExpiryCustomers = useMemo(() => {
     const matched = customers.filter((c) => {
       if (c.status === 'Disabled') return false;
       const days = getDaysUntilExpiry(c.expDate, referenceDate);
-      return days <= 5;
+      return days <= UPCOMING_EXPIRY_ALERT_DAYS;
     });
     return sortCustomersByExpiryAsc(matched);
   }, [customers, referenceDate]);
@@ -193,6 +183,21 @@ export function DashboardView({
   return (
     <div className="space-y-5">
       {/* Top Single-Line Auto-Scrolling Notice Bar (Expired & Due Customers) */}
+      {noticeBarHidden ? (
+        <div className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/60 dark:bg-slate-900/45 px-3.5 py-1.5 text-xs">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-slate-500 dark:text-slate-400">
+            <BellOff className="h-3.5 w-3.5" />
+            Notice Bar বন্ধ রাখা হয়েছে ({noticeItems.length} টি নোটিশ)
+          </span>
+          <button
+            type="button"
+            onClick={() => toggleNoticeBar(false)}
+            className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300"
+          >
+            Turn ON
+          </button>
+        </div>
+      ) : (
       <section
         aria-label="Live expired and due notice ticker"
         className="glass-panel rounded-2xl px-3 py-2 sm:px-4 sm:py-2.5 flex items-center gap-2.5 sm:gap-3 overflow-hidden border-rose-500/25 dark:border-rose-400/20"
@@ -275,7 +280,19 @@ export function DashboardView({
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={() => toggleNoticeBar(true)}
+          title="Notice Bar বন্ধ করুন (Turn Off)"
+          aria-label="Turn off Notice Bar"
+          className="inline-flex items-center gap-1 rounded-lg border border-slate-200/90 dark:border-slate-700 bg-white/75 dark:bg-slate-900/70 px-2 py-1 text-[10.5px] font-bold text-slate-500 dark:text-slate-400 hover:border-rose-400 hover:text-rose-600 dark:hover:text-rose-400 shrink-0 transition-colors"
+        >
+          <BellOff className="h-3 w-3" />
+          <span className="hidden sm:inline">Off</span>
+        </button>
       </section>
+      )}
 
       {/* Quick Customer Lookup Search Bar */}
       <section className="glass-panel rounded-2xl p-4 sm:p-5">
@@ -563,68 +580,13 @@ export function DashboardView({
           </p>
           <p className="text-[11px] sm:text-xs text-slate-700 dark:text-slate-300 font-semibold mt-1.5 flex items-center gap-1 whitespace-nowrap min-w-0">
             <span className="truncate">
-              <span className="sm:hidden">All due & soon</span>
-              <span className="hidden sm:inline">All upcoming · Click to filter</span>
+              <span className="sm:hidden">Expired &amp; 3d</span>
+              <span className="hidden sm:inline">Expired + Next 3 Days · Click to filter</span>
             </span>
             <ArrowRight className="h-3 w-3 shrink-0" />
           </p>
         </button>
       </section>
-
-      {/* Compact Live MikroTik & Network Status Strip */}
-      {networkTotals && (
-        <section className="glass-panel rounded-2xl p-4 sm:px-5 sm:py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-              <Radio className="h-5 w-5" />
-            </div>
-            <div className="min-w-0">
-              <p className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white truncate">
-                Live MikroTik &amp; Fiber Network Summary
-              </p>
-              <p className="font-mono-num text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5">
-                <span>
-                  Tracked PPPoE: <strong>{networkTotals.totalSessions}</strong>
-                </span>
-                <span className="text-emerald-700 dark:text-emerald-300">
-                  Online: <strong>{networkTotals.online}</strong>
-                </span>
-                <span className="text-rose-600 dark:text-rose-400">
-                  Offline: <strong>{networkTotals.offline}</strong>
-                </span>
-                <span className="text-sky-700 dark:text-sky-300">
-                  PON Groups: <strong>{networkTotals.ponCount}</strong>
-                </span>
-                <span className="text-amber-700 dark:text-amber-300">
-                  Alert Watch: <strong>{networkTotals.smsTagged}</strong>
-                </span>
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {onOpenDiagram && (
-              <button
-                type="button"
-                onClick={onOpenDiagram}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700 px-3.5 py-2 text-xs font-bold text-slate-800 dark:text-slate-100 whitespace-nowrap"
-              >
-                Network Diagram
-              </button>
-            )}
-            {onOpenMikrotik && (
-              <button
-                type="button"
-                onClick={onOpenMikrotik}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-bold text-white shadow-xs whitespace-nowrap"
-              >
-                Open MikroTik API
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-        </section>
-      )}
 
       {/* Active Hyperlink Filter Panel (shown when user clicks Received Money / Total Due / Net Bill) */}
       {kpiFilter && (
@@ -828,7 +790,7 @@ export function DashboardView({
           <div className="min-w-0">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-base font-extrabold text-slate-900 dark:text-white truncate">
-                Upcoming ({upcomingExpiryCustomers.length})
+                Upcoming — 3 Days ({upcomingExpiryCustomers.length})
               </h2>
               <button
                 type="button"
@@ -840,8 +802,8 @@ export function DashboardView({
               </button>
             </div>
             <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-              <span className="sm:hidden">আপকামিং মেয়াদ ও বকেয়া গ্রাহক তালিকা</span>
-              <span className="hidden sm:inline">সকল আপকামিং মেয়াদ ও বকেয়া গ্রাহক · Direct Call & WhatsApp</span>
+              <span className="sm:hidden">মেয়াদোত্তীর্ণ ও আগামী ৩ দিনের গ্রাহক</span>
+              <span className="hidden sm:inline">মেয়াদোত্তীর্ণ ও আগামী ৩ দিনের আপকামিং গ্রাহক · Direct Call &amp; WhatsApp</span>
             </p>
           </div>
           <button

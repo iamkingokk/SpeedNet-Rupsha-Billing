@@ -62,22 +62,26 @@ test('date parsing and formatting handle ISO, DD-MM-YYYY, text dates, and Google
     'expired'
   );
   assert.equal(
+    getExpiryCategory('Sun Dec 06 2026 00:00:00 GMT+0600 (孟加拉標準時間)', '2026-12-03'),
+    '3d'
+  );
+  assert.equal(
     getExpiryCategory('Tue Dec 08 2026 00:00:00 GMT+0600 (孟加拉標準時間)', '2026-12-03'),
-    '5d'
+    'safe'
   );
   assert.equal(formatLongDate('2026-11-28'), '28 November 2026');
   assert.equal(formatDDMMYYYY('2026-11-25'), '25-11-2026');
   assert.equal(addDaysToISO('2026-11-28', 30), '2026-12-28');
 });
 
-test('expiry categories map expired and 0..5 days accurately', () => {
+test('expiry categories map expired and 0..3 days accurately', () => {
   assert.equal(getExpiryCategory('2026-11-27', REF_DATE), 'expired');
   assert.equal(getExpiryCategory('2026-11-28', REF_DATE), 'today');
   assert.equal(getExpiryCategory('2026-11-29', REF_DATE), '1d');
   assert.equal(getExpiryCategory('2026-11-30', REF_DATE), '2d');
   assert.equal(getExpiryCategory('2026-12-01', REF_DATE), '3d');
-  assert.equal(getExpiryCategory('2026-12-02', REF_DATE), '4d');
-  assert.equal(getExpiryCategory('2026-12-03', REF_DATE), '5d');
+  assert.equal(getExpiryCategory('2026-12-02', REF_DATE), 'safe');
+  assert.equal(getExpiryCategory('2026-12-03', REF_DATE), 'safe');
   assert.equal(getExpiryCategory('2026-12-04', REF_DATE), 'safe');
   assert.equal(getExpiryRemainingLabel('2026-11-29', REF_DATE).bengali, 'শেষ হতে ১ দিন বাকি');
   assert.equal(getExpiryRemainingLabel('2026-12-01', REF_DATE).bengali, 'শেষ হতে ৩ দিন বাকি');

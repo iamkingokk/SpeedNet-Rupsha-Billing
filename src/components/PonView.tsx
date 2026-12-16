@@ -89,7 +89,6 @@ interface PonViewProps {
     parentTjId?: string;
     parentSplitterPort?: number;
     splitterRatio?: string;
-    oltToTjMeters?: number;
     measuredPowerDbm?: number;
     coreColor?: string;
   }) => Promise<void>;
@@ -102,7 +101,6 @@ interface PonViewProps {
       parentTjId?: string | null;
       parentSplitterPort?: number | null;
       splitterRatio?: string | null;
-      oltToTjMeters?: number | null;
       measuredPowerDbm?: number | null;
       coreColor?: string | null;
     }
@@ -116,7 +114,6 @@ interface PonViewProps {
     area?: string;
     tjNumber?: string;
     splitterPort?: number | null;
-    oltToTjMeters?: number;
     tjDistanceMeters?: number;
   }) => Promise<void>;
   onDeleteCustomer?: (id: string) => Promise<void>;
@@ -199,7 +196,6 @@ export function PonView({
   const [assignTjNumber, setAssignTjNumber] = useState('');
   const [assignSplitterPort, setAssignSplitterPort] = useState('');
   const [assignCustomTjMode, setAssignCustomTjMode] = useState(false);
-  const [assignOltToTj, setAssignOltToTj] = useState('');
   const [assignTjDistance, setAssignTjDistance] = useState('');
   const [assignClearTj, setAssignClearTj] = useState(false);
   const [assignCustomAreaMode, setAssignCustomAreaMode] = useState(false);
@@ -644,13 +640,6 @@ export function PonView({
     setAssignCustomTjMode(
       Boolean(presetTj) && ponTjs.length > 0 && !matchedSavedTj
     );
-    setAssignOltToTj(
-      singleCustomer?.oltToTjMeters !== undefined && singleCustomer?.oltToTjMeters !== null
-        ? String(singleCustomer.oltToTjMeters)
-        : matchedSavedTj?.oltToTjMeters !== undefined && matchedSavedTj?.oltToTjMeters !== null
-          ? String(matchedSavedTj.oltToTjMeters)
-          : ''
-    );
     setAssignTjDistance(
       singleCustomer?.tjDistanceMeters !== undefined && singleCustomer?.tjDistanceMeters !== null
         ? String(singleCustomer.tjDistanceMeters)
@@ -687,8 +676,6 @@ export function PonView({
     const isSingle = assignSelectedIds.size === 1;
     const trimmedTj = assignTjNumber.trim();
     const shouldIncludeTj = isUnassign || isSingle || Boolean(trimmedTj) || assignClearTj;
-    const trimmedOltToTj = assignOltToTj.trim();
-    const parsedOltToTj = trimmedOltToTj ? Number(trimmedOltToTj) : Number.NaN;
     const trimmedTjDist = assignTjDistance.trim();
     const parsedTjDist = trimmedTjDist ? Number(trimmedTjDist) : Number.NaN;
     const parsedPort = assignSplitterPort.trim() ? Number(assignSplitterPort.trim()) : Number.NaN;
@@ -712,9 +699,6 @@ export function PonView({
           area: assignAreaName.trim(),
           ...(shouldIncludeTj ? { tjNumber: assignClearTj ? '' : trimmedTj } : {}),
           splitterPort: assignClearTj ? null : validPort,
-          ...(Number.isFinite(parsedOltToTj) && parsedOltToTj >= 0
-            ? { oltToTjMeters: Math.round(parsedOltToTj) }
-            : {}),
           ...(Number.isFinite(parsedTjDist) && parsedTjDist >= 0
             ? { tjDistanceMeters: Math.round(parsedTjDist) }
             : {}),
@@ -1298,7 +1282,6 @@ export function PonView({
                         : pStat?.level === 'critical' || pStat?.level === 'high'
                           ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35'
                           : 'bg-slate-500/10 text-slate-600 dark:text-slate-400 border-slate-300/60 dark:border-slate-700';
-                  const oltDistVal = pStat?.avgDist ?? item.oltToTjMeters;
                   return (
                     <div
                       key={item.id}
@@ -1331,11 +1314,6 @@ export function PonView({
                           </div>
                           <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
                             {item.area || 'Area not tagged'}
-                          </p>
-                          <p className="font-mono-num text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 truncate">
-                            {oltDistVal !== null
-                              ? `OLT → TJ: ${formatDistanceMeters(oltDistVal)}`
-                              : 'Distance not set'}
                           </p>
                         </button>
 
@@ -2012,7 +1990,7 @@ export function PonView({
                   type="text"
                   value={ponDesc}
                   onChange={(e) => setPonDesc(e.target.value)}
-                  placeholder="e.g. OLT Port 5 · Rupsha Bazar Line"
+                  placeholder="e.g. Feeder 5 · Rupsha Bazar Line"
                   className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm"
                 />
               </div>
@@ -2308,13 +2286,13 @@ export function PonView({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label
-                    htmlFor="tj-olt-power-input"
+                    htmlFor="tj-power-input"
                     className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
                   >
                     Optical Power (dBm)
                   </label>
                   <input
-                    id="tj-olt-power-input"
+                    id="tj-power-input"
                     type="number"
                     step="0.01"
                     min={-60}
@@ -2587,7 +2565,6 @@ export function PonView({
                       setAssignTjNumber('');
                       setAssignSplitterPort('');
                       setAssignCustomTjMode(false);
-                      setAssignOltToTj('');
                     }}
                     className="glass-input w-full rounded-xl px-3 py-2 text-sm"
                   >
@@ -2672,11 +2649,8 @@ export function PonView({
                         } else {
                           setAssignTjNumber(val);
                           const chosen = assignModalTjs.find((t) => t.name === val);
-                          if (chosen) {
-                            if (chosen.area) setAssignAreaName(chosen.area);
-                            if (chosen.oltToTjMeters !== undefined) {
-                              setAssignOltToTj(String(chosen.oltToTjMeters));
-                            }
+                          if (chosen && chosen.area) {
+                            setAssignAreaName(chosen.area);
                           }
                         }
                       }}
@@ -2687,7 +2661,6 @@ export function PonView({
                         <option key={t.id} value={t.name}>
                           {t.name}
                           {t.area ? ` · ${t.area}` : ''}
-                          {t.oltToTjMeters !== undefined ? ` (${t.oltToTjMeters} m)` : ''}
                         </option>
                       ))}
                       <option value="__custom__">+ Type Custom TJ...</option>
@@ -2734,25 +2707,6 @@ export function PonView({
 
                 <div>
                   <label
-                    htmlFor="assign-olttjdist-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    OLT → TJ (m)
-                  </label>
-                  <input
-                    id="assign-olttjdist-input"
-                    type="number"
-                    min={0}
-                    value={assignOltToTj}
-                    disabled={assignClearTj}
-                    onChange={(e) => setAssignOltToTj(e.target.value)}
-                    placeholder="e.g. 365"
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num disabled:opacity-50"
-                  />
-                </div>
-
-                <div>
-                  <label
                     htmlFor="assign-tjdist-input"
                     className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
                   >
@@ -2768,18 +2722,6 @@ export function PonView({
                     placeholder="e.g. 55"
                     className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num disabled:opacity-50"
                   />
-                  {!assignClearTj && assignOltToTj.trim() && (() => {
-                    const trunk = Number(assignOltToTj.trim());
-                    const drop = assignTjDistance.trim() ? Number(assignTjDistance.trim()) : 0;
-                    if (Number.isFinite(trunk) && Number.isFinite(drop) && trunk >= 0 && drop >= 0) {
-                      return (
-                        <p className="text-[11px] font-bold text-sky-700 dark:text-sky-300 mt-1 font-mono-num">
-                          From OLT: {Math.round(trunk + drop).toLocaleString('en-US')} m
-                        </p>
-                      );
-                    }
-                    return null;
-                  })()}
                 </div>
 
                 {(() => {

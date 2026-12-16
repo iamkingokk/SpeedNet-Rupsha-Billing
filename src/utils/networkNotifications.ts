@@ -1,19 +1,25 @@
 import type {
+  AdminBroadcastRecord,
+  AutoPushConfig,
   Customer,
+  EmployeeRole,
   LinkDownAlertScope,
   MikrotikSession,
+  NotificationAlertKind,
+  NotificationChannelPrefs,
   NotificationMessageTemplates,
-  VsolOnuRecord,
+  PonGroup,
+  PonTjBox,
+  TimeOfDayPeriodConfig,
+  TimeOfDayPeriodId,
 } from '../types/portal';
 import {
-  findMatchingCustomerForOnu,
   findMatchingCustomerForSession,
-  formatDbm,
   formatDowntimeDuration,
-  normalizeMacAddress,
   parseRouterOsTimestampIso,
 } from './network.js';
-import { formatTjLabel } from './pon.js';
+import { resolveCoreColorInfo } from './networkTopology.js';
+import { formatTjLabel, resolveCustomerPonId } from './pon.js';
 
 export type NetworkNotificationType =
   | 'connection_down'
@@ -28,6 +34,7 @@ export interface NetworkNotificationPrefs {
   /** Minimum continuous offline duration in seconds before notifying (0 = immediate) */
   offlineNotifyDelaySec?: number;
   notifyConnectionOnline: boolean;
+  notifyAdminNotice?: boolean;
   notifyHighDb: boolean;
   includeWeakDb: boolean;
   /** Attenuation threshold in dBm (e.g. -28 means <= -28 dBm triggers High dB / Critical alert) */
@@ -41,6 +48,7 @@ export const DEFAULT_NETWORK_NOTIFICATION_PREFS: NetworkNotificationPrefs = {
   linkDownScope: 'all',
   offlineNotifyDelaySec: 0,
   notifyConnectionOnline: true,
+  notifyAdminNotice: true,
   notifyHighDb: false,
   includeWeakDb: false,
   highLossThresholdDbm: -28,
@@ -83,6 +91,216 @@ export function shouldEmitLinkDown(
   return true;
 }
 
+export const MANAGED_NOTIFICATION_ROLES: readonly EmployeeRole[] = [
+  'Admin',
+  'Support',
+  'Accounts',
+  'Collector',
+  'Custom',
+];
+
+export const DEFAULT_NOTIFICATION_CHANNEL_PREFS: NotificationChannelPrefs = {
+  offlineAlert: true,
+  stillOfflineReminder: true,
+  onlineAlert: true,
+  adminNotice: true,
+};
+
+export const DEFAULT_ROLE_NOTIFICATION_RULES: Record<EmployeeRole, NotificationChannelPrefs> = {
+  Admin: { ...DEFAULT_NOTIFICATION_CHANNEL_PREFS },
+  Support: { ...DEFAULT_NOTIFICATION_CHANNEL_PREFS },
+  Accounts: { ...DEFAULT_NOTIFICATION_CHANNEL_PREFS },
+  Collector: { ...DEFAULT_NOTIFICATION_CHANNEL_PREFS },
+  Custom: { ...DEFAULT_NOTIFICATION_CHANNEL_PREFS },
+};
+
+export function normalizeNotificationChannelPrefs(
+  input: unknown,
+  fallback: NotificationChannelPrefs = DEFAULT_NOTIFICATION_CHANNEL_PREFS
+): NotificationChannelPrefs {
+  const src = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+  return {
+    offlineAlert:
+      typeof src.offlineAlert === 'boolean' ? src.offlineAlert : fallback.offlineAlert,
+    stillOfflineReminder:
+      typeof src.stillOfflineReminder === 'boolean'
+        ? src.stillOfflineReminder
+        : fallback.stillOfflineReminder,
+    onlineAlert: typeof src.onlineAlert === 'boolean' ? src.onlineAlert : fallback.onlineAlert,
+    adminNotice: typeof src.adminNotice === 'boolean' ? src.adminNotice : fallback.adminNotice,
+  };
+}
+
+export function normalizeRoleNotificationRules(
+  input: unknown
+): Record<EmployeeRole, NotificationChannelPrefs> {
+  const src = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+  const result = {} as Record<EmployeeRole, NotificationChannelPrefs>;
+  for (const role of MANAGED_NOTIFICATION_ROLES) {
+    result[role] = normalizeNotificationChannelPrefs(
+      src[role],
+      DEFAULT_ROLE_NOTIFICATION_RULES[role]
+    );
+  }
+  return result;
+}
+
+export function normalizeEmployeeNotificationRules(
+  input: unknown,
+  allowedEmployeeIds?: ReadonlySet<string>
+): Record<string, NotificationChannelPrefs> {
+  if (!input || typeof input !== 'object') return {};
+  const src = input as Record<string, unknown>;
+  const result: Record<string, NotificationChannelPrefs> = {};
+  for (const [rawId, rawVal] of Object.entries(src)) {
+    const id = String(rawId || '').trim();
+    if (!id) continue;
+    if (allowedEmployeeIds && !allowedEmployeeIds.has(id)) continue;
+    if (!rawVal || typeof rawVal !== 'object') continue;
+    result[id] = normalizeNotificationChannelPrefs(rawVal);
+  }
+  return result;
+}
+
+export function resolveEmployeeNotificationChannels(
+  employee: { id: string; role: EmployeeRole } | null | undefined,
+  config?: Pick<AutoPushConfig, 'roleNotificationRules' | 'employeeNotificationRules'>
+): NotificationChannelPrefs {
+  if (!employee) return { ...DEFAULT_NOTIFICATION_CHANNEL_PREFS };
+  const roleRules = normalizeRoleNotificationRules(config?.roleNotificationRules);
+  const roleDefault = roleRules[employee.role] || DEFAULT_NOTIFICATION_CHANNEL_PREFS;
+  const customOverride = config?.employeeNotificationRules?.[employee.id];
+  if (customOverride && typeof customOverride === 'object') {
+    return normalizeNotificationChannelPrefs(customOverride, roleDefault);
+  }
+  return roleDefault;
+}
+
+export function isNotificationKindAllowedForEmployee(
+  employee:
+    | { id: string; role: EmployeeRole; active?: boolean; permissions?: { notifications?: boolean } }
+    | null
+    | undefined,
+  kind: NotificationAlertKind,
+  config?: Pick<
+    AutoPushConfig,
+    | 'notifyConnectionDown'
+    | 'notifyConnectionOnline'
+    | 'notifyAdminNotice'
+    | 'roleNotificationRules'
+    | 'employeeNotificationRules'
+  >
+): boolean {
+  if (!employee) return true;
+  if (employee.active === false) return false;
+  if (employee.role !== 'Admin' && employee.permissions && employee.permissions.notifications === false) {
+    return false;
+  }
+  if (kind === 'admin_notice' && config?.notifyAdminNotice === false) return false;
+  if ((kind === 'offline' || kind === 'still_offline') && config?.notifyConnectionDown === false) {
+    return false;
+  }
+  if (kind === 'online' && config?.notifyConnectionOnline === false) return false;
+
+  const channels = resolveEmployeeNotificationChannels(employee, config);
+  if (kind === 'offline') return channels.offlineAlert;
+  if (kind === 'still_offline') return channels.stillOfflineReminder;
+  if (kind === 'online') return channels.onlineAlert;
+  return channels.adminNotice;
+}
+
+export function resolveNetworkEventNotificationKind(
+  ev: Pick<NetworkNotificationEvent, 'type' | 'messageTemplate'>
+): NotificationAlertKind {
+  if (ev.type === 'admin_broadcast') return 'admin_notice';
+  if (ev.type === 'connection_online') return 'online';
+  if (ev.messageTemplate === 'connection_still_offline') return 'still_offline';
+  return 'offline';
+}
+
+export function resolveBroadcastNotificationKind(
+  bc: Pick<AdminBroadcastRecord, 'id' | 'sentById' | 'sentByName' | 'title' | 'priority'>
+): NotificationAlertKind {
+  if (bc.sentById !== 'system-auto') return 'admin_notice';
+  const idLower = String(bc.id || '').toLowerCase();
+  const titleLower = String(bc.title || '').toLowerCase();
+  const senderLower = String(bc.sentByName || '').toLowerCase();
+  if (
+    idLower.includes('followup') ||
+    senderLower.includes('still offline') ||
+    titleLower.includes('still offline')
+  ) {
+    return 'still_offline';
+  }
+  if (titleLower.includes('online') && !titleLower.includes('offline')) {
+    return 'online';
+  }
+  return 'offline';
+}
+
+export function formatFiberCoreLabel(colorValue?: string | null): string | undefined {
+  const raw = String(colorValue || '').trim();
+  if (!raw) return undefined;
+  const info = resolveCoreColorInfo(raw);
+  if (!info) return raw;
+  return info.index > 0 ? `${info.shortLabel} · ${info.name}` : info.name;
+}
+
+export function resolveCustomerFiberCoreDetails(
+  customer: Customer | undefined,
+  tjBoxes?: PonTjBox[],
+  pons?: PonGroup[]
+): {
+  ponPort?: string;
+  tjLabel?: string;
+  fiberCoreColor?: string;
+  tjCoreColor?: string;
+  splitterPort?: number;
+} {
+  if (!customer) return {};
+  const tjLabel = formatTjLabel(customer.tjNumber) || undefined;
+  const resolvedPonId =
+    customer.ponId ||
+    (pons && pons.length > 0
+      ? resolveCustomerPonId(customer, pons, [], tjBoxes || []) || undefined
+      : undefined);
+  const matchedPon = resolvedPonId && pons ? pons.find((p) => p.id === resolvedPonId) : undefined;
+  const ponPort = matchedPon?.name || undefined;
+
+  let matchedTj: PonTjBox | undefined;
+  if (tjLabel && Array.isArray(tjBoxes) && tjBoxes.length > 0) {
+    const normalizedTarget = tjLabel.toLowerCase();
+    matchedTj =
+      (resolvedPonId
+        ? tjBoxes.find(
+            (tj) =>
+              tj.ponId === resolvedPonId &&
+              (formatTjLabel(tj.name) || tj.name.trim()).toLowerCase() === normalizedTarget
+          )
+        : undefined) ||
+      tjBoxes.find(
+        (tj) => (formatTjLabel(tj.name) || tj.name.trim()).toLowerCase() === normalizedTarget
+      );
+  }
+
+  const tjCoreColor = formatFiberCoreLabel(matchedTj?.coreColor);
+  const fiberCoreColor = formatFiberCoreLabel(customer.fiberCoreColor);
+  const splitterPort =
+    typeof customer.splitterPort === 'number' &&
+    Number.isInteger(customer.splitterPort) &&
+    customer.splitterPort > 0
+      ? customer.splitterPort
+      : undefined;
+
+  return {
+    ...(ponPort ? { ponPort } : {}),
+    ...(tjLabel ? { tjLabel } : {}),
+    ...(fiberCoreColor ? { fiberCoreColor } : {}),
+    ...(tjCoreColor ? { tjCoreColor } : {}),
+    ...(splitterPort ? { splitterPort } : {}),
+  };
+}
+
 export interface NetworkNotificationEvent {
   id: string;
   type: NetworkNotificationType;
@@ -95,6 +313,9 @@ export interface NetworkNotificationEvent {
   pppoeUsername?: string;
   ponPort?: string;
   tjLabel?: string;
+  fiberCoreColor?: string;
+  tjCoreColor?: string;
+  splitterPort?: number;
   outageStartedAt?: string;
   downTime?: string;
   onuRxDbm?: number | null;
@@ -107,17 +328,22 @@ export interface NetworkNotificationEvent {
 export const DEFAULT_NOTIFICATION_MESSAGE_TEMPLATES: NotificationMessageTemplates = {
   connection_down: {
     title: '🚨 Link Down — {customerName}',
-    body: 'Username: {pppoeUsername}\nStatus: {status}\nDown since: {downSince}\nDown time: {downTime}\nTJ: {tj}\nArea: {area}\nPON: {ponPort}',
+    body: 'Username: {pppoeUsername}\nStatus: {status}\nDown since: {downSince}\nDown time: {downTime}\nTJ: {tj}\nCore: {core}\nArea: {area}\nPON: {ponPort}',
   },
   connection_online: {
     title: 'Back Online — {customerName}',
-    body: 'বন্ধ হওয়ার {downTimeBn} পর অনলাইনে ফিরেছে\nবন্ধ হয়েছিলো {downSince}, {tj} · {area}',
+    body: 'বন্ধ হওয়ার {downTimeBn} পর অনলাইনে ফিরেছে\nবন্ধ হয়েছিলো {downSince}, {tjDetail} · {area}',
   },
   connection_still_offline: {
     title: '⚠️ Still Offline — {customerName}',
-    body: '{customerName} এখনো অনলাইনে আসেনি · {downTimeBn} ধরে বন্ধ\nবন্ধ হয়েছিলো {downSince}, {tj} · {area}',
+    body: '{customerName} এখনো অনলাইনে আসেনি · {downTimeBn} ধরে বন্ধ\nবন্ধ হয়েছিলো {downSince}, {tjDetail} · {area}',
   },
 };
+
+const LEGACY_DEFAULT_DOWN_BODIES = new Set([
+  'Username: {pppoeUsername}\nStatus: {status}\nDown since: {downSince}\nDown time: {downTime}\nTJ: {tj}\nArea: {area}\nPON: {ponPort}',
+  'Username: {pppoeUsername}\nStatus: {status}\nDown since: {downSince}\nDown time: {downTime}\nTJ: {tjDetail}\nArea: {area}\nPON: {ponPort}',
+]);
 
 const LEGACY_DEFAULT_ONLINE_TITLES = new Set([
   '✅ Back Online — {customerName}',
@@ -127,6 +353,11 @@ const LEGACY_DEFAULT_ONLINE_BODIES = new Set([
   'Username: {pppoeUsername}\nStatus: {status}\nDown time: {downTime}\nTJ: {tj}\nArea: {area}\nPON: {ponPort}',
   'Username: {pppoeUsername}\nStatus: {status}\nDown since: {downSince}\nDown time: {downTime}\nBack online at: {timestamp}\nTJ: {tj}\nArea: {area}\nPON: {ponPort}',
   'বন্ধ হওয়ার {downTime} পর অনলাইনে ফিরেছে · বন্ধ হয়েছিল {downSince}\n{tj} · {area}',
+  'বন্ধ হওয়ার {downTimeBn} পর অনলাইনে ফিরেছে\nবন্ধ হয়েছিলো {downSince}, {tj} · {area}',
+]);
+
+const LEGACY_DEFAULT_STILL_OFFLINE_BODIES = new Set([
+  '{customerName} এখনো অনলাইনে আসেনি · {downTimeBn} ধরে বন্ধ\nবন্ধ হয়েছিলো {downSince}, {tj} · {area}',
 ]);
 
 export function normalizeNotificationMessageTemplates(
@@ -147,12 +378,12 @@ export function normalizeNotificationMessageTemplates(
         ? fallback.title
         : raw.title;
     const title = typeof storedTitle === 'string' ? storedTitle.trim().slice(0, 240) : '';
-    const storedBody =
-      key === 'connection_online' &&
+    const isLegacyBody =
       typeof raw.body === 'string' &&
-      LEGACY_DEFAULT_ONLINE_BODIES.has(raw.body)
-        ? fallback.body
-        : raw.body;
+      ((key === 'connection_down' && LEGACY_DEFAULT_DOWN_BODIES.has(raw.body)) ||
+        (key === 'connection_online' && LEGACY_DEFAULT_ONLINE_BODIES.has(raw.body)) ||
+        (key === 'connection_still_offline' && LEGACY_DEFAULT_STILL_OFFLINE_BODIES.has(raw.body)));
+    const storedBody = isLegacyBody ? fallback.body : raw.body;
     const body = typeof storedBody === 'string' ? storedBody.trim().slice(0, 1800) : '';
     return {
       title: title || fallback.title,
@@ -167,7 +398,86 @@ export function normalizeNotificationMessageTemplates(
   };
 }
 
-function formatDhakaDateTime(value?: string): string {
+export const DEFAULT_TIME_OF_DAY_PERIODS: TimeOfDayPeriodConfig[] = [
+  { id: 'sokal', label: 'সকাল', startHour: 4, endHour: 11 },
+  { id: 'dupur', label: 'দুপুর', startHour: 12, endHour: 15 },
+  { id: 'sondha', label: 'সন্ধ্যা', startHour: 16, endHour: 18 },
+  { id: 'raat', label: 'রাত', startHour: 19, endHour: 23 },
+  { id: 'moddhorat', label: 'মধ্যরাত', startHour: 0, endHour: 3 },
+];
+
+const VALID_PERIOD_IDS = new Set<TimeOfDayPeriodId>([
+  'sokal',
+  'dupur',
+  'sondha',
+  'raat',
+  'moddhorat',
+]);
+
+function clampHour24(raw: unknown, fallback: number): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > 23) return fallback;
+  return n;
+}
+
+export function normalizeTimeOfDayPeriods(input?: unknown): TimeOfDayPeriodConfig[] {
+  const incoming = Array.isArray(input) ? input : [];
+  const byId = new Map<TimeOfDayPeriodId, TimeOfDayPeriodConfig>();
+  for (const item of incoming) {
+    if (!item || typeof item !== 'object') continue;
+    const raw = item as Record<string, unknown>;
+    const id = String(raw.id || '').trim() as TimeOfDayPeriodId;
+    if (!VALID_PERIOD_IDS.has(id)) continue;
+    const fallback = DEFAULT_TIME_OF_DAY_PERIODS.find((p) => p.id === id)!;
+    const label = String(raw.label ?? '').trim().slice(0, 32) || fallback.label;
+    const startHour = clampHour24(raw.startHour, fallback.startHour);
+    const endHour = clampHour24(raw.endHour, fallback.endHour);
+    byId.set(id, { id, label, startHour, endHour });
+  }
+  return DEFAULT_TIME_OF_DAY_PERIODS.map((def) => byId.get(def.id) || { ...def });
+}
+
+export function isHourInPeriod(hour24: number, startHour: number, endHour: number): boolean {
+  const h = ((Math.floor(hour24) % 24) + 24) % 24;
+  if (startHour <= endHour) {
+    return h >= startHour && h <= endHour;
+  }
+  // Wrap-around window (e.g. 22:00 - 03:59)
+  return h >= startHour || h <= endHour;
+}
+
+export function resolveTimeOfDayLabel(
+  hour24: number,
+  periods?: TimeOfDayPeriodConfig[]
+): string {
+  const normalized = normalizeTimeOfDayPeriods(periods);
+  for (const p of normalized) {
+    if (isHourInPeriod(hour24, p.startHour, p.endHour)) {
+      return p.label;
+    }
+  }
+  // Fallback to default schedule if custom hours have a gap
+  for (const p of DEFAULT_TIME_OF_DAY_PERIODS) {
+    if (isHourInPeriod(hour24, p.startHour, p.endHour)) {
+      return p.label;
+    }
+  }
+  return 'সকাল';
+}
+
+export function formatTimePeriodRangeDisplay(startHour: number, endHour: number): string {
+  const fmt = (h: number, minute: string) => {
+    const h12 = h % 12 || 12;
+    const mer = h < 12 ? 'AM' : 'PM';
+    return `${h12}:${minute} ${mer}`;
+  };
+  return `${fmt(startHour, '00')} – ${fmt(endHour, '59')}`;
+}
+
+export function formatDhakaDateTime(
+  value?: string,
+  periods?: TimeOfDayPeriodConfig[]
+): string {
   if (!value) return '—';
   const timestamp = Date.parse(value);
   if (!Number.isFinite(timestamp)) return '—';
@@ -182,17 +492,35 @@ function formatDhakaDateTime(value?: string): string {
   }).formatToParts(timestamp);
   const getPart = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((part) => part.type === type)?.value || '';
-  const hour24 = Number(getPart('hour'));
+  const hour24 = Number(getPart('hour')) % 24;
   const hour12 = hour24 % 12 || 12;
   const meridiem = hour24 < 12 ? 'am' : 'pm';
-  const bengaliDayPart = hour24 < 12 ? 'সকাল' : 'সন্ধ্যা';
+  const bengaliDayPart = resolveTimeOfDayLabel(hour24, periods);
   return `${getPart('day')}-${getPart('month')}-${getPart('year')}, ${hour12}.${getPart('minute')}${meridiem} ${bengaliDayPart}`;
+}
+
+export function getDhakaTimePeriodLabel(
+  value?: string,
+  periods?: TimeOfDayPeriodConfig[]
+): string {
+  if (!value) return '—';
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return '—';
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Dhaka',
+    hour: '2-digit',
+    hour12: false,
+  }).formatToParts(timestamp);
+  const hourStr = parts.find((part) => part.type === 'hour')?.value;
+  if (hourStr === undefined) return '—';
+  return resolveTimeOfDayLabel(Number(hourStr) % 24, periods);
 }
 
 export function formatNetworkNotificationEvent(
   event: NetworkNotificationEvent,
   templates?: NotificationMessageTemplates,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  timePeriods?: TimeOfDayPeriodConfig[]
 ): NetworkNotificationEvent {
   if (event.type === 'admin_broadcast' || event.type === 'db_high') return event;
   const resolvedTemplates = normalizeNotificationMessageTemplates(templates);
@@ -217,18 +545,63 @@ export function formatNetworkNotificationEvent(
     )
     .replace(/(\d+)m(?:\s+(\d+)s)?/, (_, minutes: string) => `${minutes} মিনিট`)
     .replace(/(\d+)s/, (_, seconds: string) => `${seconds} সেকেন্ড`);
+  const stripCorePrefix = (raw?: string): string => {
+    const clean = String(raw || '').trim();
+    if (!clean) return '';
+    const stripped = clean.replace(/^C\d+\s*[·:\-]\s*/i, '').trim();
+    return stripped || clean;
+  };
+  const dropCoreText = event.fiberCoreColor
+    ? `${event.fiberCoreColor}${event.splitterPort ? ` · P${event.splitterPort}` : ''}`
+    : '';
+  const tjCoreText = event.tjCoreColor || '';
+  const tjCoreName = stripCorePrefix(tjCoreText);
+  const dropCoreName = stripCorePrefix(event.fiberCoreColor);
+  const coreSimple =
+    tjCoreName && dropCoreName
+      ? tjCoreName.toLowerCase() === dropCoreName.toLowerCase()
+        ? tjCoreName
+        : `${tjCoreName} (Drop: ${dropCoreName}${event.splitterPort ? ` · P${event.splitterPort}` : ''})`
+      : tjCoreName ||
+        (dropCoreName
+          ? `${dropCoreName}${event.splitterPort ? ` · P${event.splitterPort}` : ''}`
+          : '') ||
+        '—';
+  const coreDetailParts: string[] = [];
+  if (tjCoreName) coreDetailParts.push(`Core: ${tjCoreName}`);
+  if (dropCoreName && dropCoreName.toLowerCase() !== tjCoreName.toLowerCase()) {
+    coreDetailParts.push(
+      `Drop: ${dropCoreName}${event.splitterPort ? ` · P${event.splitterPort}` : ''}`
+    );
+  } else if (!tjCoreName && event.splitterPort) {
+    coreDetailParts.push(`Port ${event.splitterPort}`);
+  }
+  const coreSummary = coreDetailParts.join(' · ');
+  const tjDetail =
+    event.tjLabel && coreSummary
+      ? `${event.tjLabel} (${coreSummary})`
+      : event.tjLabel || coreSummary || '—';
+
   const values: Record<string, string> = {
     customerName: event.customerName || '—',
     customerId: event.customerId || '—',
     pppoeUsername: event.pppoeUsername || '—',
     ponPort: event.ponPort || '—',
     tj: event.tjLabel || '—',
+    core: coreSimple,
+    tjDetail,
+    tjCoreColor: tjCoreText || '—',
+    coreColor: dropCoreText || '—',
+    tjCoreInfo: coreSummary || '—',
+    splitterPort: event.splitterPort ? `Port ${event.splitterPort}` : '—',
     area: event.area || '—',
     status: event.statusLabel || '—',
-    downSince: formatDhakaDateTime(outageStartedAt),
+    downSince: formatDhakaDateTime(outageStartedAt, timePeriods),
+    downSincePeriod: getDhakaTimePeriodLabel(outageStartedAt, timePeriods),
     downTime: compactDownTime || '—',
     downTimeBn: bengaliDownTime || '—',
-    timestamp: formatDhakaDateTime(event.timestamp),
+    timestamp: formatDhakaDateTime(event.timestamp, timePeriods),
+    timePeriod: getDhakaTimePeriodLabel(event.timestamp, timePeriods),
   };
   const applyTemplate = (value: string) =>
     value.replace(/\{([A-Za-z][A-Za-z0-9]*)\}/g, (placeholder, key: string) =>
@@ -260,19 +633,6 @@ export function classifyDbForNotification(
   return 'normal';
 }
 
-function getOnuIdentityKey(onu: VsolOnuRecord): string {
-  const mac = normalizeMacAddress(onu.macOrSn);
-  if (mac && !mac.startsWith('ONU-')) return `mac::${mac}`;
-  return `port::${onu.ponPort.trim().toLowerCase()}::${onu.onuId.trim().toLowerCase()}`;
-}
-
-function formatPowerReason(onu: VsolOnuRecord): string {
-  if (onu.status === 'LOS') return 'LOS / Fiber Down';
-  if (onu.status === 'DyingGasp') return 'Power Off (DyingGasp)';
-  if (onu.status === 'Offline') return 'ONU Offline';
-  return 'ONU Online';
-}
-
 export function buildSessionOutageKey(
   username: string,
   offlineSince?: string,
@@ -301,17 +661,17 @@ export function getSessionOfflineDurationMs(
 }
 
 /**
- * Compares previous vs next MikroTik PPPoE (and optional legacy ONU) snapshots to emit
+ * Compares previous vs next MikroTik PPPoE snapshots to emit
  * deduplicated real-time notification events strictly for portal customers:
  *  - Connection Down (respecting linkDownScope, per-customer toggle/mute, and offlineNotifyDelaySec)
  *  - Back Online (PPPoE Connected)
  */
 export function detectNetworkTransitionEvents(params: {
-  prevOnus: VsolOnuRecord[];
-  nextOnus: VsolOnuRecord[];
   prevSessions: MikrotikSession[];
   nextSessions: MikrotikSession[];
   customers: Customer[];
+  tjBoxes?: PonTjBox[];
+  pons?: PonGroup[];
   prefs?: Partial<NetworkNotificationPrefs>;
   nowIso?: string;
   nowMs?: number;
@@ -319,11 +679,11 @@ export function detectNetworkTransitionEvents(params: {
   onlyPortalCustomers?: boolean;
 }): NetworkNotificationEvent[] {
   const {
-    prevOnus,
-    nextOnus,
     prevSessions,
     nextSessions,
     customers,
+    tjBoxes,
+    pons,
     nowIso = new Date().toISOString(),
     alreadyNotifiedOutageKeys,
     onlyPortalCustomers = true,
@@ -344,152 +704,7 @@ export function detectNetworkTransitionEvents(params: {
   const events: NetworkNotificationEvent[] = [];
   const notifiedUserKeys = new Set<string>();
 
-  // 1. Optional legacy ONU transitions (only compare when a previous baseline exists)
-  if (prevOnus.length > 0 && nextOnus.length > 0 && delayMs === 0) {
-    const prevByKey = new Map<string, VsolOnuRecord>();
-    for (const o of prevOnus) {
-      prevByKey.set(getOnuIdentityKey(o), o);
-    }
-
-    for (const next of nextOnus) {
-      const key = getOnuIdentityKey(next);
-      const prev = prevByKey.get(key);
-      if (!prev) continue;
-
-      const matchedCustomer = findMatchingCustomerForOnu(next, customers);
-      if (onlyPortalCustomers && !matchedCustomer) continue;
-      if (matchedCustomer && !isCustomerNotificationEnabled(prefs.linkDownScope === 'off' ? 'all' : prefs.linkDownScope, matchedCustomer)) {
-        continue;
-      }
-
-      const customerName =
-        matchedCustomer?.name || next.onuName || next.description || `ONU #${next.onuId}`;
-      const pppoeUsername =
-        matchedCustomer?.pppoeUsername || next.pppoeUsername || matchedCustomer?.custId;
-      const tjLabel = formatTjLabel(matchedCustomer?.tjNumber || next.tjNumber) || undefined;
-      const locText = [next.ponPort, tjLabel].filter(Boolean).join(' · ');
-      const dbmText =
-        next.onuRxDbm !== null && Number.isFinite(next.onuRxDbm)
-          ? ` · ${formatDbm(next.onuRxDbm)}`
-          : '';
-      const pppoePrefix = pppoeUsername ? `${pppoeUsername} · ` : '';
-
-      const wasOnline = prev.status === 'Online';
-      const isOnline = next.status === 'Online';
-
-      // A) Connection Down
-      if (
-        prefs.notifyConnectionDown &&
-        wasOnline &&
-        !isOnline &&
-        shouldEmitLinkDown(prefs.linkDownScope, matchedCustomer)
-      ) {
-        const reason = formatPowerReason(next);
-        events.push({
-          id: `down::onu::${key}::${next.status}::${nowIso.slice(0, 16)}`,
-          type: 'connection_down',
-          severity: 'critical',
-          title: `Connection Down — ${customerName}`,
-          body: `${pppoePrefix}${locText} · ${reason}${dbmText}`,
-          customerName,
-          area: matchedCustomer?.area,
-          customerId: matchedCustomer?.id,
-          pppoeUsername,
-          ponPort: next.ponPort,
-          tjLabel,
-          outageStartedAt: next.lastUpdatedAt || nowIso,
-          downTime: '0s',
-          onuRxDbm: next.onuRxDbm,
-          statusLabel: reason,
-          timestamp: nowIso,
-        });
-        if (pppoeUsername) notifiedUserKeys.add(`down::${pppoeUsername.toLowerCase()}`);
-      }
-
-      // B) Back Online
-      if (prefs.notifyConnectionOnline && !wasOnline && isOnline) {
-        const outageStartedAt = prev.lastUpdatedAt || undefined;
-        events.push({
-          id: `online::onu::${key}::${nowIso.slice(0, 16)}`,
-          type: 'connection_online',
-          severity: 'success',
-          title: `Back Online — ${customerName}`,
-          body: `${pppoePrefix}${locText} · Online${dbmText}`,
-          customerName,
-          area: matchedCustomer?.area,
-          customerId: matchedCustomer?.id,
-          pppoeUsername,
-          ponPort: next.ponPort,
-          tjLabel,
-          outageStartedAt,
-          downTime: outageStartedAt
-            ? formatDowntimeDuration(outageStartedAt, undefined, resolvedNowMs)
-            : undefined,
-          onuRxDbm: next.onuRxDbm,
-          statusLabel: 'Online',
-          timestamp: nowIso,
-        });
-        if (pppoeUsername) notifiedUserKeys.add(`online::${pppoeUsername.toLowerCase()}`);
-      }
-
-      // C) High / Critical dB transition
-      if (prefs.notifyHighDb && next.onuRxDbm !== null && Number.isFinite(next.onuRxDbm)) {
-        const prevBand = classifyDbForNotification(
-          prev.onuRxDbm,
-          prefs.highLossThresholdDbm,
-          prefs.includeWeakDb
-        );
-        const nextBand = classifyDbForNotification(
-          next.onuRxDbm,
-          prefs.highLossThresholdDbm,
-          prefs.includeWeakDb
-        );
-
-        const worsenedSignificantly =
-          (nextBand === 'critical_loss' || nextBand === 'high_power') &&
-          prev.onuRxDbm !== null &&
-          Number.isFinite(prev.onuRxDbm) &&
-          Math.abs(next.onuRxDbm - prev.onuRxDbm) >= 2.0;
-
-        const crossedIntoAlert =
-          nextBand !== 'normal' &&
-          (prevBand === 'normal' ||
-            (prevBand === 'weak_loss' && nextBand === 'critical_loss') ||
-            worsenedSignificantly);
-
-        if (crossedIntoAlert) {
-          const isHighPower = nextBand === 'high_power';
-          const isWeak = nextBand === 'weak_loss';
-          const bandLabel = isHighPower
-            ? 'High Optical Power (> -8 dBm)'
-            : isWeak
-              ? 'Weak / Rising dB'
-              : `High dB Loss (<= ${prefs.highLossThresholdDbm} dBm)`;
-
-          events.push({
-            id: `db::onu::${key}::${nextBand}::${Math.round(next.onuRxDbm * 10)}::${nowIso.slice(0, 16)}`,
-            type: 'db_high',
-            severity: isWeak ? 'warning' : 'critical',
-            title: isHighPower
-              ? `High Laser dB — ${customerName}`
-              : `High dB Alert — ${customerName}`,
-            body: `${pppoePrefix}${locText} · Power: ${formatDbm(next.onuRxDbm)} (${bandLabel})`,
-            customerName,
-            area: matchedCustomer?.area,
-            customerId: matchedCustomer?.id,
-            pppoeUsername,
-            ponPort: next.ponPort,
-            tjLabel,
-            onuRxDbm: next.onuRxDbm,
-            statusLabel: `${formatDbm(next.onuRxDbm)}`,
-            timestamp: nowIso,
-          });
-        }
-      }
-    }
-  }
-
-  // 2. MikroTik PPPoE session transitions (strictly matched portal customers when onlyPortalCustomers is true)
+  // MikroTik PPPoE session transitions (strictly matched portal customers when onlyPortalCustomers is true)
   if (prevSessions.length > 0 && nextSessions.length > 0) {
     const prevByUser = new Map<string, MikrotikSession>();
     for (const s of prevSessions) {
@@ -514,7 +729,14 @@ export function detectNetworkTransitionEvents(params: {
           if (!shouldEmitLinkDown(prefs.linkDownScope, matchedCustomer)) continue;
 
           const customerName = matchedCustomer?.name || prev.username;
-          const tjLabel = formatTjLabel(matchedCustomer?.tjNumber) || undefined;
+          const fiber = resolveCustomerFiberCoreDetails(matchedCustomer, tjBoxes, pons);
+          const tjLabel = fiber.tjLabel;
+          const coreHint = [
+            fiber.tjCoreColor ? `TJ Core: ${fiber.tjCoreColor}` : null,
+            fiber.fiberCoreColor ? `Drop: ${fiber.fiberCoreColor}` : null,
+          ]
+            .filter(Boolean)
+            .join(' · ');
           const lastLog = next?.lastLog ? ` · ${next.lastLog}` : '';
           const outageKey = buildSessionOutageKey(
             prev.username,
@@ -532,12 +754,16 @@ export function detectNetworkTransitionEvents(params: {
             type: 'connection_down',
             severity: 'critical',
             title: `Connection Off — ${customerName}`,
-            body: `${prev.username}${tjLabel ? ` · ${tjLabel}` : ''} · PPPoE Disconnected${lastLog}`,
+            body: `${prev.username}${tjLabel ? ` · ${tjLabel}` : ''}${coreHint ? ` (${coreHint})` : ''} · PPPoE Disconnected${lastLog}`,
             customerName,
             area: matchedCustomer?.area,
             customerId: matchedCustomer?.id,
             pppoeUsername: prev.username,
+            ponPort: fiber.ponPort,
             tjLabel,
+            fiberCoreColor: fiber.fiberCoreColor,
+            tjCoreColor: fiber.tjCoreColor,
+            splitterPort: fiber.splitterPort,
             outageStartedAt,
             downTime: formatDowntimeDuration(outageStartedAt, undefined, resolvedNowMs) || '0s',
             statusLabel: 'PPPoE Offline',
@@ -566,7 +792,14 @@ export function detectNetworkTransitionEvents(params: {
           if (alreadyNotifiedOutageKeys?.has(outageKey)) continue;
 
           const customerName = matchedCustomer?.name || next.username;
-          const tjLabel = formatTjLabel(matchedCustomer?.tjNumber) || undefined;
+          const fiber = resolveCustomerFiberCoreDetails(matchedCustomer, tjBoxes, pons);
+          const tjLabel = fiber.tjLabel;
+          const coreHint = [
+            fiber.tjCoreColor ? `TJ Core: ${fiber.tjCoreColor}` : null,
+            fiber.fiberCoreColor ? `Drop: ${fiber.fiberCoreColor}` : null,
+          ]
+            .filter(Boolean)
+            .join(' · ');
           const downtimeStr =
             formatDowntimeDuration(
               next.offlineSince,
@@ -585,12 +818,16 @@ export function detectNetworkTransitionEvents(params: {
             type: 'connection_down',
             severity: 'critical',
             title: `Connection Off (${downtimeStr}) — ${customerName}`,
-            body: `${next.username}${tjLabel ? ` · ${tjLabel}` : ''} · ${downtimeStr} ধরে অফলাইন`,
+            body: `${next.username}${tjLabel ? ` · ${tjLabel}` : ''}${coreHint ? ` (${coreHint})` : ''} · ${downtimeStr} ধরে অফলাইন`,
             customerName,
             area: matchedCustomer?.area,
             customerId: matchedCustomer?.id,
             pppoeUsername: next.username,
+            ponPort: fiber.ponPort,
             tjLabel,
+            fiberCoreColor: fiber.fiberCoreColor,
+            tjCoreColor: fiber.tjCoreColor,
+            splitterPort: fiber.splitterPort,
             outageStartedAt,
             downTime: downtimeStr,
             statusLabel: `Down ${downtimeStr}`,
@@ -637,7 +874,14 @@ export function detectNetworkTransitionEvents(params: {
         }
 
         const customerName = matchedCustomer?.name || next.username;
-        const tjLabel = formatTjLabel(matchedCustomer?.tjNumber) || undefined;
+        const fiber = resolveCustomerFiberCoreDetails(matchedCustomer, tjBoxes, pons);
+        const tjLabel = fiber.tjLabel;
+        const coreHint = [
+          fiber.tjCoreColor ? `TJ Core: ${fiber.tjCoreColor}` : null,
+          fiber.fiberCoreColor ? `Drop: ${fiber.fiberCoreColor}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ');
         const ipPart = next.ipAddress ? ` · IP ${next.ipAddress}` : '';
         const outageStartedAt =
           prev.offlineSince ||
@@ -651,12 +895,16 @@ export function detectNetworkTransitionEvents(params: {
           type: 'connection_online',
           severity: 'success',
           title: `User Online — ${customerName}`,
-          body: `${next.username}${tjLabel ? ` · ${tjLabel}` : ''} · PPPoE Connected${ipPart}`,
+          body: `${next.username}${tjLabel ? ` · ${tjLabel}` : ''}${coreHint ? ` (${coreHint})` : ''} · PPPoE Connected${ipPart}`,
           customerName,
           area: matchedCustomer?.area,
           customerId: matchedCustomer?.id,
           pppoeUsername: next.username,
+          ponPort: fiber.ponPort,
           tjLabel,
+          fiberCoreColor: fiber.fiberCoreColor,
+          tjCoreColor: fiber.tjCoreColor,
+          splitterPort: fiber.splitterPort,
           outageStartedAt,
           downTime: outageStartedAt
             ? formatDowntimeDuration(outageStartedAt, undefined, resolvedNowMs)
@@ -676,92 +924,23 @@ export function detectNetworkTransitionEvents(params: {
  * (ignoring any external/unmatched MikroTik router sessions).
  */
 export function buildActiveNetworkAlertsList(params: {
-  oltOnus?: VsolOnuRecord[];
   mikrotikSessions?: MikrotikSession[];
   customers: Customer[];
+  tjBoxes?: PonTjBox[];
+  pons?: PonGroup[];
   highLossThresholdDbm?: number;
   includeWeakDb?: boolean;
   onlyPortalCustomers?: boolean;
 }): NetworkNotificationEvent[] {
   const {
-    oltOnus = [],
     mikrotikSessions = [],
     customers,
-    highLossThresholdDbm = -28,
-    includeWeakDb = false,
+    tjBoxes,
+    pons,
     onlyPortalCustomers = true,
   } = params;
   const list: NetworkNotificationEvent[] = [];
   const coveredUsers = new Set<string>();
-
-  for (const onu of oltOnus) {
-    const matchedCustomer = findMatchingCustomerForOnu(onu, customers);
-    if (onlyPortalCustomers && !matchedCustomer) continue;
-
-    const customerName =
-      matchedCustomer?.name || onu.onuName || onu.description || `ONU #${onu.onuId}`;
-    const pppoeUsername =
-      matchedCustomer?.pppoeUsername || onu.pppoeUsername || matchedCustomer?.custId;
-    if (pppoeUsername) coveredUsers.add(pppoeUsername.trim().toLowerCase());
-    if (matchedCustomer?.id) coveredUsers.add(`cust::${matchedCustomer.id}`);
-
-    const tjLabel = formatTjLabel(matchedCustomer?.tjNumber || onu.tjNumber) || undefined;
-    const locText = [onu.ponPort, tjLabel].filter(Boolean).join(' · ');
-    const pppoePrefix = pppoeUsername ? `${pppoeUsername} · ` : '';
-
-    if (onu.status !== 'Online') {
-      const reason = formatPowerReason(onu);
-      list.push({
-        id: `active::down::${onu.id}`,
-        type: 'connection_down',
-        severity: 'critical',
-        title: `Connection Down — ${customerName}`,
-        body: `${pppoePrefix}${locText} · ${reason}`,
-        customerName,
-        area: matchedCustomer?.area,
-        customerId: matchedCustomer?.id,
-        pppoeUsername,
-        ponPort: onu.ponPort,
-        tjLabel,
-        outageStartedAt: onu.lastUpdatedAt || undefined,
-        downTime: onu.lastUpdatedAt
-          ? formatDowntimeDuration(onu.lastUpdatedAt)
-          : undefined,
-        onuRxDbm: onu.onuRxDbm,
-        statusLabel: reason,
-        timestamp: onu.lastUpdatedAt || new Date().toISOString(),
-      });
-      continue;
-    }
-
-    const dbBand = classifyDbForNotification(
-      onu.onuRxDbm,
-      highLossThresholdDbm,
-      includeWeakDb
-    );
-    if (dbBand !== 'normal' && onu.onuRxDbm !== null) {
-      const isWeak = dbBand === 'weak_loss';
-      list.push({
-        id: `active::db::${onu.id}`,
-        type: 'db_high',
-        severity: isWeak ? 'warning' : 'critical',
-        title:
-          dbBand === 'high_power'
-            ? `High Laser dB — ${customerName}`
-            : `High dB Alert — ${customerName}`,
-        body: `${pppoePrefix}${locText} · Power: ${formatDbm(onu.onuRxDbm)}`,
-        customerName,
-        area: matchedCustomer?.area,
-        customerId: matchedCustomer?.id,
-        pppoeUsername,
-        ponPort: onu.ponPort,
-        tjLabel,
-        onuRxDbm: onu.onuRxDbm,
-        statusLabel: formatDbm(onu.onuRxDbm),
-        timestamp: onu.lastUpdatedAt || new Date().toISOString(),
-      });
-    }
-  }
 
   for (const session of mikrotikSessions) {
     if (session.online) continue;
@@ -775,7 +954,14 @@ export function buildActiveNetworkAlertsList(params: {
     if (matchedCustomer) coveredUsers.add(`cust::${matchedCustomer.id}`);
 
     const customerName = matchedCustomer?.name || session.username;
-    const tjLabel = formatTjLabel(matchedCustomer?.tjNumber) || undefined;
+    const fiber = resolveCustomerFiberCoreDetails(matchedCustomer, tjBoxes, pons);
+    const tjLabel = fiber.tjLabel;
+    const coreHint = [
+      fiber.tjCoreColor ? `TJ Core: ${fiber.tjCoreColor}` : null,
+      fiber.fiberCoreColor ? `Drop: ${fiber.fiberCoreColor}` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
     const downtimeText =
       session.downtime ||
       formatDowntimeDuration(session.offlineSince, session.lastLog || matchedCustomer?.lastLogout);
@@ -792,12 +978,16 @@ export function buildActiveNetworkAlertsList(params: {
       type: 'connection_down',
       severity: 'critical',
       title: `Connection Down — ${customerName}`,
-      body: `${session.username}${tjLabel ? ` · ${tjLabel}` : ''}${ipPart} · ${statusLabel}`,
+      body: `${session.username}${tjLabel ? ` · ${tjLabel}` : ''}${coreHint ? ` (${coreHint})` : ''}${ipPart} · ${statusLabel}`,
       customerName,
       area: matchedCustomer?.area,
       customerId: matchedCustomer?.id,
       pppoeUsername: session.username,
+      ponPort: fiber.ponPort,
       tjLabel,
+      fiberCoreColor: fiber.fiberCoreColor,
+      tjCoreColor: fiber.tjCoreColor,
+      splitterPort: fiber.splitterPort,
       outageStartedAt,
       downTime: downtimeText,
       statusLabel,

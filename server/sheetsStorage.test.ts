@@ -81,7 +81,6 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
         area: 'Rupsha East',
         parentTjId: 'tj-2', // cycle with tj-2!
         splitterRatio: '1:4',
-        oltToTjMeters: 365.4,
         measuredPowerDbm: -18.256,
         createdAt: '2026-12-01T00:00:00Z',
       },
@@ -109,7 +108,6 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
         ponId: 'pon-missing',
         tjNumber: '1',
         pppoeUsername: 'jakir_15011',
-        oltToTjMeters: 365,
         tjDistanceMeters: 55,
         manualPowerDbm: -19.456,
         fiberCoreColor: 'blue',
@@ -117,6 +115,10 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
         linkDownSmsEnabled: true,
         networkNotificationsEnabled: false,
         onuMac: 'e0-67-b3-11-22-33',
+        routerWebIp: '172.19.112.194',
+        routerWebPort: 2020,
+        routerWebProtocol: 'https',
+        routerWebPassword: 'S1234567',
         updatedAt: '2026-12-01T00:00:00Z',
       },
     ],
@@ -143,31 +145,16 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
       },
     ],
     networkDiagram: {
-      oltLabel: 'Main OLT-01',
-      oltPowerDbm: 4.5,
+      rootLabel: 'Main Core-01',
+      rootPowerDbm: 4.5,
       positions: { 'pon::pon-1': { x: 420, y: 120 } },
     },
-    oltOnus: [
-      {
-        id: 'onu-1',
-        ponPort: 'EPON0/1',
-        onuId: '1',
-        macOrSn: 'e0:67:b3:11:22:33',
-        status: 'Online',
-        onuRxDbm: -19.5,
-        oltRxDbm: -21.2,
-        distanceMeters: 420.2,
-        tjNumber: '1',
-        pppoeUsername: 'jakir_15011',
-      },
-    ],
   };
 
   const { database: clean, report } = sanitizeAndNormalizeDatabase(dirtyDb);
   assert.equal(report.healthy, false);
   assert.equal(clean.areas?.length, 1);
   assert.equal(clean.tjBoxes?.[0].name, 'TJ-1');
-  assert.equal(clean.tjBoxes?.[0].oltToTjMeters, 365);
   assert.equal(clean.tjBoxes?.[0].measuredPowerDbm, -18.26);
   // Cycle must be broken
   assert.equal(clean.tjBoxes?.[0].parentTjId, undefined);
@@ -184,21 +171,21 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
   assert.equal(clean.customers[0].splitterPort, 2);
   assert.equal(clean.customers[0].linkDownSmsEnabled, true);
   assert.equal(clean.customers[0].networkNotificationsEnabled, false);
+  assert.equal(clean.customers[0].routerWebIp, '172.19.112.194');
+  assert.equal(clean.customers[0].routerWebPort, 2020);
+  assert.equal(clean.customers[0].routerWebProtocol, 'https');
+  assert.equal(clean.customers[0].routerWebPassword, 'S1234567');
   assert.equal(clean.pons?.[0].splitterRatio, '1:4');
 
-  // Portable backups strip removed OLT fields and secret connection configs.
+  // Portable backups strip secret connection configs.
   const portable = buildSanitizedPortableDatabase(dirtyDb);
   assert.equal(portable.appsScriptUrl, undefined);
   assert.equal(portable.mikrotikConfig, undefined);
-  assert.equal(portable.oltConfig, undefined);
   assert.equal(portable.tjBoxes?.length, 2);
-  assert.equal(portable.oltOnus, undefined);
   assert.equal(portable.customers[0].pppoeUsername, 'jakir_15011');
   assert.equal(portable.customers[0].networkNotificationsEnabled, false);
-  assert.equal(portable.customers[0].oltToTjMeters, undefined);
-  assert.equal(portable.tjBoxes?.[0].oltToTjMeters, undefined);
   assert.equal(portable.tjBoxes?.[1].parentSplitterPort, 2);
-  assert.equal(portable.networkDiagram?.oltLabel, 'Main OLT-01');
+  assert.equal(portable.networkDiagram?.rootLabel, 'Main Core-01');
   assert.equal(portable.networkDiagram?.positions['pon::pon-1']?.x, 420);
 });
 
@@ -209,6 +196,7 @@ test('google-apps-script/Code.gs v2.3 template removes legacy OLT columns and pe
   assert.ok(code.includes('function initializeSheets(ss)'));
   assert.ok(code.includes('function removeLegacyOltData(ss)'));
   assert.ok(code.includes('customerNetworkNotificationsJson'));
+  assert.ok(code.includes('customerRouterAccessJson'));
   assert.ok(code.includes('networkDiagramJson'));
   assert.ok(code.includes('mikrotikConfigJson'));
   assert.ok(code.includes('mikrotikSessionsJson'));

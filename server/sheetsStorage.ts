@@ -3,9 +3,15 @@ import fs from 'fs';
 import path from 'path';
 import type { PortalDatabase } from './seedData';
 import type { StoredMikrotikConfig } from './networkApi';
-import type { MikrotikSession, OnuLinkStatus, PonTjBox, VsolOnuRecord } from '../src/types/portal';
+import type { MikrotikSession, PonTjBox } from '../src/types/portal';
 import { parseFlexibleDate } from '../src/utils/billing.js';
-import { normalizeMacAddress } from '../src/utils/network.js';
+import {
+  normalizeMacAddress,
+  sanitizeRouterWebIp,
+  sanitizeRouterWebPassword,
+  sanitizeRouterWebPort,
+  sanitizeRouterWebProtocol,
+} from '../src/utils/network.js';
 import { clampOfflineNotifyDelaySec } from '../src/utils/networkNotifications.js';
 import { createDefaultPonGroups, formatTjLabel } from '../src/utils/pon.js';
 
@@ -113,34 +119,10 @@ function cleanOptionalMeters(value: unknown): number | undefined {
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : undefined;
 }
 
-function cleanNullableNumber(value: unknown): number | null {
-  if (value === null || value === undefined || value === '') return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
-}
-
-function omitOltToTjDistance<T extends { oltToTjMeters?: number | null }>(
-  record: T
-): Omit<T, 'oltToTjMeters'> {
-  const copy = { ...record };
-  delete copy.oltToTjMeters;
-  return copy;
-}
-
 function cleanOptionalDbm(value: unknown): number | undefined {
   if (value === null || value === undefined || value === '') return undefined;
   const n = Number(value);
   return Number.isFinite(n) && n >= -60 && n <= 15 ? Number(n.toFixed(2)) : undefined;
-}
-
-function cleanOnuStatus(value: unknown): OnuLinkStatus {
-  const s = String(value ?? '').trim();
-  if (s === 'Online' || s === 'Offline' || s === 'LOS' || s === 'DyingGasp') return s;
-  const low = s.toLowerCase();
-  if (low.includes('los')) return 'LOS';
-  if (low.includes('dying') || low.includes('power')) return 'DyingGasp';
-  if (low === 'offline' || low === 'down') return 'Offline';
-  return 'Online';
 }
 
 export interface DatabaseIntegrityReport {
@@ -178,8 +160,11 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
       const splitterRatio = String(p.splitterRatio || '').trim().slice(0, 16);
       const measuredPowerDbm = cleanOptionalDbm(p.measuredPowerDbm);
       const coreColor = String(p.coreColor || '').trim().slice(0, 32);
+      const rawDesc = typeof p.description === 'string' ? p.description : '';
+      const cleanDesc = rawDesc.replace(/^OLT Port\b/i, 'Feeder Port');
       return {
         ...p,
+        ...(rawDesc ? { description: cleanDesc } : {}),
         ...(splitterRatio ? { splitterRatio } : {}),
         ...(measuredPowerDbm !== undefined ? { measuredPowerDbm } : {}),
         ...(coreColor ? { coreColor } : {}),
@@ -220,7 +205,6 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
       continue;
     }
     seenTjIds.add(rawTj.id);
-    const cleanedOltDist = cleanOptionalMeters(rawTj.oltToTjMeters);
     const cleanedPower = cleanOptionalDbm(rawTj.measuredPowerDbm);
     const cleanedArea = String(rawTj.area || '').trim();
     const cleanedRatio = String(rawTj.splitterRatio || '').trim();
@@ -239,7 +223,6 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
       ...(cleanedParent ? { parentTjId: cleanedParent } : {}),
       ...(cleanedParentPort !== undefined ? { parentSplitterPort: cleanedParentPort } : {}),
       ...(cleanedRatio ? { splitterRatio: cleanedRatio } : {}),
-      ...(cleanedOltDist !== undefined ? { oltToTjMeters: cleanedOltDist } : {}),
       ...(cleanedPower !== undefined ? { measuredPowerDbm: cleanedPower } : {}),
       ...(cleanedCoreColor ? { coreColor: cleanedCoreColor } : {}),
       createdAt: rawTj.createdAt || new Date().toISOString(),
@@ -287,7 +270,6 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
         repairs.push(`Cleared orphaned ponId on customer ${c.custId}`);
       }
       const tjNumber = formatTjLabel(c.tjNumber) || undefined;
-      const oltToTjMeters = cleanOptionalMeters(c.oltToTjMeters);
       const tjDistanceMeters = cleanOptionalMeters(c.tjDistanceMeters);
       const manualPowerDbm = cleanOptionalDbm(c.manualPowerDbm);
       const fiberCoreColor = String(c.fiberCoreColor || '').trim().slice(0, 32) || undefined;
@@ -300,16 +282,25 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
         typeof c.linkDownSmsEnabled === 'boolean' ? c.linkDownSmsEnabled : undefined;
       const linkDownMuted = c.linkDownMuted === true ? true : undefined;
       const onuMac = c.onuMac ? normalizeMacAddress(c.onuMac) : undefined;
+      const routerWebIp = sanitizeRouterWebIp(c.routerWebIp);
+      const routerWebPort = sanitizeRouterWebPort(c.routerWebPort);
+      const routerWebProtocol = sanitizeRouterWebProtocol(c.routerWebProtocol);
+      const routerWebPassword = sanitizeRouterWebPassword(c.routerWebPassword);
       const netBillNum = Number(c.netBill);
       const balNum = Number(c.balance);
+      const cleanCustomer = { ...c } as Record<string, unknown>;
+      delete cleanCustomer.oltToTjMeters;
+      delete cleanCustomer.routerWebIp;
+      delete cleanCustomer.routerWebPort;
+      delete cleanCustomer.routerWebProtocol;
+      delete cleanCustomer.routerWebPassword;
       return {
-        ...c,
+        ...(cleanCustomer as unknown as typeof c),
         netBill: Number.isFinite(netBillNum) && netBillNum >= 0 ? Math.round(netBillNum) : 0,
         balance: Number.isFinite(balNum) ? Math.round(balNum) : 0,
         expDate: normalizeSheetDate(c.expDate),
         ponId,
         tjNumber,
-        oltToTjMeters,
         tjDistanceMeters,
         ...(manualPowerDbm !== undefined ? { manualPowerDbm } : {}),
         ...(fiberCoreColor ? { fiberCoreColor } : {}),
@@ -317,6 +308,10 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
         ...(linkDownSmsEnabled !== undefined ? { linkDownSmsEnabled } : {}),
         ...(linkDownMuted ? { linkDownMuted: true } : {}),
         onuMac,
+        ...(routerWebIp ? { routerWebIp } : {}),
+        ...(routerWebPort !== undefined ? { routerWebPort } : {}),
+        ...(routerWebProtocol ? { routerWebProtocol } : {}),
+        ...(routerWebPassword ? { routerWebPassword } : {}),
         lastPaymentDate: c.lastPaymentDate ? normalizeSheetDate(c.lastPaymentDate) : undefined,
         newConnectionUntil: c.newConnectionUntil
           ? normalizeSheetDate(c.newConnectionUntil)
@@ -344,44 +339,7 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
       newExpDate: normalizeSheetDate(r.newExpDate),
     }));
 
-  // 6. OLT ONUs
-  const seenOnuIds = new Set<string>();
-  const oltOnus: VsolOnuRecord[] = [];
-  for (const rawOnu of Array.isArray(database.oltOnus) ? database.oltOnus : []) {
-    if (!rawOnu || !rawOnu.id || seenOnuIds.has(rawOnu.id)) continue;
-    seenOnuIds.add(rawOnu.id);
-    const tjNumber = formatTjLabel(rawOnu.tjNumber) || undefined;
-    const oltToTjMeters = cleanNullableNumber(rawOnu.oltToTjMeters);
-    const tjDistanceMeters = cleanNullableNumber(rawOnu.tjDistanceMeters);
-    const distanceMeters = cleanNullableNumber(rawOnu.distanceMeters);
-    const clientMacs = Array.isArray(rawOnu.clientMacs)
-      ? Array.from(
-          new Set(
-            rawOnu.clientMacs
-              .map((m) => normalizeMacAddress(String(m || '')))
-              .filter(Boolean)
-          )
-        )
-      : undefined;
-    oltOnus.push({
-      ...rawOnu,
-      ponPort: String(rawOnu.ponPort || 'EPON0/1').trim(),
-      onuId: String(rawOnu.onuId || '1').trim(),
-      macOrSn: rawOnu.macOrSn ? normalizeMacAddress(rawOnu.macOrSn) : rawOnu.id,
-      ...(clientMacs && clientMacs.length > 0 ? { clientMacs } : { clientMacs: undefined }),
-      status: cleanOnuStatus(rawOnu.status),
-      onuRxDbm: cleanNullableNumber(rawOnu.onuRxDbm),
-      oltRxDbm: cleanNullableNumber(rawOnu.oltRxDbm),
-      txPowerDbm:
-        rawOnu.txPowerDbm !== undefined ? cleanNullableNumber(rawOnu.txPowerDbm) : undefined,
-      distanceMeters: distanceMeters !== null ? Math.round(distanceMeters) : null,
-      ...(tjNumber ? { tjNumber } : { tjNumber: undefined }),
-      ...(oltToTjMeters !== null ? { oltToTjMeters: Math.round(oltToTjMeters) } : {}),
-      ...(tjDistanceMeters !== null ? { tjDistanceMeters: Math.round(tjDistanceMeters) } : {}),
-    });
-  }
-
-  // 7. Push Subscriptions (deduplicated by endpoint) & Broadcast Notifications
+  // 6. Push Subscriptions (deduplicated by endpoint) & Broadcast Notifications
   const seenEndpoints = new Set<string>();
   const pushSubscriptions = (
     Array.isArray(database.pushSubscriptions) ? database.pushSubscriptions : []
@@ -434,8 +392,13 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
       }
     : undefined;
 
+  const rawDbClean = { ...database } as Record<string, unknown>;
+  delete rawDbClean.olts;
+  delete rawDbClean.oltConfig;
+  delete rawDbClean.oltOnus;
+
   const normalizedDb: PortalDatabase = {
-    ...database,
+    ...(rawDbClean as unknown as PortalDatabase),
     ...(unsealedMikrotik ? { mikrotikConfig: unsealedMikrotik } : {}),
     customers,
     receipts,
@@ -443,7 +406,6 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
     pons: finalPons,
     areas,
     tjBoxes,
-    oltOnus,
     mikrotikSessions: Array.isArray(database.mikrotikSessions) ? database.mikrotikSessions : [],
     ...(database.networkDiagram ? { networkDiagram: database.networkDiagram } : {}),
     pushSubscriptions,
@@ -467,7 +429,7 @@ export function normalizeDatabaseDates(database: PortalDatabase): PortalDatabase
 }
 
 /**
- * Strips connection secrets and removed OLT telemetry while retaining billing and PON data.
+ * Strips connection secrets while retaining billing and PON data.
  * MikroTik config/session data is excluded from shared Sheets sync.
  */
 export function buildSanitizedPortableDatabase(
@@ -488,12 +450,12 @@ export function buildSanitizedPortableDatabase(
 
   return {
     adminClaimed: Boolean(normalized.adminClaimed),
-    customers: normalized.customers.map(omitOltToTjDistance),
+    customers: normalized.customers,
     receipts: normalized.receipts,
     employees: normalized.employees,
     pons: normalized.pons || [],
     areas: normalized.areas || [],
-    tjBoxes: (normalized.tjBoxes || []).map(omitOltToTjDistance),
+    tjBoxes: normalized.tjBoxes || [],
     ...(normalized.networkDiagram ? { networkDiagram: normalized.networkDiagram } : {}),
     ...(sealedMikrotik ? { mikrotikConfig: sealedMikrotik } : {}),
     ...(compactSessions ? { mikrotikSessions: compactSessions } : {}),
@@ -501,6 +463,9 @@ export function buildSanitizedPortableDatabase(
       ? { pushVapidKeys: normalized.pushVapidKeys }
       : {}),
     ...(includePushRuntime ? { pushSubscriptions: normalized.pushSubscriptions || [] } : {}),
+    ...(includePushRuntime && normalized.discordNetworkWebhook
+      ? { discordNetworkWebhook: normalized.discordNetworkWebhook }
+      : {}),
     pendingNetworkAlertDeliveries: normalized.pendingNetworkAlertDeliveries || [],
     broadcastNotifications: normalized.broadcastNotifications || [],
     ...(normalized.autoPushConfig ? { autoPushConfig: normalized.autoPushConfig } : {}),

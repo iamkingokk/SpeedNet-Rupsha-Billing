@@ -12,43 +12,21 @@ import type {
   MikrotikStatusSnapshot,
   MikrotikSyslogTopic,
   NetworkConnectionSummary,
-  OltConnectionMode,
-  OltDevicePublic,
-  OltVendor,
-  OltWebProtocol,
-  VsolOltStatusSnapshot,
-  VsolOnuRecord,
 } from '../src/types/portal';
 import {
   createMikrotikSessionIndex,
-  findMatchingCustomerForSession,
   findMatchingSessionForCustomer,
   formatDowntimeDuration,
-  getOnuAllMacs,
   normalizeMacAddress,
   parseMikrotikSessionsPayload,
   parseNullableNumber,
   parseRouterOsTimestampIso,
-  parseVsolOltOnuPayload,
   stripPppoeRealm,
 } from '../src/utils/network.js';
 import {
   buildRestRootUrl,
   pullMikrotikNativeSessions,
 } from './mikrotikClient.js';
-import {
-  normalizeOltVendor,
-  pollOltViaSnmp,
-  sanitizeOltHostInput,
-  validateOltHostTarget,
-} from './oltSnmp.js';
-import {
-  buildOltWebOriginCandidates,
-  normalizeOltWebProtocol,
-  pollOltViaTelnetFallback,
-  pollOltViaWebHttpFallback,
-  requestOltHttpOrHttps,
-} from './oltWebTelnet.js';
 
 export const DEFAULT_SYSLOG_TOPICS: MikrotikSyslogTopic[] = [
   'info',
@@ -85,76 +63,118 @@ export interface StoredMikrotikConfig {
   routerInfo?: MikrotikRouterInfo;
   isDemoPreview?: boolean;
   isDisconnected?: boolean;
+  /** True when user temporarily turns off / disconnects MikroTik without deleting saved credentials */
+  paused?: boolean;
 }
 
-export interface StoredOltConfig {
-  apiUrl: string;
-  oltModel: string;
-  username: string;
-  password?: string;
-  opticalEndpointPath: string;
-  mode: 'api' | 'push';
-  autoSyncEnabled: boolean;
-  ingestSecret?: string;
-  lastSyncAt?: string;
-  lastError?: string;
-  isDemoPreview?: boolean;
-}
+const CLOUD_METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata',
+  'instance-data',
+]);
 
-export interface StoredOltDevice {
-  id: string;
-  clientOwner: string;
-  name: string;
-  ipHost: string;
-  vendor: OltVendor;
-  snmpCommunity: string;
-  snmpPort: number;
-  snmpProfile: string;
-  webTelnetUser: string;
-  webPassword?: string;
-  webProtocol?: OltWebProtocol;
-  httpPort: number;
-  httpsPort?: number;
-  telnetPort?: number;
-  enabled: boolean;
-  mode: OltConnectionMode;
-  opticalEndpointPath?: string;
-  ponPortCount?: number;
-  ponPorts?: string[];
-  ingestSecret?: string;
-  lastSyncAt?: string;
-  lastError?: string;
-  sysName?: string;
-  sysDescr?: string;
-  isDemoPreview?: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export function parseOltPonPortCount(value: unknown): number | undefined {
-  if (value === undefined || value === null || String(value).trim() === '') return undefined;
-  const num = Number(value);
-  if (!Number.isFinite(num)) return undefined;
-  const rounded = Math.trunc(num);
-  if (rounded < 1 || rounded > 64) return undefined;
-  return rounded;
-}
-
-export function resolveOltPonPorts(
-  device: Pick<StoredOltDevice, 'snmpProfile' | 'ponPortCount' | 'ponPorts'>,
-  deviceOnus: VsolOnuRecord[] = []
-): string[] {
-  const portSet = new Set<string>();
-  for (const p of device.ponPorts || []) {
-    const clean = String(p || '').trim().toUpperCase();
-    if (clean) portSet.add(clean);
+export function sanitizeHostInput(raw: unknown): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      return new URL(trimmed).hostname.trim();
+    } catch {
+      return trimmed;
+    }
   }
-  for (const onu of deviceOnus) {
-    const clean = String(onu.ponPort || '').trim().toUpperCase();
-    if (clean) portSet.add(clean);
+  const noPath = trimmed.split('/')[0].trim();
+  if (noPath.startsWith('[')) {
+    const closeIdx = noPath.indexOf(']');
+    return closeIdx > 0 ? noPath.slice(1, closeIdx) : noPath;
+  }
+  const colonCount = (noPath.match(/:/g) || []).length;
+  if (colonCount === 1) {
+    return noPath.split(':')[0].trim();
+  }
+  return noPath;
+}
+
+export async function validateHostTarget(
+  rawHost: string,
+  options?: { allowPrivateLan?: boolean }
+): Promise<{ ok: true; host: string } | { ok: false; error: string }> {
+  const allowPrivateLan = Boolean(options?.allowPrivateLan);
+  const host = sanitizeHostInput(rawHost);
+  if (!host || host.length > 255 || /\s/.test(host)) {
+    return {
+      ok: false,
+      error: 'অনুগ্রহ করে একটি বৈধ IP বা Hostname দিন (যেমন 192.168.88.1 বা router.isp.com)।',
+    };
   }
 
-  return Array.from(portSet).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const lower = host.toLowerCase();
+  if (CLOUD_METADATA_HOSTS.has(lower)) {
+    return { ok: false, error: 'উক্ত হোস্টনেম নিরাপত্তা কারণে অনুমোদিত নয়।' };
+  }
+  if (!allowPrivateLan && (lower === 'localhost' || lower.endsWith('.local') || lower.endsWith('.internal'))) {
+    return {
+      ok: false,
+      error:
+        'লোকালহোস্ট বা ইন্টারনাল হোস্টনেম ক্লাউড সার্ভার থেকে সরাসরি কানেক্ট করা যায় না। লোকাল সার্ভার ব্যবহার করুন অথবা পাবলিক IP/DDNS দিন।',
+    };
+  }
+
+  if (net.isIPv4(host)) {
+    const parts = host.split('.').map((p) => Number(p));
+    const isLoopbackOrMetadata =
+      parts.length !== 4 ||
+      parts.some((n) => Number.isNaN(n)) ||
+      parts[0] === 0 ||
+      parts[0] === 127 ||
+      (parts[0] === 169 && parts[1] === 254) ||
+      parts[0] >= 224;
+    if (isLoopbackOrMetadata && !(allowPrivateLan && host.startsWith('127.'))) {
+      return { ok: false, error: `রিজার্ভড বা মেটাডাটা IP (${host}) অনুমোদিত নয়।` };
+    }
+    if (!allowPrivateLan && isPrivateOrReservedIp(host)) {
+      return {
+        ok: false,
+        error:
+          'প্রাইভেট LAN IP (যেমন 192.168.x.x / 10.x.x.x) ক্লাউড সার্ভার থেকে সরাসরি কানেক্ট হয় না। লোকাল সার্ভার থেকে রান করুন অথবা পাবলিক IP/Tunnel দিন।',
+      };
+    }
+    return { ok: true, host };
+  }
+
+  if (net.isIPv6(host)) {
+    const cleanV6 = host.toLowerCase();
+    if (cleanV6 === '::' || cleanV6.startsWith('fe80:')) {
+      return { ok: false, error: 'অবৈধ বা লিংক-লোকাল IPv6 ঠিকানা।' };
+    }
+    if (!allowPrivateLan && (cleanV6 === '::1' || cleanV6.startsWith('fc') || cleanV6.startsWith('fd'))) {
+      return { ok: false, error: 'প্রাইভেট IPv6 ক্লাউড সার্ভার থেকে অনুমোদিত নয়।' };
+    }
+    return { ok: true, host };
+  }
+
+  if (!/^[a-z0-9.-]+$/i.test(host)) {
+    return { ok: false, error: 'Hostname ফরম্যাট সঠিক নয়।' };
+  }
+
+  if (!allowPrivateLan) {
+    try {
+      const records = await dns.lookup(host, { all: true });
+      if (!records || records.length === 0) {
+        return { ok: false, error: `হোস্টনেম (${host}) DNS-এ খুঁজে পাওয়া যায়নি।` };
+      }
+      if (records.some((r) => isPrivateOrReservedIp(r.address))) {
+        return {
+          ok: false,
+          error: 'ডোমেইনটি প্রাইভেট LAN IP-তে পয়েন্ট করছে। লোকাল সার্ভার ব্যবহার করুন অথবা পাবলিক IP দিন।',
+        };
+      }
+    } catch {
+      return { ok: false, error: `হোস্টনেম (${host}) রিজলভ করা যায়নি।` };
+    }
+  }
+
+  return { ok: true, host };
 }
 
 const BLOCKED_HOSTNAMES = new Set([
@@ -296,7 +316,7 @@ export function verifyConstantTimeSecret(provided: string, expected: string | un
   return crypto.timingSafeEqual(ha, hb);
 }
 
-export function generateIngestToken(prefix: 'mk' | 'olt'): string {
+export function generateIngestToken(prefix: 'mk' = 'mk'): string {
   return `${prefix}_${crypto.randomBytes(18).toString('hex')}`;
 }
 
@@ -442,6 +462,7 @@ export function resolveEffectiveMikrotikConfig(
         ? config.syslogTopics
         : [...DEFAULT_SYSLOG_TOPICS],
     pollingIntervalSec,
+    paused: Boolean(config?.paused),
   };
 }
 
@@ -452,24 +473,27 @@ export function buildMikrotikPublicSnapshot(
     syslogListening?: boolean;
     syslogError?: string | null;
     recentLogs?: MikrotikLiveLogItem[];
-    persistedVia?: 'sheets' | 'env' | 'local';
+    persistedVia?: 'sheets' | 'env' | 'local' | 'neon' | 'device';
     isServerless?: boolean;
     hasEnvConfig?: boolean;
+    neonConfigured?: boolean;
   }
 ): MikrotikStatusSnapshot {
   const effective = resolveEffectiveMikrotikConfig(config);
   const hasEnv = runtime?.hasEnvConfig ?? hasAnyMikrotikEnvConfig();
   const hasPassword = Boolean(effective.password);
   const ingestSecret = effective.ingestSecret || '';
+  const paused = Boolean(effective.paused);
   const realTimePushEnabled = Boolean(effective.realTimePushEnabled);
-  const syslogListening = Boolean(runtime?.syslogListening);
+  const syslogListening = !paused && Boolean(runtime?.syslogListening);
   const streamStatus: 'listening' | 'inactive' =
-    realTimePushEnabled && (Boolean(ingestSecret) || syslogListening)
+    !paused && realTimePushEnabled && (Boolean(ingestSecret) || syslogListening)
       ? 'listening'
       : 'inactive';
 
   return {
     configured: Boolean(effective.apiUrl || ingestSecret),
+    paused,
     apiUrl: effective.apiUrl,
     username: effective.username,
     hasPassword,
@@ -505,241 +529,35 @@ export function buildMikrotikPublicSnapshot(
     persistedVia: runtime?.persistedVia || (hasEnv ? 'env' : 'local'),
     isServerless: Boolean(runtime?.isServerless),
     hasEnvConfig: hasEnv,
+    neonConfigured: Boolean(runtime?.neonConfigured),
     sessions,
-  };
-}
-
-export function resolveStoredOlts(
-  legacyConfig: StoredOltConfig | undefined,
-  olts: StoredOltDevice[] | undefined
-): StoredOltDevice[] {
-  if (Array.isArray(olts)) {
-    return olts;
-  }
-  if (
-    legacyConfig &&
-    (legacyConfig.apiUrl || legacyConfig.ingestSecret || legacyConfig.oltModel)
-  ) {
-    let host = sanitizeOltHostInput(legacyConfig.apiUrl || '');
-    let httpPort = 80;
-    try {
-      if (legacyConfig.apiUrl && /^https?:\/\//i.test(legacyConfig.apiUrl)) {
-        const u = new URL(legacyConfig.apiUrl);
-        host = u.hostname;
-        httpPort = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
-      }
-    } catch {
-      // keep sanitized host
-    }
-    const vendor: OltVendor = normalizeOltVendor(legacyConfig.oltModel);
-    const cleanedName = String(legacyConfig.oltModel || `${vendor} OLT`)
-      .replace(new RegExp(`^(?:${vendor}\\s*·\\s*)+`, 'i'), '')
-      .trim() || `${vendor} OLT`;
-    const nowIso = legacyConfig.lastSyncAt || new Date().toISOString();
-    return [
-      {
-        id: 'olt-primary',
-        clientOwner: 'SpeedNet Rupsha',
-        name: cleanedName,
-        ipHost: host,
-        vendor,
-        snmpCommunity: 'public',
-        snmpPort: 161,
-        snmpProfile: 'v2c',
-        webTelnetUser: legacyConfig.username || '',
-        webPassword: legacyConfig.password || '',
-        httpPort: Number.isFinite(httpPort) && httpPort > 0 ? httpPort : 80,
-        enabled: legacyConfig.autoSyncEnabled !== false,
-        mode: legacyConfig.mode === 'push' ? 'push' : 'api',
-        opticalEndpointPath: legacyConfig.opticalEndpointPath || '/api/olt/onus',
-        ingestSecret: legacyConfig.ingestSecret,
-        lastSyncAt: legacyConfig.lastSyncAt,
-        lastError: legacyConfig.lastError,
-        isDemoPreview: legacyConfig.isDemoPreview,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      },
-    ];
-  }
-  return [];
-}
-
-export function buildOltDevicePublic(
-  device: StoredOltDevice,
-  allOnus: VsolOnuRecord[],
-  isSingleDevice = false
-): OltDevicePublic {
-  const deviceOnus = allOnus.filter(
-    (o) => o.oltId === device.id || (isSingleDevice && !o.oltId)
-  );
-  const ponPorts = resolveOltPonPorts(device, deviceOnus);
-  const ponPortCount = ponPorts.length > 0 ? ponPorts.length : undefined;
-  return {
-    id: device.id,
-    clientOwner: device.clientOwner || '',
-    name: device.name,
-    ipHost: device.ipHost,
-    vendor: device.vendor,
-    snmpCommunity: device.snmpCommunity || 'public',
-    hasSnmpCommunity: Boolean(device.snmpCommunity),
-    snmpPort: device.snmpPort || 161,
-    snmpProfile: device.snmpProfile || 'v2c',
-    webTelnetUser: device.webTelnetUser || '',
-    hasWebPassword: Boolean(device.webPassword),
-    webProtocol: normalizeOltWebProtocol(device.webProtocol),
-    httpPort: device.httpPort || 80,
-    httpsPort: device.httpsPort ?? null,
-    telnetPort: device.telnetPort || 23,
-    enabled: Boolean(device.enabled),
-    mode: device.mode || 'snmp',
-    opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
-    ponPortCount,
-    ponPorts: ponPorts.length > 0 ? ponPorts : undefined,
-    ingestSecretPreview: maskSecretPreview(device.ingestSecret),
-    ingestEndpoint: '/api/olt/ingest',
-    lastSyncAt: device.lastSyncAt || null,
-    lastError: device.lastError || null,
-    sysName: device.sysName || null,
-    sysDescr: device.sysDescr || null,
-    onuCount: deviceOnus.length,
-    isDemoPreview: Boolean(device.isDemoPreview),
-    createdAt: device.createdAt,
-    updatedAt: device.updatedAt,
-  };
-}
-
-export function buildVsolOltPublicSnapshot(
-  config: StoredOltConfig | undefined,
-  onus: VsolOnuRecord[],
-  olts?: StoredOltDevice[],
-  options?: { allowPrivateLan?: boolean }
-): VsolOltStatusSnapshot {
-  const envUrl = String(process.env.VSOL_OLT_API_URL || '').trim();
-  const envUser = String(process.env.VSOL_OLT_USERNAME || '').trim();
-  const envPass = String(process.env.VSOL_OLT_PASSWORD || '').trim();
-  const envSecret = String(process.env.VSOL_OLT_INGEST_SECRET || '').trim();
-
-  const resolvedOlts = resolveStoredOlts(config, olts);
-  const primary = resolvedOlts.find((d) => d.enabled) || resolvedOlts[0];
-
-  const apiUrl = (primary ? buildOltHttpBaseUrl(primary) : config?.apiUrl) || envUrl;
-  const username = primary?.webTelnetUser || config?.username || envUser;
-  const hasPassword = Boolean(primary?.webPassword || config?.password || envPass);
-  const ingestSecret = primary?.ingestSecret || config?.ingestSecret || envSecret;
-  const latestSyncAt =
-    resolvedOlts
-      .map((d) => d.lastSyncAt)
-      .filter((t): t is string => Boolean(t))
-      .sort()
-      .reverse()[0] ||
-    config?.lastSyncAt ||
-    null;
-  const firstError =
-    resolvedOlts.find((d) => d.enabled && d.lastError)?.lastError ||
-    primary?.lastError ||
-    config?.lastError ||
-    null;
-
-  return {
-    configured: Boolean(resolvedOlts.length > 0 || apiUrl || ingestSecret),
-    apiUrl,
-    oltModel: primary ? `${primary.vendor} · ${primary.name}` : config?.oltModel || 'VSOL EPON V1600D',
-    username,
-    hasPassword,
-    opticalEndpointPath: primary?.opticalEndpointPath || config?.opticalEndpointPath || '/api/olt/onus',
-    mode: primary?.mode || config?.mode || 'snmp',
-    autoSyncEnabled: primary ? primary.enabled : Boolean(config?.autoSyncEnabled),
-    ingestSecretPreview: maskSecretPreview(ingestSecret),
-    ingestEndpoint: '/api/olt/ingest',
-    lastSyncAt: latestSyncAt,
-    lastError: firstError,
-    isDemoPreview: Boolean(primary?.isDemoPreview ?? config?.isDemoPreview),
-    olts: resolvedOlts.map((d) => buildOltDevicePublic(d, onus, resolvedOlts.length === 1)),
-    allowPrivateLan: options?.allowPrivateLan ?? true,
-    onus,
   };
 }
 
 export function buildNetworkConnectionSummary(
   mikrotikConfig: StoredMikrotikConfig | undefined,
-  oltConfig: StoredOltConfig | undefined,
-  olts?: StoredOltDevice[],
-  oltOnus: VsolOnuRecord[] = []
+  options?: { neonConfigured?: boolean }
 ): NetworkConnectionSummary {
   const effectiveMk = resolveEffectiveMikrotikConfig(mikrotikConfig);
   const mkApiUrl = effectiveMk.apiUrl;
   const mkSecret = effectiveMk.ingestSecret || '';
-  const resolvedOlts = resolveStoredOlts(oltConfig, olts);
-  const enabledOlts = resolvedOlts.filter((o) => o.enabled);
-  const primaryOlt = enabledOlts[0] || resolvedOlts[0];
-  const oltApiUrl =
-    primaryOlt?.ipHost || oltConfig?.apiUrl || String(process.env.VSOL_OLT_API_URL || '').trim();
-  const oltSecret =
-    primaryOlt?.ingestSecret ||
-    oltConfig?.ingestSecret ||
-    String(process.env.VSOL_OLT_INGEST_SECRET || '').trim();
-  const lastOltSync =
-    resolvedOlts
-      .map((d) => d.lastSyncAt)
-      .filter((t): t is string => Boolean(t))
-      .sort()
-      .reverse()[0] ||
-    oltConfig?.lastSyncAt ||
-    null;
-  const oltLastError =
-    enabledOlts.find((d) => d.lastError)?.lastError ||
-    primaryOlt?.lastError ||
-    oltConfig?.lastError ||
-    null;
-
+  const paused = Boolean(effectiveMk.paused);
   const mkRealTime = Boolean(effectiveMk.realTimePushEnabled);
-
-  const oltPortTargetList = enabledOlts.length > 0 ? enabledOlts : resolvedOlts;
-  const resolvedPortSet = new Set<string>();
-  const isSingleOlt = oltPortTargetList.length === 1;
-  for (const olt of oltPortTargetList) {
-    const devOnus = oltOnus.filter(
-      (o) => o.oltId === olt.id || (isSingleOlt && !o.oltId)
-    );
-    for (const p of resolveOltPonPorts(olt, devOnus)) {
-      resolvedPortSet.add(p);
-    }
-  }
-  const oltPonPorts = Array.from(resolvedPortSet).sort((a, b) =>
-    a.localeCompare(b, undefined, { numeric: true })
-  );
-  const oltPonPortCount = oltPonPorts.length || undefined;
 
   return {
     mikrotikConfigured: Boolean(mkApiUrl || mkSecret),
+    mikrotikPaused: paused,
     mikrotikRouterName: effectiveMk.routerName || 'SpeedNet Core MikroTik',
     mikrotikMode: effectiveMk.mode || 'rest',
-    mikrotikAutoSync: Boolean(effectiveMk.autoSyncEnabled),
-    mikrotikRealTime: mkRealTime,
-    mikrotikStreamStatus: mkRealTime && Boolean(mkSecret) ? 'listening' : 'inactive',
+    mikrotikAutoSync: !paused && Boolean(effectiveMk.autoSyncEnabled),
+    mikrotikRealTime: !paused && mkRealTime,
+    mikrotikStreamStatus: !paused && mkRealTime && Boolean(mkSecret) ? 'listening' : 'inactive',
     mikrotikLastSyncAt: mikrotikConfig?.lastSyncAt || null,
     mikrotikLastPingMs: mikrotikConfig?.lastPingMs ?? null,
     mikrotikPollingSec: effectiveMk.pollingIntervalSec || 10,
     mikrotikLastError: mikrotikConfig?.lastError || null,
     mikrotikDemo: Boolean(mikrotikConfig?.isDemoPreview),
-    oltConfigured: Boolean(resolvedOlts.length > 0 || oltApiUrl || oltSecret),
-    oltModel:
-      resolvedOlts.length > 1
-        ? `${resolvedOlts.length} OLTs (${Array.from(new Set(resolvedOlts.map((o) => o.vendor))).join(', ')})`
-        : primaryOlt
-          ? `${primaryOlt.vendor} · ${primaryOlt.name}`
-          : oltConfig?.oltModel || 'VSOL EPON V1600D',
-    oltName: primaryOlt?.name,
-    oltVendor: primaryOlt?.vendor,
-    oltCount: resolvedOlts.length,
-    oltEnabledCount: enabledOlts.length,
-    ...(oltPonPortCount ? { oltPonPortCount } : {}),
-    ...(oltPonPorts.length > 0 ? { oltPonPorts } : {}),
-    oltMode: primaryOlt?.mode || oltConfig?.mode || 'snmp',
-    oltAutoSync: enabledOlts.length > 0 || Boolean(oltConfig?.autoSyncEnabled),
-    oltLastSyncAt: lastOltSync,
-    oltLastError,
-    oltDemo: Boolean(primaryOlt?.isDemoPreview ?? oltConfig?.isDemoPreview),
+    neonConfigured: Boolean(options?.neonConfigured),
   };
 }
 
@@ -1166,71 +984,6 @@ export function syncCustomerStatusesFromMikrotik(
   return changed;
 }
 
-export async function pullVsolOltOnus(config: {
-  apiUrl: string;
-  opticalEndpointPath: string;
-  username: string;
-  password: string;
-  allowPrivateLan?: boolean;
-}): Promise<{ ok: true; onus: VsolOnuRecord[] } | { ok: false; error: string }> {
-  const validated = await validateExternalHardwareUrl(config.apiUrl, {
-    allowPrivateLan: config.allowPrivateLan,
-  });
-  if (!validated.ok) {
-    return { ok: false, error: validated.error };
-  }
-
-  const baseOrigin = validated.url.toString().replace(/\/+$/, '');
-  const cleanPath = String(config.opticalEndpointPath || '').trim();
-  const targetUrl = cleanPath
-    ? cleanPath.startsWith('/')
-      ? `${baseOrigin}${cleanPath}`
-      : `${baseOrigin}/${cleanPath}`
-    : baseOrigin;
-
-  const targetValidated = await validateExternalHardwareUrl(targetUrl, {
-    allowPrivateLan: config.allowPrivateLan,
-  });
-  if (!targetValidated.ok) {
-    return { ok: false, error: targetValidated.error };
-  }
-
-  const headers: Record<string, string> = {
-    Accept: 'application/json, text/html;q=0.9',
-  };
-  if (config.username || config.password) {
-    const creds = Buffer.from(`${config.username}:${config.password}`).toString('base64');
-    headers.Authorization = `Basic ${creds}`;
-  }
-
-  try {
-    const res = await requestOltHttpOrHttps({
-      urlString: targetValidated.url.toString(),
-      method: 'GET',
-      headers,
-      timeoutMs: 9000,
-    });
-
-    if (res.status < 200 || res.status >= 300) {
-      return {
-        ok: false,
-        error: `OLT Web API HTTP ${res.status} — Endpoint Path এবং OLT ইউজার/পাসওয়ার্ড যাচাই করুন।`,
-      };
-    }
-
-    const onus = parseVsolOltOnuPayload(res.body);
-    return { ok: true, onus };
-  } catch (err) {
-    return {
-      ok: false,
-      error:
-        err instanceof Error
-          ? `OLT Web API সংযোগ ব্যর্থ: ${err.message}`
-          : 'OLT-তে কানেক্ট করা যায়নি।',
-    };
-  }
-}
-
 export function buildDemoMikrotikSessions(customers: Customer[]): MikrotikSession[] {
   const baseCustomers = customers.slice(0, 10);
   const nowIso = new Date().toISOString();
@@ -1365,675 +1118,3 @@ export function buildDemoMikrotikSessions(customers: Customer[]): MikrotikSessio
   });
 }
 
-export function buildDemoVsolOnus(customers: Customer[]): VsolOnuRecord[] {
-  const baseCustomers = customers.slice(0, 10);
-  const nowIso = new Date().toISOString();
-
-  if (baseCustomers.length === 0) {
-    return [
-      {
-        id: 'onu-demo-1',
-        ponPort: 'EPON0/1',
-        onuId: '1',
-        onuName: 'Jakir-15011',
-        macOrSn: 'E0:67:B3:11:22:33',
-        status: 'Online',
-        powerStatus: 'Power On',
-        onuRxDbm: -19.45,
-        oltRxDbm: -21.8,
-        txPowerDbm: 2.1,
-        distanceMeters: 420,
-        oltToTjMeters: 365,
-        tjNumber: 'TJ-01',
-        tjDistanceMeters: 55,
-        temperatureC: 41.2,
-        uptime: '2d 14h 22m',
-        lastLog: 'Online · Auth OK',
-        downloadBytes: 1845493760,
-        uploadBytes: 429916160,
-        description: 'ID: 15011',
-        custId: '15011',
-        pppoeUsername: 'jakir_15011',
-        lastUpdatedAt: nowIso,
-      },
-      {
-        id: 'onu-demo-2',
-        ponPort: 'EPON0/1',
-        onuId: '2',
-        onuName: 'Karim-15012',
-        macOrSn: 'B4:A5:AC:44:55:66',
-        status: 'Online',
-        powerStatus: 'Power On',
-        onuRxDbm: -25.85,
-        oltRxDbm: -27.4,
-        txPowerDbm: 1.9,
-        distanceMeters: 1280,
-        oltToTjMeters: 1140,
-        tjNumber: 'TJ-02',
-        tjDistanceMeters: 140,
-        temperatureC: 44.5,
-        uptime: '18h 05m',
-        lastLog: 'Weak Rx warning (-25.85 dBm)',
-        downloadBytes: 642252800,
-        uploadBytes: 158334976,
-        description: 'ID: 15012',
-        custId: '15012',
-        pppoeUsername: 'karim_15012',
-        lastUpdatedAt: nowIso,
-      },
-      {
-        id: 'onu-demo-3',
-        ponPort: 'EPON0/2',
-        onuId: '1',
-        onuName: 'Salam-15013',
-        macOrSn: '4C:5E:0C:77:88:99',
-        status: 'LOS',
-        powerStatus: 'LOS (No Optical)',
-        onuRxDbm: -31.4,
-        oltRxDbm: null,
-        distanceMeters: 890,
-        oltToTjMeters: 795,
-        tjNumber: 'TJ-03',
-        tjDistanceMeters: 95,
-        lastLog: 'LOS · 2026-12-08 21:40',
-        description: 'ID: 15013',
-        custId: '15013',
-        pppoeUsername: 'salam_15013',
-        lastUpdatedAt: nowIso,
-      },
-      {
-        id: 'onu-demo-4',
-        ponPort: 'EPON0/2',
-        onuId: '2',
-        onuName: 'Hasan-15014',
-        macOrSn: 'A4:2B:B0:22:33:44',
-        status: 'Online',
-        powerStatus: 'Power On',
-        onuRxDbm: -21.1,
-        oltRxDbm: -22.9,
-        txPowerDbm: 2.25,
-        distanceMeters: 865,
-        oltToTjMeters: 795,
-        tjNumber: 'TJ-03',
-        tjDistanceMeters: 70,
-        temperatureC: 40.8,
-        uptime: '4d 06h 11m',
-        lastLog: 'Online · Stable link',
-        downloadBytes: 2450000000,
-        uploadBytes: 512000000,
-        description: 'ID: 15014',
-        custId: '15014',
-        pppoeUsername: 'hasan_15014',
-        lastUpdatedAt: nowIso,
-      },
-      {
-        id: 'onu-demo-5',
-        ponPort: 'EPON0/3',
-        onuId: '1',
-        onuName: 'Rafiq-15015',
-        macOrSn: 'D8:50:E6:55:66:77',
-        status: 'DyingGasp',
-        powerStatus: 'Power Off (DyingGasp)',
-        onuRxDbm: null,
-        oltRxDbm: null,
-        distanceMeters: 710,
-        oltToTjMeters: 630,
-        tjNumber: 'TJ-04',
-        tjDistanceMeters: 80,
-        lastLog: 'DyingGasp · 2026-12-09 18:10',
-        description: 'ID: 15015',
-        custId: '15015',
-        pppoeUsername: 'rafiq_15015',
-        lastUpdatedAt: nowIso,
-      },
-      {
-        id: 'onu-demo-6',
-        ponPort: 'EPON0/4',
-        onuId: '1',
-        onuName: 'Mizan-15016',
-        macOrSn: 'C0:25:E9:88:99:AA',
-        status: 'Online',
-        powerStatus: 'Power On',
-        onuRxDbm: -28.9,
-        oltRxDbm: -29.6,
-        txPowerDbm: 1.65,
-        distanceMeters: 1850,
-        oltToTjMeters: 1685,
-        tjNumber: 'TJ-05',
-        tjDistanceMeters: 165,
-        temperatureC: 46.1,
-        uptime: '9h 42m',
-        lastLog: 'Critical Rx alert (-28.90 dBm)',
-        downloadBytes: 980000000,
-        uploadBytes: 215000000,
-        description: 'ID: 15016',
-        custId: '15016',
-        pppoeUsername: 'mizan_15016',
-        lastUpdatedAt: nowIso,
-      },
-    ];
-  }
-
-  const sampleSignals = [-18.4, -20.15, -23.6, -26.2, -30.5, -19.8, -21.45, -25.3, -29.1, -18.9];
-  const sampleLaser = [-20.2, -22.4, -25.1, -27.9, null, -21.7, -23.1, -26.8, -29.4, -20.8];
-  const sampleDistances = [245, 480, 760, 1280, 910, 355, 620, 1540, 1790, 410];
-  const sampleTjDistances = [45, 70, 95, 130, 85, 55, 75, 145, 160, 60];
-
-  return baseCustomers.map((c, idx) => {
-    const isLos = idx % 5 === 4;
-    const isDying = !isLos && (c.status === 'Disabled' || idx % 7 === 6);
-    const status = isLos ? 'LOS' : isDying ? 'DyingGasp' : 'Online';
-    const hexIdx = (16 + idx).toString(16).toUpperCase().padStart(2, '0');
-    const ponNum = (idx % 4) + 1;
-    const uptimeStr = `${(idx % 4) + 1}d ${(idx * 3 + 5) % 24}h ${(idx * 11 + 12) % 60}m`;
-    const dlBytes = (idx + 1) * 425_000_000;
-    const ulBytes = (idx + 1) * 95_000_000;
-      const totalDist = sampleDistances[idx % sampleDistances.length];
-      const dropDist = c.tjDistanceMeters ?? sampleTjDistances[idx % sampleTjDistances.length];
-      const trunkDist =
-        c.oltToTjMeters ?? (totalDist >= dropDist ? totalDist - dropDist : Math.round(totalDist * 0.85));
-      return {
-      id: `onu-demo-${idx + 1}`,
-      ponPort: `EPON0/${ponNum}`,
-      onuId: String(Math.floor(idx / 4) + 1),
-      onuName: `${c.name.split(' ')[0]}-${c.custId}`,
-      macOrSn: c.onuMac ? normalizeMacAddress(c.onuMac) : `E0:67:B3:10:20:${hexIdx}`,
-      status,
-      powerStatus:
-        status === 'Online'
-          ? 'Power On'
-          : status === 'DyingGasp'
-            ? 'Power Off (DyingGasp)'
-            : 'LOS (No Optical)',
-      onuRxDbm: isDying ? null : sampleSignals[idx % sampleSignals.length],
-      oltRxDbm: isDying ? null : sampleLaser[idx % sampleLaser.length],
-      txPowerDbm: status === 'Online' ? Number((1.8 + (idx % 3) * 0.25).toFixed(2)) : null,
-      distanceMeters: c.oltToTjMeters !== undefined && c.tjDistanceMeters !== undefined ? c.oltToTjMeters + c.tjDistanceMeters : totalDist,
-      oltToTjMeters: trunkDist,
-      tjNumber: c.tjNumber || `TJ-0${ponNum}`,
-      tjDistanceMeters: dropDist,
-      temperatureC: status === 'Online' ? Number((39.5 + idx * 0.9).toFixed(1)) : null,
-      ...(status === 'Online'
-        ? {
-            uptime: uptimeStr,
-            downloadBytes: dlBytes,
-            uploadBytes: ulBytes,
-            lastLog: `Online · ${uptimeStr}`,
-          }
-        : {
-            lastLog:
-              c.lastLogout ||
-              (status === 'DyingGasp' ? 'DyingGasp · Power off' : 'LOS · Fiber link down'),
-          }),
-      description: `${c.custId} · ${c.name}`,
-      custId: c.custId,
-      pppoeUsername: c.pppoeUsername || c.custId,
-      lastUpdatedAt: nowIso,
-    };
-  });
-}
-
-/**
- * Merges incoming live VSOL OLT ONU snapshots with previously stored ONU metadata so
- * live optical polling/ingest never erases user-tagged TJ boxes, fiber distances, or
- * manual customer/PPPoE bindings when the OLT API does not supply them.
- */
-export function mergeIncomingVsolOnus(
-  existingOnus: VsolOnuRecord[] | undefined,
-  incomingOnus: VsolOnuRecord[],
-  targetOltId?: string
-): VsolOnuRecord[] {
-  const prevList = Array.isArray(existingOnus) ? existingOnus : [];
-  const otherOltOnus = targetOltId
-    ? prevList.filter((o) => o.oltId && o.oltId !== targetOltId)
-    : [];
-  const relevantPrev = targetOltId
-    ? prevList.filter((o) => !o.oltId || o.oltId === targetOltId)
-    : prevList;
-
-  if (relevantPrev.length === 0) {
-    return [
-      ...otherOltOnus,
-      ...incomingOnus.map((inc) => ({
-        ...inc,
-        lastKnownOnuRxDbm:
-          inc.onuRxDbm !== null && inc.onuRxDbm !== undefined
-            ? inc.onuRxDbm
-            : inc.lastKnownOnuRxDbm ?? null,
-      })),
-    ];
-  }
-
-  const prevByMac = new Map<string, VsolOnuRecord>();
-  const prevByPortOnu = new Map<string, VsolOnuRecord>();
-  const prevById = new Map<string, VsolOnuRecord>();
-
-  for (const prev of relevantPrev) {
-    prevById.set(prev.id, prev);
-    const mac = normalizeMacAddress(prev.macOrSn);
-    if (mac && !mac.startsWith('ONU-')) {
-      prevByMac.set(mac, prev);
-    }
-    const portKey = `${prev.ponPort.trim().toLowerCase()}::${prev.onuId.trim().toLowerCase()}`;
-    prevByPortOnu.set(portKey, prev);
-  }
-
-  const mergedCurrent = incomingOnus.map((inc) => {
-    const mac = normalizeMacAddress(inc.macOrSn);
-    const portKey = `${inc.ponPort.trim().toLowerCase()}::${inc.onuId.trim().toLowerCase()}`;
-    const prev =
-      (mac && !mac.startsWith('ONU-') ? prevByMac.get(mac) : undefined) ||
-      prevByPortOnu.get(portKey) ||
-      prevById.get(inc.id);
-    if (!prev) {
-      return {
-        ...inc,
-        lastKnownOnuRxDbm:
-          inc.onuRxDbm !== null && inc.onuRxDbm !== undefined
-            ? inc.onuRxDbm
-            : inc.lastKnownOnuRxDbm ?? null,
-      };
-    }
-
-    const lastKnownOnuRxDbm =
-      inc.onuRxDbm !== null && inc.onuRxDbm !== undefined
-        ? inc.onuRxDbm
-        : inc.lastKnownOnuRxDbm !== null && inc.lastKnownOnuRxDbm !== undefined
-          ? inc.lastKnownOnuRxDbm
-          : prev.onuRxDbm !== null && prev.onuRxDbm !== undefined
-            ? prev.onuRxDbm
-            : prev.lastKnownOnuRxDbm ?? null;
-
-    return {
-      ...inc,
-      id: prev.id || inc.id,
-      oltId: inc.oltId || prev.oltId,
-      oltName: inc.oltName || prev.oltName,
-      vendor: inc.vendor || prev.vendor,
-      clientOwner: inc.clientOwner || prev.clientOwner,
-      onuName: inc.onuName || prev.onuName,
-      description: inc.description || prev.description,
-      custId: inc.custId || prev.custId,
-      pppoeUsername: inc.pppoeUsername || prev.pppoeUsername,
-      tjNumber: inc.tjNumber || prev.tjNumber,
-      lastKnownOnuRxDbm,
-      oltToTjMeters:
-        inc.oltToTjMeters !== undefined && inc.oltToTjMeters !== null
-          ? inc.oltToTjMeters
-          : prev.oltToTjMeters,
-      tjDistanceMeters:
-        inc.tjDistanceMeters !== undefined && inc.tjDistanceMeters !== null
-          ? inc.tjDistanceMeters
-          : prev.tjDistanceMeters,
-      distanceMeters:
-        inc.distanceMeters !== undefined && inc.distanceMeters !== null
-          ? inc.distanceMeters
-          : prev.distanceMeters,
-    };
-  });
-
-  return [...otherOltOnus, ...mergedCurrent];
-}
-
-export function buildOltHttpBaseUrl(device: StoredOltDevice): string {
-  const host = sanitizeOltHostInput(device.ipHost);
-  if (!host) return '';
-  const candidates = buildOltWebOriginCandidates({
-    host,
-    webProtocol: device.webProtocol,
-    httpPort: device.httpPort,
-    httpsPort: device.httpsPort,
-  });
-  return candidates[0]?.origin || '';
-}
-
-export async function pollStoredOltDevice(
-  device: StoredOltDevice,
-  options?: { allowPrivateLan?: boolean }
-): Promise<
-  | { ok: true; onus: VsolOnuRecord[]; ponPorts?: string[]; sysName?: string; sysDescr?: string }
-  | { ok: false; error: string }
-> {
-  const stampOnus = (rows: VsolOnuRecord[]): VsolOnuRecord[] =>
-    rows.map((r) => ({
-      ...r,
-      oltId: device.id,
-      oltName: device.name,
-      vendor: device.vendor,
-      ...(device.clientOwner ? { clientOwner: device.clientOwner } : {}),
-    }));
-
-  if (device.mode === 'push') {
-    return {
-      ok: false,
-      error: `${device.name} Push মোডে আছে — Collector Push বা JSON/HTML Import ব্যবহার করুন।`,
-    };
-  }
-
-  const runTelnetAcrossPorts = async (candidatePorts: Array<number | undefined>) => {
-    if (!device.webTelnetUser?.trim()) return null;
-    const uniquePorts = Array.from(
-      new Set(
-        candidatePorts.filter(
-          (p): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535
-        )
-      )
-    );
-    const errors: string[] = [];
-    for (const tPort of uniquePorts) {
-      const telRes = await pollOltViaTelnetFallback({
-        host: sanitizeOltHostInput(device.ipHost),
-        port: tPort,
-        vendor: device.vendor,
-        username: device.webTelnetUser || '',
-        password: device.webPassword || '',
-      });
-      if (telRes.ok) {
-        return { ok: true as const, onus: telRes.onus, portUsed: telRes.portUsed };
-      }
-      errors.push(telRes.error);
-    }
-    return errors.length > 0 ? { ok: false as const, error: errors.join(' · ') } : null;
-  };
-
-  if (device.mode === 'api') {
-    const hostCheck = await validateOltHostTarget(device.ipHost, options);
-    if (!hostCheck.ok) return hostCheck;
-    const origins = buildOltWebOriginCandidates({
-      host: hostCheck.host,
-      webProtocol: device.webProtocol,
-      httpPort: device.httpPort,
-      httpsPort: device.httpsPort,
-    });
-    if (origins.length === 0) {
-      return { ok: false, error: `${device.name}-এর IP/Host সেট করা নেই।` };
-    }
-
-    const apiErrors: string[] = [];
-    for (const orig of origins) {
-      const res = await pullVsolOltOnus({
-        apiUrl: orig.origin,
-        opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
-        username: device.webTelnetUser || '',
-        password: device.webPassword || '',
-        allowPrivateLan: options?.allowPrivateLan,
-      });
-      if (res.ok && res.onus.length > 0) {
-        return { ok: true, onus: stampOnus(res.onus) };
-      }
-      if (!res.ok) apiErrors.push(res.error);
-    }
-
-    const webRes = await pollOltViaWebHttpFallback({
-      host: hostCheck.host,
-      webProtocol: device.webProtocol,
-      httpPort: Number(device.httpPort) || 80,
-      httpsPort: device.httpsPort ?? null,
-      vendor: device.vendor,
-      username: device.webTelnetUser || '',
-      password: device.webPassword || '',
-      customPath: device.opticalEndpointPath,
-    });
-    if (webRes.ok) {
-      return {
-        ok: true,
-        sysName: device.name,
-        sysDescr: `${device.vendor} Web (${webRes.matchedUrl})`,
-        onus: stampOnus(webRes.onus),
-      };
-    }
-
-    // If web port spoke Telnet CLI OR custom telnetPort is set, fall back to Telnet
-    if (webRes.detectedTelnetPort || (device.telnetPort && device.telnetPort !== 23)) {
-      const telnetRes = await runTelnetAcrossPorts([
-        webRes.detectedTelnetPort,
-        device.telnetPort || 23,
-      ]);
-      if (telnetRes?.ok) {
-        return {
-          ok: true,
-          sysName: device.name,
-          sysDescr: `${device.vendor} Telnet CLI (:${telnetRes.portUsed})`,
-          onus: stampOnus(telnetRes.onus),
-        };
-      }
-    }
-
-    return {
-      ok: false,
-      error: [apiErrors[0], webRes.error].filter(Boolean).join(' | '),
-    };
-  }
-
-  // Primary SNMP mode (tries SNMP v2c + automatic v1 fallback)
-  const snmpRes = await pollOltViaSnmp(
-    {
-      id: device.id,
-      name: device.name,
-      clientOwner: device.clientOwner,
-      ipHost: device.ipHost,
-      vendor: device.vendor,
-      snmpCommunity: device.snmpCommunity || 'public',
-      snmpPort: Number(device.snmpPort) || 161,
-      snmpProfile: device.snmpProfile || 'v2c',
-    },
-    options
-  );
-  if (snmpRes.ok && snmpRes.onus.length > 0) {
-    return {
-      ok: true,
-      sysName: snmpRes.sysName,
-      sysDescr: snmpRes.sysDescr,
-      onus: stampOnus(snmpRes.onus),
-      ponPorts: snmpRes.ponPorts,
-    };
-  }
-
-  // When SNMP timed out OR returned 0 vendor-OID ONUs, automatically try HTTP/HTTPS Web Panel & Telnet CLI
-  const hostCheck = await validateOltHostTarget(device.ipHost, options);
-  if (hostCheck.ok) {
-    const httpRes = await pollOltViaWebHttpFallback({
-      host: hostCheck.host,
-      webProtocol: device.webProtocol,
-      httpPort: Number(device.httpPort) || 80,
-      httpsPort: device.httpsPort ?? null,
-      vendor: device.vendor,
-      username: device.webTelnetUser || '',
-      password: device.webPassword || '',
-      customPath: device.opticalEndpointPath,
-    });
-    if (httpRes.ok) {
-      return {
-        ok: true,
-        sysName: snmpRes.ok ? snmpRes.sysName : device.name,
-        sysDescr: `${device.vendor} Web Fallback (${httpRes.matchedUrl})`,
-        onus: stampOnus(httpRes.onus),
-        ...(snmpRes.ok && snmpRes.ponPorts.length > 0 ? { ponPorts: snmpRes.ponPorts } : {}),
-      };
-    }
-
-    // Prefer detected Telnet port (e.g. forwarded CLI port like 6363) and configured telnetPort before generic :23
-    const telnetPortQueue = httpRes.detectedTelnetPort
-      ? [httpRes.detectedTelnetPort, ...(device.telnetPort && device.telnetPort !== 23 ? [device.telnetPort] : [])]
-      : [device.telnetPort || 23];
-
-    const telnetRes = await runTelnetAcrossPorts(telnetPortQueue);
-    if (telnetRes?.ok) {
-      return {
-        ok: true,
-        sysName: snmpRes.ok ? snmpRes.sysName : device.name,
-        sysDescr: `${device.vendor} Telnet CLI (:${telnetRes.portUsed})`,
-        onus: stampOnus(telnetRes.onus),
-        ...(snmpRes.ok && snmpRes.ponPorts.length > 0 ? { ponPorts: snmpRes.ponPorts } : {}),
-      };
-    }
-
-    if (snmpRes.ok) {
-      return {
-        ok: true,
-        sysName: snmpRes.sysName,
-        sysDescr: snmpRes.sysDescr,
-        onus: stampOnus(snmpRes.onus),
-        ponPorts: snmpRes.ponPorts,
-      };
-    }
-
-    const extraNotes = [httpRes.error, telnetRes?.error].filter(Boolean).join(' · ');
-    return {
-      ok: false,
-      error: `${snmpRes.error}${extraNotes ? ` | ${extraNotes}` : ''}`,
-    };
-  }
-
-  return snmpRes;
-}
-
-/**
- * Matches OLT ONU MAC addresses (and learned FDB client MACs) against MikroTik PPPoE
- * caller-id values, binding live optical data directly to each PPPoE ID and Customer.
- */
-export function correlateOltOnusWithMikrotikAndCustomers(params: {
-  onus: VsolOnuRecord[];
-  mikrotikSessions: MikrotikSession[];
-  customers: Customer[];
-}): {
-  onus: VsolOnuRecord[];
-  matchedPppoeCount: number;
-  customersChanged: boolean;
-} {
-  const { onus, mikrotikSessions, customers } = params;
-  if (onus.length === 0) {
-    return { onus, matchedPppoeCount: 0, customersChanged: false };
-  }
-
-  const sessionByMac = new Map<string, MikrotikSession>();
-  const sessionByUser = new Map<string, MikrotikSession>();
-  for (const s of mikrotikSessions) {
-    if (s.username?.trim()) {
-      sessionByUser.set(s.username.trim().toLowerCase(), s);
-    }
-    if (s.callerId) {
-      sessionByMac.set(normalizeMacAddress(s.callerId), s);
-    }
-  }
-
-  const customerByPppoe = new Map<string, Customer>();
-  const customerByCustId = new Map<string, Customer>();
-  const customerByMac = new Map<string, Customer>();
-  for (const c of customers) {
-    if (c.pppoeUsername?.trim()) {
-      customerByPppoe.set(c.pppoeUsername.trim().toLowerCase(), c);
-    }
-    if (c.custId?.trim()) {
-      customerByCustId.set(c.custId.trim().toLowerCase(), c);
-    }
-    if (c.onuMac?.trim()) {
-      customerByMac.set(normalizeMacAddress(c.onuMac), c);
-    }
-  }
-
-  let matchedPppoeCount = 0;
-  let customersChanged = false;
-  const nowIso = new Date().toISOString();
-
-  const updatedOnus = onus.map((onu) => {
-    const macs = getOnuAllMacs(onu);
-    let matchedMac = '';
-    let matchedCustomer: Customer | undefined;
-    let matchedSession: MikrotikSession | undefined;
-
-    // 1. Direct Google Sheet ONU MAC correlation (exact customer.onuMac match takes priority)
-    for (const m of macs) {
-      const c = customerByMac.get(m);
-      if (c) {
-        matchedCustomer = c;
-        matchedMac = m;
-        break;
-      }
-    }
-
-    // 2. MikroTik caller-id MAC correlation -> PPPoE ID
-    for (const m of macs) {
-      const s = sessionByMac.get(m);
-      if (s) {
-        matchedSession = s;
-        if (!matchedMac) matchedMac = m;
-        break;
-      }
-    }
-
-    // 3. Cross-fill Customer <-> MikroTik Session and fallback by PPPoE / Cust ID
-    if (matchedCustomer) {
-      if (!matchedSession) {
-        matchedSession = findMatchingSessionForCustomer(matchedCustomer, mikrotikSessions);
-      }
-    } else if (matchedSession) {
-      matchedCustomer =
-        findMatchingCustomerForSession(matchedSession, customers) ||
-        (matchedMac ? customerByMac.get(matchedMac) : undefined);
-    } else {
-      const onuPppoeKey = onu.pppoeUsername?.trim().toLowerCase() || '';
-      const onuCustKey = onu.custId?.trim().toLowerCase() || '';
-      if (onuPppoeKey) {
-        matchedCustomer =
-          customerByPppoe.get(onuPppoeKey) ||
-          customerByCustId.get(onuPppoeKey) ||
-          findMatchingCustomerForSession(
-            { id: onu.id, username: onu.pppoeUsername || '', online: onu.status === 'Online' },
-            customers
-          );
-      }
-      if (!matchedCustomer && onuCustKey) {
-        matchedCustomer = customerByCustId.get(onuCustKey);
-      }
-      if (matchedCustomer) {
-        matchedSession = findMatchingSessionForCustomer(matchedCustomer, mikrotikSessions);
-      } else if (onuPppoeKey || onuCustKey) {
-        const lookupKey = onuPppoeKey || onuCustKey;
-        matchedSession =
-          sessionByUser.get(lookupKey) ||
-          mikrotikSessions.find(
-            (s) => stripPppoeRealm(s.username) === stripPppoeRealm(lookupKey)
-          );
-      }
-    }
-
-    const effectivePppoe =
-      matchedSession?.username || matchedCustomer?.pppoeUsername || onu.pppoeUsername;
-    const effectiveCustId = matchedCustomer?.custId || onu.custId;
-    if (effectivePppoe) {
-      matchedPppoeCount += 1;
-    }
-
-    // Auto-update customer ONU MAC & PPPoE ID when matched live via MikroTik / OLT
-    if (matchedCustomer) {
-      const realOnuMac =
-        onu.macOrSn && !/^onu-/i.test(onu.macOrSn) ? normalizeMacAddress(onu.macOrSn) : matchedMac;
-      if (realOnuMac && matchedCustomer.onuMac !== realOnuMac) {
-        matchedCustomer.onuMac = realOnuMac;
-        matchedCustomer.updatedAt = nowIso;
-        customersChanged = true;
-      }
-      if (!matchedCustomer.pppoeUsername && matchedSession?.username) {
-        matchedCustomer.pppoeUsername = matchedSession.username;
-        matchedCustomer.updatedAt = nowIso;
-        customersChanged = true;
-      }
-    }
-
-    if (
-      effectivePppoe === onu.pppoeUsername &&
-      effectiveCustId === onu.custId
-    ) {
-      return onu;
-    }
-
-    return {
-      ...onu,
-      ...(effectivePppoe ? { pppoeUsername: effectivePppoe } : {}),
-      ...(effectiveCustId ? { custId: effectiveCustId } : {}),
-    };
-  });
-
-  return { onus: updatedOnus, matchedPppoeCount, customersChanged };
-}

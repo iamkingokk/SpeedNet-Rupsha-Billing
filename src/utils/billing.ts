@@ -223,9 +223,12 @@ export function addDaysToISO(iso: string, days: number): string {
   return `${target.getUTCFullYear()}-${String(target.getUTCMonth() + 1).padStart(2, '0')}-${String(target.getUTCDate()).padStart(2, '0')}`;
 }
 
+/** Overall upcoming & due-alert lookahead window in days (Today + 1..3 days). */
+export const UPCOMING_EXPIRY_ALERT_DAYS = 3;
+
 /**
  * Signed integer days from referenceDate to expDate.
- * < 0 => expired; 0 => expires today; 1..5 => expiring in 1..5 days.
+ * < 0 => expired; 0 => expires today; 1..3 => expiring in 1..3 days.
  */
 export function getDaysUntilExpiry(expDate: string, referenceDate: string): number {
   const expMs = isoToUtcDayMs(expDate);
@@ -241,8 +244,6 @@ export function getExpiryCategory(expDate: string, referenceDate: string): Expir
   if (diff === 1) return '1d';
   if (diff === 2) return '2d';
   if (diff === 3) return '3d';
-  if (diff === 4) return '4d';
-  if (diff === 5) return '5d';
   return 'safe';
 }
 
@@ -544,7 +545,7 @@ export function getEffectiveCustomerStatus(
   if (customer.status === 'Disabled') return 'Disabled';
   const diff = getDaysUntilExpiry(customer.expDate, referenceDate);
   if (diff < 0) return 'Expired';
-  if (diff <= 5) return 'Expiring Soon';
+  if (diff <= UPCOMING_EXPIRY_ALERT_DAYS) return 'Expiring Soon';
   return 'Active';
 }
 
@@ -699,8 +700,6 @@ export function calculateDashboardMetrics(
     '1d': 0,
     '2d': 0,
     '3d': 0,
-    '4d': 0,
-    '5d': 0,
   };
 
   let totalNetBill = 0;
@@ -725,9 +724,7 @@ export function calculateDashboardMetrics(
     bucketCounts.today +
     bucketCounts['1d'] +
     bucketCounts['2d'] +
-    bucketCounts['3d'] +
-    bucketCounts['4d'] +
-    bucketCounts['5d'];
+    bucketCounts['3d'];
 
   const monthlyPaid = getRunningMonthPaidBreakdown(customers, receipts, referenceDate);
   const myRevenue = Math.round(totalNetBill * REVENUE_SHARE_RATE);

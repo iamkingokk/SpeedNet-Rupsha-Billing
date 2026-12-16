@@ -54,8 +54,6 @@ const CATEGORY_TABS: Array<{
   { id: '1d', label: '1 Day', bengali: '১ দিন' },
   { id: '2d', label: '2 Days', bengali: '২ দিন' },
   { id: '3d', label: '3 Days', bengali: '৩ দিন' },
-  { id: '4d', label: '4 Days', bengali: '৪ দিন' },
-  { id: '5d', label: '5 Days', bengali: '৫ দিন' },
 ];
 
 export function DueAlertView({
@@ -119,8 +117,6 @@ export function DueAlertView({
       '1d': 0,
       '2d': 0,
       '3d': 0,
-      '4d': 0,
-      '5d': 0,
     };
     for (const c of ponAndAreaAlertCustomers) {
       const cat = getExpiryCategory(c.expDate, referenceDate);
@@ -199,7 +195,7 @@ export function DueAlertView({
             <p className="text-[11px] sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5 truncate sm:whitespace-normal">
               <span className="sm:hidden">মেয়াদোত্তীর্ণ ও বকেয়া গ্রাহকের রিমাইন্ডার পাঠান।</span>
               <span className="hidden sm:inline">
-                Track Expired (Red), Today, and 1–5 Days upcoming expiries · Send individual or bulk WhatsApp reminders.
+                Track Expired (Red), Today, and 1–3 Days upcoming expiries · Send individual or bulk WhatsApp reminders.
               </span>
             </p>
           </div>

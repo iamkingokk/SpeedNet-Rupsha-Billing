@@ -22,6 +22,8 @@ export interface StoredPushSubscription {
   employeeRole: string;
   deviceLabel: string;
   userAgent?: string;
+  /** When false, push notifications to this specific device are paused without removing it */
+  enabled?: boolean;
   createdAt: string;
   lastUsedAt: string;
 }
