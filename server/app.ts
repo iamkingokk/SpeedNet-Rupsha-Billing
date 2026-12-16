@@ -770,6 +770,38 @@ async function persistNeonKvSafe(key: string, payload: unknown): Promise<void> {
   }
 }
 
+async function hydrateNeonLiveOnly(): Promise<boolean> {
+  if (!isNeonPostgresConfigured()) return false;
+  const neonState = await loadNeonLiveState().catch(() => null);
+  if (!neonState) return false;
+  if (Array.isArray(neonState.mikrotikSessions) && neonState.mikrotikSessions.length > 0) {
+    db.mikrotikSessions = neonState.mikrotikSessions;
+  }
+  if (neonState.mikrotikTelemetry) {
+    latestMikrotikTelemetry = neonState.mikrotikTelemetry;
+  }
+  if (neonState.discordNetworkWebhook) {
+    db.discordNetworkWebhook = neonState.discordNetworkWebhook;
+  }
+  if (neonState.autoPushConfig) {
+    db.autoPushConfig = { ...(db.autoPushConfig || {}), ...neonState.autoPushConfig };
+  }
+  if (Array.isArray(neonState.pendingNetworkAlertDeliveries)) {
+    db.pendingNetworkAlertDeliveries = neonState.pendingNetworkAlertDeliveries;
+  }
+  if (Array.isArray(neonState.pushSubscriptions) && neonState.pushSubscriptions.length > 0) {
+    db.pushSubscriptions = neonState.pushSubscriptions;
+  }
+  if (Array.isArray(neonState.networkEvents) && neonState.networkEvents.length > 0) {
+    const existingIds = new Set(recentNetworkEvents.map((e) => e.id));
+    recentNetworkEvents = [
+      ...neonState.networkEvents.filter((e) => !existingIds.has(e.id)),
+      ...recentNetworkEvents,
+    ].slice(0, 100);
+  }
+  return true;
+}
+
 /**
  * Ensures the in-memory DB has hydrated from Google Sheets on cold start and overlays
  * fresher Neon PostgreSQL live state on top across Vercel serverless invocations.
@@ -803,35 +835,7 @@ export async function ensureHydrated(options?: {
     isNeonPostgresConfigured() &&
     (hydratedSheets || !hasHydratedFromSheets || options?.force || IS_SERVERLESS)
   ) {
-    const neonState = await loadNeonLiveState().catch(() => null);
-    if (neonState) {
-      if (Array.isArray(neonState.mikrotikSessions) && neonState.mikrotikSessions.length > 0) {
-        db.mikrotikSessions = neonState.mikrotikSessions;
-      }
-      if (neonState.mikrotikTelemetry) {
-        latestMikrotikTelemetry = neonState.mikrotikTelemetry;
-      }
-      if (neonState.discordNetworkWebhook) {
-        db.discordNetworkWebhook = neonState.discordNetworkWebhook;
-      }
-      if (neonState.autoPushConfig) {
-        db.autoPushConfig = { ...(db.autoPushConfig || {}), ...neonState.autoPushConfig };
-      }
-      if (Array.isArray(neonState.pendingNetworkAlertDeliveries)) {
-        db.pendingNetworkAlertDeliveries = neonState.pendingNetworkAlertDeliveries;
-      }
-      if (Array.isArray(neonState.pushSubscriptions) && neonState.pushSubscriptions.length > 0) {
-        db.pushSubscriptions = neonState.pushSubscriptions;
-      }
-      if (Array.isArray(neonState.networkEvents) && neonState.networkEvents.length > 0) {
-        const existingIds = new Set(recentNetworkEvents.map((e) => e.id));
-        const merged = [
-          ...neonState.networkEvents.filter((e) => !existingIds.has(e.id)),
-          ...recentNetworkEvents,
-        ].slice(0, 100);
-        recentNetworkEvents = merged;
-      }
-    }
+    await hydrateNeonLiveOnly();
   }
 
   return hydratedSheets;
@@ -1399,6 +1403,13 @@ function compactSessionsForNeon(sessions: MikrotikSession[]): MikrotikSession[] 
         online: s.online,
         ipAddress: s.ipAddress,
         uptime: s.uptime,
+        ...(s.rxBytes !== undefined ? { rxBytes: s.rxBytes } : {}),
+        ...(s.txBytes !== undefined ? { txBytes: s.txBytes } : {}),
+        ...(s.downloadBytes !== undefined ? { downloadBytes: s.downloadBytes } : {}),
+        ...(s.uploadBytes !== undefined ? { uploadBytes: s.uploadBytes } : {}),
+        ...(s.uploadRateBps !== undefined ? { uploadRateBps: s.uploadRateBps } : {}),
+        ...(s.downloadRateBps !== undefined ? { downloadRateBps: s.downloadRateBps } : {}),
+        ...(s.lastSeenAt ? { lastSeenAt: s.lastSeenAt } : {}),
       });
     }
   }
@@ -1438,8 +1449,15 @@ function getCurrentMikrotikSnapshot() {
     if (latestMikrotikTelemetry.paused !== undefined && !db.mikrotikConfig?.apiUrl) {
       snap.paused = latestMikrotikTelemetry.paused;
     }
-    if (!snap.configured && latestMikrotikTelemetry.lastSyncAt) {
+    if (
+      !snap.configured &&
+      (latestMikrotikTelemetry.lastSyncAt ||
+        latestMikrotikTelemetry.routerInfo ||
+        (db.mikrotikSessions?.length || 0) > 0)
+    ) {
       snap.configured = true;
+    }
+    if (!db.mikrotikConfig?.apiUrl) {
       if (latestMikrotikTelemetry.routerName) snap.routerName = latestMikrotikTelemetry.routerName;
       if (latestMikrotikTelemetry.mode) snap.mode = latestMikrotikTelemetry.mode;
       if (latestMikrotikTelemetry.pollingIntervalSec) {
@@ -2240,6 +2258,18 @@ export async function runScheduledNetworkSync(force = false): Promise<{
             db.mikrotikConfig.routerInfo = mkRes.routerInfo;
           }
         }
+        latestMikrotikTelemetry = {
+          ...buildNonSecretMikrotikTelemetry(),
+          lastSyncAt: nowIso,
+          mode: mkMode,
+          ...(effectiveCfg.routerName ? { routerName: effectiveCfg.routerName } : {}),
+          ...(effectiveCfg.pollingIntervalSec
+            ? { pollingIntervalSec: effectiveCfg.pollingIntervalSec }
+            : {}),
+          autoSyncEnabled: effectiveCfg.autoSyncEnabled !== false,
+          ...(mkRes.latencyMs !== undefined ? { lastPingMs: mkRes.latencyMs } : {}),
+          ...(mkRes.routerInfo ? { routerInfo: mkRes.routerInfo } : {}),
+        };
         if (syncCustomerStatusesFromMikrotik(db.customers, nextSessions, today)) {
           customersChanged = true;
         }
@@ -2252,16 +2282,15 @@ export async function runScheduledNetworkSync(force = false): Promise<{
       }
     }
 
+    if (mikrotikSynced) {
+      await persistNeonKvSafe('mikrotik_sessions', compactSessionsForNeon(db.mikrotikSessions || []));
+      await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
+      broadcastNetworkLiveUpdate('scheduled-poll');
+    }
     if (customersChanged) {
       await persistDatabase(db);
     } else if (mikrotikSynced || errors.length > 0) {
       saveDatabase(db);
-    }
-    if (mikrotikSynced) {
-      latestMikrotikTelemetry = buildNonSecretMikrotikTelemetry();
-      await persistNeonKvSafe('mikrotik_sessions', compactSessionsForNeon(db.mikrotikSessions || []));
-      await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
-      broadcastNetworkLiveUpdate('scheduled-poll');
     }
   } catch (err) {
     errors.push(err instanceof Error ? err.message : 'Network auto-sync failed.');
@@ -2864,7 +2893,7 @@ export function createApiApp(): express.Express {
       areas: canSeePon ? db.areas || [] : [],
       tjBoxes: canSeePon ? db.tjBoxes || [] : [],
       networkDiagram: canSeePon ? db.networkDiagram || { positions: {} } : undefined,
-      mikrotikSessions: canSeeTelemetry && !IS_SERVERLESS ? db.mikrotikSessions || [] : [],
+      mikrotikSessions: canSeeTelemetry ? db.mikrotikSessions || [] : [],
       networkEvents: canSeeTelemetry ? recentNetworkEvents.slice(0, 50) : [],
       broadcasts: getVisibleBroadcastsForEmployee(emp),
       autoPushConfig: getResolvedAutoPushConfig(),
@@ -2887,8 +2916,8 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    if (IS_SERVERLESS && isNeonPostgresConfigured() && !latestMikrotikTelemetry) {
-      await ensureHydrated({ pushIfEmpty: false }).catch(() => false);
+    if (IS_SERVERLESS && isNeonPostgresConfigured()) {
+      await hydrateNeonLiveOnly().catch(() => false);
     }
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -5481,7 +5510,8 @@ export function createApiApp(): express.Express {
 
   app.get('/api/mikrotik/status', requireAuth, requirePermission('mikrotik'), async (_req, res) => {
     if (IS_SERVERLESS) {
-      await ensureHydrated({ pushIfEmpty: false });
+      // Load live sessions & Last Sync/Ping directly from Neon (~40ms) without blocking on Google Sheets
+      await hydrateNeonLiveOnly();
       const effective = resolveEffectiveMikrotikConfig(getMikrotikConfigForRuntime());
       if (
         effective.apiUrl &&
@@ -5850,6 +5880,13 @@ export function createApiApp(): express.Express {
       if (result.routerInfo) db.mikrotikConfig.routerInfo = result.routerInfo;
       saveDatabase(db);
     }
+    latestMikrotikTelemetry = {
+      ...buildNonSecretMikrotikTelemetry(),
+      mode,
+      ...(result.latencyMs !== undefined ? { lastPingMs: result.latencyMs } : {}),
+      ...(result.routerInfo ? { routerInfo: result.routerInfo } : {}),
+    };
+    await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
 
     const infoParts = [
       result.routerInfo?.version ? `RouterOS ${result.routerInfo.version}` : null,
@@ -5876,6 +5913,16 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/mikrotik/sync', requireAuth, requirePermission('mikrotik'), async (req, res) => {
+    // Hydrate previous live byte counters from Neon BEFORE pulling so live Upload/Download speed
+    // calculates accurately across every stateless Vercel serverless container!
+    if (IS_SERVERLESS) {
+      if (db.customers.length === 0 && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
+        await ensureHydrated({ pushIfEmpty: false }).catch(() => false);
+      } else {
+        await hydrateNeonLiveOnly();
+      }
+    }
+
     // Allow transient device-vault credentials on stateless Vercel serverless containers
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const bodyApiUrl = String(body.apiUrl ?? '').trim().slice(0, 500);
@@ -5974,8 +6021,19 @@ export function createApiApp(): express.Express {
       if (result.latencyMs !== undefined) db.mikrotikConfig.lastPingMs = result.latencyMs;
       if (result.routerInfo) db.mikrotikConfig.routerInfo = result.routerInfo;
     }
-    latestMikrotikTelemetry = buildNonSecretMikrotikTelemetry();
-    syncCustomerStatusesFromMikrotik(
+    latestMikrotikTelemetry = {
+      ...buildNonSecretMikrotikTelemetry(),
+      lastSyncAt: nowIso,
+      mode,
+      ...(effectiveCfg.routerName ? { routerName: effectiveCfg.routerName } : {}),
+      ...(effectiveCfg.pollingIntervalSec
+        ? { pollingIntervalSec: effectiveCfg.pollingIntervalSec }
+        : {}),
+      autoSyncEnabled: effectiveCfg.autoSyncEnabled !== false,
+      ...(result.latencyMs !== undefined ? { lastPingMs: result.latencyMs } : {}),
+      ...(result.routerInfo ? { routerInfo: result.routerInfo } : {}),
+    };
+    const customersChanged = syncCustomerStatusesFromMikrotik(
       db.customers,
       nextSessions,
       getLocalISODate()
@@ -5987,9 +6045,14 @@ export function createApiApp(): express.Express {
       source: 'api',
       message: `Synced ${nextSessions.length} PPPoE sessions${result.latencyMs !== undefined ? ` (${result.latencyMs}ms)` : ''}.`,
     });
-    await persistDatabase(db);
+    // Persist live sessions & ping to Neon FIRST (~40ms). Never block live polling on Google Sheets unless a customer's status changed!
     await persistNeonKvSafe('mikrotik_sessions', compactSessionsForNeon(nextSessions));
     await persistNeonKvSafe('mikrotik_telemetry', latestMikrotikTelemetry);
+    if (customersChanged) {
+      await persistDatabase(db);
+    } else {
+      saveDatabase(db);
+    }
     broadcastNetworkLiveUpdate('manual-sync');
 
     res.json({
@@ -6424,6 +6487,9 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    if (IS_SERVERLESS && isNeonPostgresConfigured()) {
+      await hydrateNeonLiveOnly().catch(() => false);
+    }
     const syncRes = await runScheduledNetworkSync(true);
     res.json({
       ok: syncRes.errors.length === 0,

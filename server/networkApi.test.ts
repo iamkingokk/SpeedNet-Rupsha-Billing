@@ -337,3 +337,62 @@ test('resolveEffectiveMikrotikConfig and buildMikrotikPublicSnapshot persist con
     }
   }
 });
+
+test('reconcileMikrotikSessionHistory computes live speed across <=300s intervals and preserves speed on <1s rapid ticks', () => {
+  const t0 = '2026-12-17T04:00:00.000Z';
+  const t1 = '2026-12-17T04:03:00.000Z'; // 180s later (wider than old 120s window)
+  const t2 = '2026-12-17T04:03:00.400Z'; // 0.4s rapid back-to-back tick
+
+  const prev: MikrotikSession[] = [
+    {
+      id: 's1',
+      username: 'pop@sp',
+      online: true,
+      rxBytes: 1_000_000,
+      downloadBytes: 1_000_000,
+      txBytes: 500_000,
+      uploadBytes: 500_000,
+      lastSeenAt: t0,
+    },
+  ];
+
+  const after180s = reconcileMikrotikSessionHistory(
+    prev,
+    [
+      {
+        id: 's1',
+        username: 'pop@sp',
+        online: true,
+        rxBytes: 1_000_000 + 180 * 125_000, // 1 Mbps download
+        downloadBytes: 1_000_000 + 180 * 125_000,
+        txBytes: 500_000 + 180 * 62_500, // 500 Kbps upload
+        uploadBytes: 500_000 + 180 * 62_500,
+        lastSeenAt: t1,
+      },
+    ],
+    t1
+  );
+
+  assert.equal(after180s[0].downloadRateBps, 1_000_000);
+  assert.equal(after180s[0].uploadRateBps, 500_000);
+
+  const afterRapidTick = reconcileMikrotikSessionHistory(
+    after180s,
+    [
+      {
+        id: 's1',
+        username: 'pop@sp',
+        online: true,
+        rxBytes: after180s[0].rxBytes,
+        downloadBytes: after180s[0].downloadBytes,
+        txBytes: after180s[0].txBytes,
+        uploadBytes: after180s[0].uploadBytes,
+        lastSeenAt: t2,
+      },
+    ],
+    t2
+  );
+
+  assert.equal(afterRapidTick[0].downloadRateBps, 1_000_000);
+  assert.equal(afterRapidTick[0].uploadRateBps, 500_000);
+});

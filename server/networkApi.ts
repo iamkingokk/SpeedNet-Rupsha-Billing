@@ -842,16 +842,36 @@ export function reconcileMikrotikSessionHistory(
       if (prev && prev.online && prev.lastSeenAt) {
         const prevMs = Date.parse(prev.lastSeenAt);
         const dtSec = (nowMs - prevMs) / 1000;
-        if (Number.isFinite(dtSec) && dtSec >= 1 && dtSec <= 120) {
+        if (Number.isFinite(dtSec) && dtSec >= 1 && dtSec <= 300) {
           const prevUl = prev.uploadBytes ?? prev.txBytes ?? null;
           const prevDl = prev.downloadBytes ?? prev.rxBytes ?? null;
           const curUl = s.uploadBytes ?? s.txBytes ?? null;
           const curDl = s.downloadBytes ?? s.rxBytes ?? null;
-          if (prevUl !== null && curUl !== null && curUl >= prevUl) {
-            uploadRateBps = Math.round(((curUl - prevUl) * 8) / dtSec);
+          if (prevUl !== null && curUl !== null) {
+            if (curUl >= prevUl) {
+              uploadRateBps = Math.round(((curUl - prevUl) * 8) / dtSec);
+            } else if (prev.uploadRateBps !== undefined) {
+              uploadRateBps = prev.uploadRateBps;
+            }
+          } else if (uploadRateBps === undefined && prev.uploadRateBps !== undefined) {
+            uploadRateBps = prev.uploadRateBps;
           }
-          if (prevDl !== null && curDl !== null && curDl >= prevDl) {
-            downloadRateBps = Math.round(((curDl - prevDl) * 8) / dtSec);
+          if (prevDl !== null && curDl !== null) {
+            if (curDl >= prevDl) {
+              downloadRateBps = Math.round(((curDl - prevDl) * 8) / dtSec);
+            } else if (prev.downloadRateBps !== undefined) {
+              downloadRateBps = prev.downloadRateBps;
+            }
+          } else if (downloadRateBps === undefined && prev.downloadRateBps !== undefined) {
+            downloadRateBps = prev.downloadRateBps;
+          }
+        } else if (Number.isFinite(dtSec) && dtSec >= 0 && dtSec < 1) {
+          // Rapid back-to-back sync tick: keep previously computed live speed instead of clearing it
+          if (uploadRateBps === undefined && prev.uploadRateBps !== undefined) {
+            uploadRateBps = prev.uploadRateBps;
+          }
+          if (downloadRateBps === undefined && prev.downloadRateBps !== undefined) {
+            downloadRateBps = prev.downloadRateBps;
           }
         }
       }

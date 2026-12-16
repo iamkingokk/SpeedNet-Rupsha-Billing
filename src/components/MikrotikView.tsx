@@ -168,29 +168,36 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     (data: MikrotikStatusSnapshot, syncFormFields = true, allowEmptyReset = false) => {
       let resolved: MikrotikStatusSnapshot = data;
       setStatus((prev) => {
-        // On multi-lambda Vercel serverless, never let an empty cold-container status downgrade a live connected state
-        if (
-          !allowEmptyReset &&
-          prev &&
-          !data.paused &&
-          !data.configured &&
-          data.sessions.length === 0 &&
-          (prev.configured || prev.sessions.length > 0 || vaultStatusRef.current.hasCredentials)
-        ) {
-          resolved = {
-            ...data,
-            configured: prev.configured || vaultStatusRef.current.hasCredentials,
-            apiUrl: data.apiUrl || prev.apiUrl,
-            username: data.username || prev.username,
-            routerName: data.routerName || prev.routerName,
-            mode: prev.mode || data.mode,
-            lastSyncAt: data.lastSyncAt || prev.lastSyncAt,
-            lastWebhookAt: data.lastWebhookAt || prev.lastWebhookAt,
-            lastPingMs: data.lastPingMs ?? prev.lastPingMs,
-            routerInfo: data.routerInfo || prev.routerInfo,
-            sessions: prev.sessions,
-          };
-          return resolved;
+        // On multi-lambda Vercel serverless, never let a cold/partial container status downgrade
+        // live connected state, erase Last Sync/Ping, or wipe cached sessions
+        if (!allowEmptyReset && prev && !data.paused) {
+          const isColdDowngrade =
+            !data.configured &&
+            data.sessions.length === 0 &&
+            (prev.configured || prev.sessions.length > 0 || vaultStatusRef.current.hasCredentials);
+          const missingSyncMetadata =
+            (!data.lastSyncAt && Boolean(prev.lastSyncAt)) ||
+            (data.sessions.length === 0 && prev.sessions.length > 0);
+          if (isColdDowngrade || missingSyncMetadata) {
+            resolved = {
+              ...data,
+              configured: data.configured || prev.configured || vaultStatusRef.current.hasCredentials,
+              apiUrl: data.apiUrl || prev.apiUrl,
+              apiPort: data.apiUrl ? data.apiPort : prev.apiPort ?? data.apiPort,
+              useSsl: data.apiUrl ? data.useSsl : prev.useSsl,
+              username: data.username || prev.username,
+              routerName: data.routerName || prev.routerName,
+              mode: data.apiUrl ? data.mode : prev.mode || data.mode,
+              autoSyncEnabled: data.apiUrl ? data.autoSyncEnabled : prev.autoSyncEnabled,
+              pollingIntervalSec: data.apiUrl ? data.pollingIntervalSec : prev.pollingIntervalSec,
+              lastSyncAt: data.lastSyncAt || prev.lastSyncAt,
+              lastWebhookAt: data.lastWebhookAt || prev.lastWebhookAt,
+              lastPingMs: data.lastPingMs ?? prev.lastPingMs,
+              routerInfo: data.routerInfo || prev.routerInfo,
+              sessions: data.sessions.length > 0 ? data.sessions : prev.sessions,
+            };
+            return resolved;
+          }
         }
         resolved = data;
         return data;
@@ -236,8 +243,29 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
   const loadStatus = useCallback(
     async (syncFormFields = true) => {
       try {
-        const data = await api.getMikrotikStatus();
-        hydrateFromSnapshot(data, syncFormFields);
+        const [data, vaultCreds] = await Promise.all([
+          api.getMikrotikStatus(),
+          syncFormFields ? loadMikrotikVaultCredentials().catch(() => null) : Promise.resolve(null),
+        ]);
+        // On Vercel serverless, merge saved Device-Local Vault fields whenever the stateless container
+        // doesn't hold credentials in memory so mode (NATIVE/REST) and Auto Sync never reset!
+        const merged: MikrotikStatusSnapshot =
+          vaultCreds && vaultCreds.apiUrl && !data.paused && !data.apiUrl
+            ? {
+                ...data,
+                configured: true,
+                mode: vaultCreds.mode || data.mode,
+                routerName: vaultCreds.routerName || data.routerName,
+                apiUrl: vaultCreds.apiUrl,
+                apiPort: vaultCreds.apiPort ?? data.apiPort,
+                useSsl: Boolean(vaultCreds.useSsl),
+                username: vaultCreds.username || data.username,
+                autoSyncEnabled: vaultCreds.autoSyncEnabled !== false,
+                realTimePushEnabled: vaultCreds.realTimePushEnabled !== false,
+                pollingIntervalSec: vaultCreds.pollingIntervalSec || data.pollingIntervalSec,
+              }
+            : data;
+        hydrateFromSnapshot(merged, syncFormFields);
       } catch (err) {
         setFeedback({
           type: 'err',
@@ -287,25 +315,25 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     liveSyncInFlightRef.current = true;
     try {
       const paused = Boolean(status?.paused);
-      const isPullMode = status?.mode !== 'push';
-      const autoOn = status?.autoSyncEnabled !== false;
-      const hasVault = vaultStatusRef.current.hasCredentials;
-      const shouldPullDirectly =
-        !paused &&
-        autoOn &&
-        (hasVault ||
-          Boolean(status?.isServerless) ||
-          status?.persistedVia === 'device' ||
-          !status?.lastSyncAt);
-
-      if (shouldPullDirectly) {
+      if (!paused) {
+        // Always check Device-Local Vault FIRST so a cold serverless container with autoSyncEnabled=false
+        // can never stall real-time MikroTik pulling or live network speed calculation.
         const vaultPayload = await buildVaultSyncPayload();
         if (vaultPayload && vaultPayload.autoSyncEnabled !== false) {
           const synced = await api.syncMikrotikNow(vaultPayload);
           hydrateFromSnapshot(synced.snapshot, false);
           return;
         }
-        if (status?.configured && isPullMode) {
+        const isPullMode = status?.mode !== 'push';
+        const autoOn = status?.autoSyncEnabled !== false;
+        if (
+          status?.configured &&
+          isPullMode &&
+          autoOn &&
+          (Boolean(status?.isServerless) ||
+            status?.persistedVia === 'device' ||
+            !status?.lastSyncAt)
+        ) {
           const synced = await api.syncMikrotikNow();
           hydrateFromSnapshot(synced.snapshot, false);
           return;
@@ -331,15 +359,28 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     status?.persistedVia,
   ]);
 
-  // Trigger an immediate first live pull on Vercel when Vault credentials exist or Last Sync is empty
+  // Trigger an immediate first live pull on mount whenever Vault or Serverless pull is active
   useEffect(() => {
     if (loading || busy || initialAutoSyncTriggeredRef.current) return;
     if (status?.paused) return;
-    if (!status?.lastSyncAt && (vaultStatus.hasCredentials || status?.configured)) {
+    const shouldImmediatePull =
+      (vaultStatus.hasCredentials && autoSyncEnabled) ||
+      (Boolean(status?.configured) && (!status?.lastSyncAt || Boolean(status?.isServerless)));
+    if (shouldImmediatePull) {
       initialAutoSyncTriggeredRef.current = true;
       void runLivePollTick();
     }
-  }, [busy, loading, runLivePollTick, status?.configured, status?.lastSyncAt, status?.paused, vaultStatus.hasCredentials]);
+  }, [
+    autoSyncEnabled,
+    busy,
+    loading,
+    runLivePollTick,
+    status?.configured,
+    status?.isServerless,
+    status?.lastSyncAt,
+    status?.paused,
+    vaultStatus.hasCredentials,
+  ]);
 
   // Keep live logs, stream state, ping latency, and sessions fresh in real time (localhost + Vercel serverless)
   useEffect(() => {
@@ -501,9 +542,15 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
         storageMode: 'device',
       });
       hydrateFromSnapshot(res.snapshot, true);
+      if (creds.mode !== 'push') {
+        const synced = await api.syncMikrotikNow(creds).catch(() => null);
+        if (synced?.snapshot) {
+          hydrateFromSnapshot(synced.snapshot, false);
+        }
+      }
       setFeedback({
         type: 'ok',
-        text: 'এনক্রিপ্টেড Device Vault থেকে MikroTik API সফলভাবে রিকানেক্ট হয়েছে!',
+        text: 'এনক্রিপ্টেড Device Vault থেকে MikroTik API সফলভাবে রিকানেক্ট ও লাইভ সিঙ্ক হয়েছে!',
       });
       onNetworkUpdated?.();
     } catch (err) {
@@ -847,7 +894,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {status?.configured && (
+            {hasAnyMikrotikConfig && (
               <button
                 type="button"
                 onClick={() => void handleTogglePower()}

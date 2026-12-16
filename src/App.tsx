@@ -1404,33 +1404,42 @@ export default function App() {
         (networkSummary.mikrotikMode === 'rest' ||
           networkSummary.mikrotikMode === 'native' ||
           networkSummary.mikrotikMode === 'hybrid'));
+    const isLiveTelemetryPage =
+      activeSection === 'customers' ||
+      activeSection === 'networkDiagram' ||
+      activeSection === 'mikrotik';
     const shouldPoll =
       Boolean(notifPrefs.enabled) ||
       Boolean(autoPushConfig.employeeRoutingEnabled) ||
       Boolean(networkSummary?.mikrotikConfigured) ||
       (Boolean(employee.permissions.mikrotik) && !networkSummary?.mikrotikPaused) ||
-      activeSection === 'networkDiagram' ||
-      activeSection === 'mikrotik';
+      isLiveTelemetryPage;
     if (!shouldPoll) return;
 
     const baseIntervalMs =
-      notifPrefs.enabled || autoPushConfig.employeeRoutingEnabled ? 20_000 : 30_000;
+      notifPrefs.enabled || autoPushConfig.employeeRoutingEnabled ? 15_000 : 20_000;
     const mkPollMs =
       networkSummary?.mikrotikConfigured && networkSummary.mikrotikPollingSec
-        ? Math.max(3_000, networkSummary.mikrotikPollingSec * 1000)
+        ? Math.max(5_000, networkSummary.mikrotikPollingSec * 1000)
         : null;
-    // When SSE is active, fallback poll stays gentle so Customer clicks stay snappy
-    const intervalMs = autoPushConfig.employeeRoutingEnabled
-      ? Math.max(20_000, mkPollMs || 0, liveStreamConnected ? 25_000 : 0)
-      : liveStreamConnected
-        ? 25_000
-        : mkPollMs &&
-            (activeSection === 'mikrotik' || activeSection === 'networkDiagram')
-          ? Math.min(baseIntervalMs, mkPollMs)
+    // Keep Customers & Network Diagram live speed updating every ~10s even on Vercel serverless
+    const intervalMs = isLiveTelemetryPage
+      ? Math.max(8_000, Math.min(12_000, mkPollMs || 10_000))
+      : autoPushConfig.employeeRoutingEnabled
+        ? Math.max(15_000, mkPollMs || 0)
+        : liveStreamConnected
+          ? 20_000
           : baseIntervalMs;
-    const timer = window.setInterval(async () => {
+
+    let cancelled = false;
+    let inFlight = false;
+
+    const runBackgroundRefresh = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
       try {
-        // On Vercel serverless with Device-Vault credentials, keep live MikroTik sessions & ping fresh across pages
+        // On Vercel serverless with Device-Vault credentials, keep live MikroTik sessions & speed fresh across pages
+        let syncedSessions: MikrotikSession[] | null = null;
         if (
           employee.permissions.mikrotik &&
           !networkSummary?.mikrotikPaused &&
@@ -1443,7 +1452,7 @@ export default function App() {
             vaultCreds.mode !== 'push' &&
             vaultCreds.autoSyncEnabled !== false
           ) {
-            await api
+            const synced = await api
               .syncMikrotikNow({
                 mode: vaultCreds.mode,
                 apiUrl: vaultCreds.apiUrl,
@@ -1457,14 +1466,44 @@ export default function App() {
                 pollingIntervalSec: vaultCreds.pollingIntervalSec,
               })
               .catch(() => null);
+            if (!cancelled && synced?.snapshot && Array.isArray(synced.snapshot.sessions)) {
+              syncedSessions = synced.snapshot.sessions;
+              setMikrotikSessions(syncedSessions);
+              setNetworkSummary((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      mikrotikConfigured: true,
+                      mikrotikMode: synced.snapshot.mode || prev.mikrotikMode,
+                      mikrotikLastSyncAt: synced.snapshot.lastSyncAt || prev.mikrotikLastSyncAt,
+                    }
+                  : prev
+              );
+              processNetworkTelemetryUpdate({
+                nextSessions: syncedSessions,
+                nextCustomers: latestCustomersRef.current,
+                serverEvents: [],
+              });
+            }
           }
         }
+        if (cancelled) return;
         const shouldRefreshNetwork =
           Boolean(hasPullApi) &&
+          !syncedSessions &&
           (!liveStreamConnected || Boolean(autoPushConfig.employeeRoutingEnabled));
         const data = await api.getPortalData(shouldRefreshNetwork);
+        if (cancelled) return;
         setCustomers(data.customers);
-        setMikrotikSessions(data.mikrotikSessions || []);
+        const resolvedSessions =
+          syncedSessions && syncedSessions.length > 0
+            ? syncedSessions
+            : data.mikrotikSessions && data.mikrotikSessions.length > 0
+              ? data.mikrotikSessions
+              : null;
+        if (resolvedSessions) {
+          setMikrotikSessions(resolvedSessions);
+        }
         setNetworkSummary(data.networkSummary);
         if (data.autoPushConfig) {
           if (!sameAutoPushConfig(autoPushConfigRef.current, data.autoPushConfig)) {
@@ -1477,16 +1516,34 @@ export default function App() {
           ingestIncomingBroadcastsRef.current(data.broadcasts, true);
         }
         processNetworkTelemetryUpdate({
-          nextSessions: data.mikrotikSessions || [],
+          nextSessions: resolvedSessions || data.mikrotikSessions || [],
           nextCustomers: data.customers,
           serverEvents: data.networkEvents || [],
         });
       } catch {
         // Silent background refresh
+      } finally {
+        inFlight = false;
       }
+    };
+
+    // Kick off a fast initial sync shortly after landing on Customers or Network Diagram so live speeds appear right away
+    const quickStartTimer =
+      isLiveTelemetryPage && activeSection !== 'mikrotik' && employee.permissions.mikrotik
+        ? window.setTimeout(() => {
+            void runBackgroundRefresh();
+          }, 1_500)
+        : null;
+
+    const timer = window.setInterval(() => {
+      void runBackgroundRefresh();
     }, intervalMs);
 
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      if (quickStartTimer !== null) window.clearTimeout(quickStartTimer);
+      window.clearInterval(timer);
+    };
   }, [
     activeSection,
     employee,
@@ -1502,10 +1559,12 @@ export default function App() {
 
   const handleSyncNetworkDashboard = useCallback(async () => {
     try {
+      let vaultSyncedSessions: MikrotikSession[] | null = null;
+      let vaultSyncMessage = '';
       if (employee?.permissions.mikrotik && !networkSummary?.mikrotikPaused) {
         const vaultCreds = await loadMikrotikVaultCredentials().catch(() => null);
         if (vaultCreds && vaultCreds.apiUrl && vaultCreds.mode !== 'push') {
-          await api
+          const synced = await api
             .syncMikrotikNow({
               mode: vaultCreds.mode,
               apiUrl: vaultCreds.apiUrl,
@@ -1519,18 +1578,37 @@ export default function App() {
               pollingIntervalSec: vaultCreds.pollingIntervalSec,
             })
             .catch(() => null);
+          if (synced?.snapshot && Array.isArray(synced.snapshot.sessions)) {
+            vaultSyncedSessions = synced.snapshot.sessions;
+            vaultSyncMessage = synced.message || 'MikroTik লাইভ স্ট্যাটাস সফলভাবে সিঙ্ক হয়েছে।';
+            setMikrotikSessions(vaultSyncedSessions);
+            setNetworkSummary((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    mikrotikConfigured: true,
+                    mikrotikMode: synced.snapshot.mode || prev.mikrotikMode,
+                    mikrotikLastSyncAt: synced.snapshot.lastSyncAt || prev.mikrotikLastSyncAt,
+                  }
+                : prev
+            );
+          }
         }
       }
       const res = await api.syncNetworkDashboardNow();
       setCustomers(res.customers);
-      setMikrotikSessions(res.mikrotikSessions);
+      const nextSessions =
+        vaultSyncedSessions && vaultSyncedSessions.length > 0
+          ? vaultSyncedSessions
+          : res.mikrotikSessions;
+      setMikrotikSessions(nextSessions);
       setNetworkSummary(res.networkSummary);
       processNetworkTelemetryUpdate({
-        nextSessions: res.mikrotikSessions,
+        nextSessions,
         nextCustomers: res.customers,
         serverEvents: res.networkEvents || [],
       });
-      showToast(res.message);
+      showToast(vaultSyncMessage || res.message);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to sync network status.');
     }
