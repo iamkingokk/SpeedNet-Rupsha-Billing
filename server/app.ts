@@ -523,7 +523,9 @@ interface MobileNativeAlertItem {
 const mobileNativeAlertQueue: MobileNativeAlertItem[] = [];
 
 function enqueueMobileNativeAlert(item: MobileNativeAlertItem): void {
-  if (process.env.SPEEDNET_MOBILE_LOCAL !== '1') return;
+  if (process.env.SPEEDNET_MOBILE_LOCAL !== '1' && process.env.SPEEDNET_DESKTOP_APP !== '1') {
+    return;
+  }
   if (!item.id || mobileNativeAlertQueue.some((existing) => existing.id === item.id)) return;
   mobileNativeAlertQueue.unshift(item);
   if (mobileNativeAlertQueue.length > 80) {
@@ -2730,10 +2732,12 @@ export function createApiApp(): express.Express {
     });
   });
 
-  // Loopback-only internal alert feed for the Android 24/7 Foreground Service (native lock-screen notifications)
+  // Loopback-only internal alert feed for Android 24/7 Foreground Service & Windows Desktop Tray Toast notifications
   app.get('/api/mobile-local/alerts', (req, res) => {
     const expectedSecret = String(process.env.SPEEDNET_MOBILE_NOTIFY_SECRET || '').trim();
-    if (process.env.SPEEDNET_MOBILE_LOCAL !== '1' || !expectedSecret) {
+    const isLocalNativeApp =
+      process.env.SPEEDNET_MOBILE_LOCAL === '1' || process.env.SPEEDNET_DESKTOP_APP === '1';
+    if (!isLocalNativeApp || !expectedSecret) {
       res.status(404).json({ error: 'Not available' });
       return;
     }

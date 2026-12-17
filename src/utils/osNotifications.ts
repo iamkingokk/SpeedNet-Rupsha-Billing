@@ -21,6 +21,29 @@ export function getOsNotificationSupport(): NotificationSupportStatus {
     };
   }
 
+  // 1. Native Android Local App (@JavascriptInterface speednetAndroid)
+  if (window.speednetAndroid?.isAvailable?.()) {
+    const granted = Boolean(window.speednetAndroid.hasNotificationPermission?.());
+    return {
+      supported: true,
+      permission: granted ? 'granted' : 'default',
+      isIOS: false,
+      isStandalone: true,
+      needsInstallForIOS: false,
+    };
+  }
+
+  // 2. Native Windows Desktop App (Electron speednetDesktop)
+  if (window.speednetDesktop?.isElectron && window.speednetDesktop.showOsNotification) {
+    return {
+      supported: true,
+      permission: 'granted',
+      isIOS: false,
+      isStandalone: true,
+      needsInstallForIOS: false,
+    };
+  }
+
   const ua = window.navigator.userAgent || '';
   const isIOS =
     /iphone|ipad|ipod/i.test(ua) ||
@@ -44,7 +67,21 @@ export function getOsNotificationSupport(): NotificationSupportStatus {
 }
 
 export async function requestOsNotificationPermission(): Promise<OsNotificationPermission> {
-  if (typeof window === 'undefined' || !('Notification' in window)) {
+  if (typeof window === 'undefined') return 'unsupported';
+
+  if (window.speednetAndroid?.isAvailable?.()) {
+    if (!window.speednetAndroid.hasNotificationPermission?.()) {
+      window.speednetAndroid.requestNotificationPermission?.();
+      await new Promise((resolve) => window.setTimeout(resolve, 600));
+    }
+    return window.speednetAndroid.hasNotificationPermission?.() ? 'granted' : 'default';
+  }
+
+  if (window.speednetDesktop?.isElectron && window.speednetDesktop.showOsNotification) {
+    return 'granted';
+  }
+
+  if (!('Notification' in window)) {
     return 'unsupported';
   }
   try {
@@ -56,11 +93,49 @@ export async function requestOsNotificationPermission(): Promise<OsNotificationP
 }
 
 /**
- * Dispatches an OS-level notification on BOTH Windows (Chrome/Edge Action Center)
- * and Mobile (Android Chrome PWA / iOS 16.4+ Home Screen PWA via ServiceWorkerRegistration.showNotification).
+ * Dispatches a true OS-level pop-up notification on:
+ * 1. Android Mobile App (.apk) via native Android NotificationManager (Heads-Up + Lock-Screen + Sound)
+ * 2. Windows PC Desktop App (.exe) via Electron native Windows Toast Notification
+ * 3. Web Browsers & PWAs (Chrome/Edge/Safari) without hanging on inactive Service Workers
  */
 export async function showOsNotification(event: NetworkNotificationEvent): Promise<boolean> {
-  if (typeof window === 'undefined' || !('Notification' in window)) {
+  if (typeof window === 'undefined') {
+    return false;
+  }
+
+  // 1. Android Native APK bridge (instant Heads-Up Banner + Sound + Vibration + Lock-Screen)
+  if (window.speednetAndroid?.showOsNotification) {
+    try {
+      return Boolean(
+        window.speednetAndroid.showOsNotification(
+          event.title,
+          event.body,
+          event.severity || 'info',
+          event.id || ''
+        )
+      );
+    } catch {
+      // fall through
+    }
+  }
+
+  // 2. Windows Electron Desktop App bridge (native Windows 10/11 Action Center Toast Pop-Up)
+  if (window.speednetDesktop?.showOsNotification) {
+    try {
+      const shown = await window.speednetDesktop.showOsNotification({
+        title: event.title,
+        body: event.body,
+        severity: event.severity || 'info',
+        id: event.id || '',
+      });
+      if (shown) return true;
+    } catch {
+      // fall through
+    }
+  }
+
+  // 3. Standard Web Browser / PWA Notification API
+  if (!('Notification' in window)) {
     return false;
   }
   if (Notification.permission !== 'granted') {
@@ -82,19 +157,18 @@ export async function showOsNotification(event: NetworkNotificationEvent): Promi
     },
   };
 
-  // Prefer Service Worker registration.showNotification() — required for Android & iOS PWA,
-  // and delivers rich clickable notifications on Windows Desktop too.
+  // Use Service Worker showNotification() ONLY when an active registration already exists.
+  // Never await navigator.serviceWorker.ready when no SW is registered (it hangs forever on dev/localhost/Electron!).
   try {
-    if ('serviceWorker' in navigator) {
-      const reg =
-        (await navigator.serviceWorker.getRegistration()) || (await navigator.serviceWorker.ready);
-      if (reg && typeof reg.showNotification === 'function') {
+    if ('serviceWorker' in navigator && typeof navigator.serviceWorker.getRegistration === 'function') {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg && reg.active && typeof reg.showNotification === 'function') {
         await reg.showNotification(event.title, options);
         return true;
       }
     }
   } catch {
-    // Fall back to direct window Notification constructor below (desktop browsers without active SW)
+    // Fall back to direct window Notification constructor below
   }
 
   try {

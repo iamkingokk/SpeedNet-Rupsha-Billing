@@ -30,4 +30,5 @@ contextBridge.exposeInMainWorld('speednetDesktop', {
   openEnvFolder: () => ipcRenderer.invoke('speednet:open-env-folder'),
   getAutoStart: () => ipcRenderer.invoke('speednet:get-autostart'),
   setAutoStart: (enabled) => ipcRenderer.invoke('speednet:set-autostart', Boolean(enabled)),
+  showOsNotification: (payload) => ipcRenderer.invoke('speednet:show-os-notification', payload),
 });

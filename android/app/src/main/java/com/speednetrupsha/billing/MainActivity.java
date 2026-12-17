@@ -7,12 +7,14 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
 import androidx.core.app.ActivityCompat;
+import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.BridgeActivity;
@@ -20,16 +22,65 @@ import com.getcapacitor.BridgeActivity;
 public class MainActivity extends BridgeActivity {
     private static final String TAG = "SpeedNetMobile";
     private static final int REQ_POST_NOTIFICATIONS = 4101;
+    private boolean jsBridgeAttached = false;
+
+    public class AndroidNotificationBridge {
+        @JavascriptInterface
+        public boolean isAvailable() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean hasNotificationPermission() {
+            if (!NotificationManagerCompat.from(MainActivity.this).areNotificationsEnabled()) {
+                return false;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                return ContextCompat.checkSelfPermission(
+                    MainActivity.this,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED;
+            }
+            return true;
+        }
+
+        @JavascriptInterface
+        public void requestNotificationPermission() {
+            runOnUiThread(() -> requestNotificationPermissionIfNeeded());
+        }
+
+        @JavascriptInterface
+        public boolean showOsNotification(String title, String body, String severity, String dedupeId) {
+            if (!hasNotificationPermission()) {
+                runOnUiThread(() -> requestNotificationPermissionIfNeeded());
+            }
+            return SpeedNetMonitorService.postAlertNotification(
+                MainActivity.this,
+                title,
+                body,
+                severity,
+                dedupeId
+            );
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        SpeedNetMonitorService.ensureNotificationChannels(this);
+        attachJsNotificationBridge();
         requestNotificationPermissionIfNeeded();
 
         if (NodeRuntimeBridge.isNativeSupported()) {
             startMonitorServiceAndLoadUi();
         }
+    }
+
+    private void attachJsNotificationBridge() {
+        if (jsBridgeAttached || bridge == null || bridge.getWebView() == null) return;
+        jsBridgeAttached = true;
+        bridge.getWebView().addJavascriptInterface(new AndroidNotificationBridge(), "speednetAndroid");
     }
 
     private void requestNotificationPermissionIfNeeded() {
@@ -46,7 +97,6 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void startMonitorServiceAndLoadUi() {
-        // Start persistent 24/7 Foreground Service so alerts keep arriving even if app is swiped away
         try {
             SpeedNetMonitorService.setMonitorEnabled(this, true);
             Intent svc = new Intent(this, SpeedNetMonitorService.class);
@@ -73,6 +123,8 @@ public class MainActivity extends BridgeActivity {
     private void attachAndLoadLocalWebView(String localUrl) {
         if (bridge == null || bridge.getWebView() == null) return;
         WebView webView = bridge.getWebView();
+        attachJsNotificationBridge();
+
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -90,7 +142,6 @@ public class MainActivity extends BridgeActivity {
                     ("127.0.0.1".equals(host) || "localhost".equals(host))) {
                     return false;
                 }
-                // Open tel:, WhatsApp, Customer Router login pages, and GitHub links in native Android apps
                 try {
                     Intent intent = new Intent(Intent.ACTION_VIEW, uri);
                     startActivity(intent);

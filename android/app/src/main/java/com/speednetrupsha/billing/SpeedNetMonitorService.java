@@ -31,6 +31,7 @@ import java.net.URL;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class SpeedNetMonitorService extends Service {
     private static final String TAG = "SpeedNetMonitorSvc";
@@ -42,14 +43,16 @@ public class SpeedNetMonitorService extends Service {
     private static final String KEY_MONITOR_ENABLED = "monitor_enabled";
 
     private static final String CHANNEL_SERVICE_ID = "speednet_monitor_service";
-    private static final String CHANNEL_ALERTS_ID = "speednet_live_alerts";
+    private static final String CHANNEL_ALERTS_ID = "speednet_live_alerts_v2";
     private static final int FOREGROUND_NOTIF_ID = 1001;
 
+    private static final Object ALERT_LOCK = new Object();
+    private static final LinkedHashSet<String> DELIVERED_ALERT_IDS = new LinkedHashSet<>();
+    private static final AtomicInteger ALERT_NOTIF_SEQ = new AtomicInteger(2000);
+
     private final AtomicBoolean pollingActive = new AtomicBoolean(false);
-    private final LinkedHashSet<String> deliveredAlertIds = new LinkedHashSet<>();
     private Thread pollerThread = null;
     private String lastStatusText = "MikroTik 24/7 লাইভ মনিটরিং চালু আছে";
-    private int alertNotifSeq = 2000;
 
     public static boolean isMonitorEnabled(Context ctx) {
         SharedPreferences prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
@@ -61,10 +64,128 @@ public class SpeedNetMonitorService extends Service {
         prefs.edit().putBoolean(KEY_MONITOR_ENABLED, enabled).apply();
     }
 
+    public static void ensureNotificationChannels(Context rawCtx) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        Context ctx = rawCtx.getApplicationContext();
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+
+        // 1. Silent low-priority ongoing service indicator
+        NotificationChannel serviceChannel = new NotificationChannel(
+            CHANNEL_SERVICE_ID,
+            "SpeedNet 24/7 Background Monitor",
+            NotificationManager.IMPORTANCE_LOW
+        );
+        serviceChannel.setDescription("অ্যাপ কেটে দিলেও ব্যাকগ্রাউন্ডে MikroTik লাইভ মনিটরিং চালু রাখে।");
+        serviceChannel.setShowBadge(false);
+        nm.createNotificationChannel(serviceChannel);
+
+        // 2. High-priority Heads-Up Pop-Up + Lock-Screen + Sound + Vibration channel
+        NotificationChannel alertChannel = new NotificationChannel(
+            CHANNEL_ALERTS_ID,
+            "SpeedNet Live Network & Admin Alerts",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        alertChannel.setDescription("Link Down, Still Offline, Back Online এবং Admin পপ-আপ নোটিফিকেশন।");
+        alertChannel.enableLights(true);
+        alertChannel.setLightColor(Color.parseColor("#059669"));
+        alertChannel.enableVibration(true);
+        alertChannel.setVibrationPattern(new long[] { 0, 350, 180, 350 });
+        alertChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        alertChannel.setBypassDnd(true);
+        Uri defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        AudioAttributes audioAttrs = new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build();
+        alertChannel.setSound(defaultSound, audioAttrs);
+        nm.createNotificationChannel(alertChannel);
+    }
+
+    /**
+     * Fires a real Android OS Heads-Up & Lock-Screen Notification with sound + vibration.
+     * Shared by both the 24/7 background Foreground Service AND foreground JS bridge (Test Popup / Live alerts).
+     */
+    public static boolean postAlertNotification(
+        Context rawCtx,
+        String title,
+        String body,
+        String severity,
+        String dedupeId
+    ) {
+        Context ctx = rawCtx.getApplicationContext();
+        String cleanId = dedupeId != null ? dedupeId.trim() : "";
+        if (!cleanId.isEmpty()) {
+            synchronized (ALERT_LOCK) {
+                if (DELIVERED_ALERT_IDS.contains(cleanId)) {
+                    return false;
+                }
+                DELIVERED_ALERT_IDS.add(cleanId);
+                while (DELIVERED_ALERT_IDS.size() > 300) {
+                    Iterator<String> it = DELIVERED_ALERT_IDS.iterator();
+                    if (it.hasNext()) {
+                        it.next();
+                        it.remove();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        ensureNotificationChannels(ctx);
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return false;
+
+        int notifId = ALERT_NOTIF_SEQ.incrementAndGet();
+        if (notifId > 2900) {
+            ALERT_NOTIF_SEQ.set(2000);
+            notifId = 2001;
+        }
+
+        Intent openIntent = new Intent(ctx, MainActivity.class);
+        openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent openPi = PendingIntent.getActivity(
+            ctx,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        int accentColor = "critical".equals(severity)
+            ? Color.parseColor("#e11d48")
+            : "warning".equals(severity)
+                ? Color.parseColor("#d97706")
+                : Color.parseColor("#059669");
+
+        Uri defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        String safeTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "SpeedNet Live Alert";
+        String safeBody = body != null ? body.trim() : "";
+
+        Notification notif = new NotificationCompat.Builder(ctx, CHANNEL_ALERTS_ID)
+            .setSmallIcon(R.drawable.ic_stat_speednet)
+            .setColor(accentColor)
+            .setContentTitle(safeTitle)
+            .setContentText(safeBody)
+            .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setSound(defaultSound)
+            .setVibrate(new long[] { 0, 350, 180, 350 })
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .build();
+
+        nm.notify(notifId, notif);
+        return true;
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
-        createNotificationChannels();
+        ensureNotificationChannels(this);
     }
 
     @Override
@@ -91,7 +212,6 @@ public class SpeedNetMonitorService extends Service {
             startAlertPollerLoop();
         }
 
-        // START_STICKY tells Android to keep & recreate this background monitor even if the user swipes the UI closed
         return START_STICKY;
     }
 
@@ -128,42 +248,6 @@ public class SpeedNetMonitorService extends Service {
         }
     }
 
-    private void createNotificationChannels() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (nm == null) return;
-
-        // 1. Silent low-priority ongoing service indicator
-        NotificationChannel serviceChannel = new NotificationChannel(
-            CHANNEL_SERVICE_ID,
-            "SpeedNet 24/7 Background Monitor",
-            NotificationManager.IMPORTANCE_LOW
-        );
-        serviceChannel.setDescription("অ্যাপ কেটে দিলেও ব্যাকগ্রাউন্ডে MikroTik লাইভ মনিটরিং চালু রাখে।");
-        serviceChannel.setShowBadge(false);
-        nm.createNotificationChannel(serviceChannel);
-
-        // 2. High-priority lock-screen + heads-up + sound + vibration alert channel
-        NotificationChannel alertChannel = new NotificationChannel(
-            CHANNEL_ALERTS_ID,
-            "SpeedNet Live Network & Admin Alerts",
-            NotificationManager.IMPORTANCE_HIGH
-        );
-        alertChannel.setDescription("Link Down, Still Offline, Back Online এবং Admin নোটিফিকেশন।");
-        alertChannel.enableLights(true);
-        alertChannel.setLightColor(Color.parseColor("#059669"));
-        alertChannel.enableVibration(true);
-        alertChannel.setVibrationPattern(new long[] { 0, 350, 180, 350 });
-        alertChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-        Uri defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
-        AudioAttributes audioAttrs = new AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build();
-        alertChannel.setSound(defaultSound, audioAttrs);
-        nm.createNotificationChannel(alertChannel);
-    }
-
     private Notification buildOngoingNotification(String subtitle) {
         Intent openIntent = new Intent(this, MainActivity.class);
         openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -184,7 +268,8 @@ public class SpeedNetMonitorService extends Service {
         );
 
         return new NotificationCompat.Builder(this, CHANNEL_SERVICE_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_speednet)
+            .setColor(Color.parseColor("#059669"))
             .setContentTitle("SpeedNet Rupsha · 24/7 Live Monitor")
             .setContentText(subtitle)
             .setOngoing(true)
@@ -214,7 +299,7 @@ public class SpeedNetMonitorService extends Service {
                     // keep resilient background monitor alive
                 }
                 try {
-                    Thread.sleep(4000);
+                    Thread.sleep(3500);
                 } catch (InterruptedException ignored) {
                     break;
                 }
@@ -262,74 +347,19 @@ public class SpeedNetMonitorService extends Service {
             JSONArray alerts = json.optJSONArray("alerts");
             if (alerts == null || alerts.length() == 0) return;
 
-            // Process oldest-to-newest so notification order stays chronological
             for (int i = alerts.length() - 1; i >= 0; i--) {
                 JSONObject item = alerts.optJSONObject(i);
                 if (item == null) continue;
                 String id = item.optString("id", "").trim();
-                if (id.isEmpty() || deliveredAlertIds.contains(id)) continue;
-
-                deliveredAlertIds.add(id);
-                while (deliveredAlertIds.size() > 300) {
-                    Iterator<String> it = deliveredAlertIds.iterator();
-                    if (it.hasNext()) {
-                        it.next();
-                        it.remove();
-                    } else {
-                        break;
-                    }
-                }
-
                 String title = item.optString("title", "SpeedNet Live Alert");
                 String body = item.optString("body", "");
                 String severity = item.optString("severity", "info");
-                showNativeLockScreenAlert(title, body, severity);
+                postAlertNotification(this, title, body, severity, id);
             }
         } catch (Throwable ignored) {
             // ignore transient local read hiccup
         } finally {
             if (conn != null) conn.disconnect();
         }
-    }
-
-    private void showNativeLockScreenAlert(String title, String body, String severity) {
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (nm == null) return;
-
-        Intent openIntent = new Intent(this, MainActivity.class);
-        openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent openPi = PendingIntent.getActivity(
-            this,
-            alertNotifSeq,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
-
-        int accentColor = "critical".equals(severity)
-            ? Color.parseColor("#e11d48")
-            : "warning".equals(severity)
-                ? Color.parseColor("#d97706")
-                : Color.parseColor("#059669");
-
-        Uri defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
-
-        Notification notif = new NotificationCompat.Builder(this, CHANNEL_ALERTS_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setColor(accentColor)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setSound(defaultSound)
-            .setVibrate(new long[] { 0, 350, 180, 350 })
-            .setAutoCancel(true)
-            .setContentIntent(openPi)
-            .build();
-
-        alertNotifSeq += 1;
-        if (alertNotifSeq > 2900) alertNotifSeq = 2000;
-        nm.notify(alertNotifSeq, notif);
     }
 }

@@ -1,6 +1,25 @@
-const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, shell } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  Notification,
+  Tray,
+  clipboard,
+  dialog,
+  ipcMain,
+  nativeImage,
+  session,
+  shell,
+} = require('electron');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+
+// Required on Windows 10/11 so native OS Toast pop-up notifications appear in Action Center
+app.setAppUserModelId('com.speednetrupsha.billing');
+const DESKTOP_NOTIFY_SECRET = crypto.randomBytes(24).toString('hex');
+const deliveredDesktopAlertIds = new Set();
+let desktopAlertTimer = null;
 
 // Single-instance lock so double-clicking desktop icon focuses existing live window
 const gotLock = app.requestSingleInstanceLock();
@@ -104,6 +123,7 @@ function bootstrapDesktopEnv() {
 
   process.env.NODE_ENV = 'production';
   process.env.SPEEDNET_DESKTOP_APP = '1';
+  process.env.SPEEDNET_MOBILE_NOTIFY_SECRET = DESKTOP_NOTIFY_SECRET;
   process.env.SPEEDNET_DATA_DIR = dataDir;
   process.env.SPEEDNET_ENV_FILE = envFilePath;
   process.env.SPEEDNET_RESOURCES_DIR = app.isPackaged
@@ -260,8 +280,77 @@ app.on('second-instance', () => {
   }
 });
 
+function showWindowsOsNotification(title, body, severity, dedupeId) {
+  const cleanId = String(dedupeId || '').trim();
+  if (cleanId) {
+    if (deliveredDesktopAlertIds.has(cleanId)) return false;
+    deliveredDesktopAlertIds.add(cleanId);
+    if (deliveredDesktopAlertIds.size > 300) {
+      const oldest = deliveredDesktopAlertIds.values().next().value;
+      if (oldest) deliveredDesktopAlertIds.delete(oldest);
+    }
+  }
+  if (!Notification.isSupported()) return false;
+  try {
+    const iconPath = getAppIconPath();
+    const notif = new Notification({
+      title: String(title || 'SpeedNet Live Alert'),
+      body: String(body || ''),
+      ...(iconPath ? { icon: iconPath } : {}),
+      silent: false,
+      urgency: severity === 'critical' ? 'critical' : 'normal',
+    });
+    notif.on('click', () => {
+      if (mainWindow) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+    notif.show();
+    return true;
+  } catch (err) {
+    console.warn('[Desktop OS Notification]', err && err.message ? err.message : err);
+    return false;
+  }
+}
+
+function startDesktopBackgroundAlertPoller(port) {
+  if (desktopAlertTimer) clearInterval(desktopAlertTimer);
+  desktopAlertTimer = setInterval(async () => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/mobile-local/alerts`, {
+        headers: { 'x-mobile-notify-secret': DESKTOP_NOTIFY_SECRET },
+      });
+      if (!res.ok) return;
+      const json = await res.json();
+      const alerts = Array.isArray(json.alerts) ? json.alerts : [];
+      for (let i = alerts.length - 1; i >= 0; i -= 1) {
+        const item = alerts[i];
+        if (!item || !item.id || deliveredDesktopAlertIds.has(item.id)) continue;
+        showWindowsOsNotification(item.title, item.body, item.severity, item.id);
+      }
+    } catch {
+      // ignore transient local polling hiccup
+    }
+  }, 3500);
+}
+
 app.whenReady().then(async () => {
   const { dataDir, envFilePath } = bootstrapDesktopEnv();
+
+  // Always allow web notification permissions inside our installed Desktop App
+  try {
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+      if (permission === 'notifications') {
+        callback(true);
+        return;
+      }
+      callback(false);
+    });
+  } catch {
+    // ignore
+  }
 
   ipcMain.handle('speednet:open-env-folder', async () => {
     shell.showItemInFolder(envFilePath);
@@ -274,6 +363,10 @@ app.whenReady().then(async () => {
     app.setLoginItemSettings({ openAtLogin: Boolean(enabled) });
     return Boolean(app.getLoginItemSettings().openAtLogin);
   });
+  ipcMain.handle('speednet:show-os-notification', async (_event, payload) => {
+    const p = payload && typeof payload === 'object' ? payload : {};
+    return showWindowsOsNotification(p.title, p.body, p.severity, p.id);
+  });
 
   try {
     const backendPath = path.join(__dirname, 'backend', 'server.cjs');
@@ -285,6 +378,7 @@ app.whenReady().then(async () => {
     });
     createTray(backendHandle.port, backendHandle.lanUrls, envFilePath);
     createMainWindow(backendHandle.port, backendHandle.lanUrls, dataDir, envFilePath);
+    startDesktopBackgroundAlertPoller(backendHandle.port);
   } catch (err) {
     dialog.showErrorBox(
       'SpeedNet Rupsha Startup Error',
@@ -297,6 +391,10 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', async () => {
   isQuitting = true;
+  if (desktopAlertTimer) {
+    clearInterval(desktopAlertTimer);
+    desktopAlertTimer = null;
+  }
   if (backendHandle) {
     const handle = backendHandle;
     backendHandle = null;

@@ -492,7 +492,7 @@ export default function App() {
         playAlertChime(topSeverity);
       }
 
-      if (prefs.enabled) {
+      if (prefs.enabled || getOsNotificationSupport().permission === 'granted') {
         // Dispatch native Windows & Mobile OS notifications (capped at 5 per tick to avoid flood)
         const toDispatch = combinedFresh.slice(0, 5);
         for (const ev of toDispatch) {
@@ -2142,6 +2142,7 @@ export default function App() {
                       autoPushConfig.timePeriods
                     );
                     enqueueLivePopups([sample]);
+                    void showOsNotification(sample);
                     if (notifPrefs.soundEnabled) playAlertChime('critical');
                   }}
                 />

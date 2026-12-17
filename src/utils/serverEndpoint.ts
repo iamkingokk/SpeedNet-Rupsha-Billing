@@ -21,11 +21,30 @@ interface SpeedNetDesktopBridge {
   openEnvFolder?: () => Promise<boolean>;
   getAutoStart?: () => Promise<boolean>;
   setAutoStart?: (enabled: boolean) => Promise<boolean>;
+  showOsNotification?: (payload: {
+    title: string;
+    body: string;
+    severity?: string;
+    id?: string;
+  }) => Promise<boolean>;
+}
+
+interface SpeedNetAndroidNativeBridge {
+  isAvailable?: () => boolean;
+  hasNotificationPermission?: () => boolean;
+  requestNotificationPermission?: () => void;
+  showOsNotification?: (
+    title: string,
+    body: string,
+    severity: string,
+    dedupeId: string
+  ) => boolean;
 }
 
 declare global {
   interface Window {
     speednetDesktop?: SpeedNetDesktopBridge;
+    speednetAndroid?: SpeedNetAndroidNativeBridge;
     Capacitor?: {
       isNativePlatform?: () => boolean;
       getPlatform?: () => string;
