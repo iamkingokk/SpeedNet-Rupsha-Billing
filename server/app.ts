@@ -511,6 +511,26 @@ function enqueueSheetsOp<T>(fn: () => Promise<T>): Promise<T> {
 let bgSheetsTimer: ReturnType<typeof setTimeout> | null = null;
 const networkStreamClients = new Set<Response>();
 
+interface MobileNativeAlertItem {
+  id: string;
+  title: string;
+  body: string;
+  severity: 'critical' | 'warning' | 'success' | 'info';
+  kind: 'offline' | 'still_offline' | 'online' | 'admin_notice';
+  timestamp: string;
+}
+
+const mobileNativeAlertQueue: MobileNativeAlertItem[] = [];
+
+function enqueueMobileNativeAlert(item: MobileNativeAlertItem): void {
+  if (process.env.SPEEDNET_MOBILE_LOCAL !== '1') return;
+  if (!item.id || mobileNativeAlertQueue.some((existing) => existing.id === item.id)) return;
+  mobileNativeAlertQueue.unshift(item);
+  if (mobileNativeAlertQueue.length > 80) {
+    mobileNativeAlertQueue.length = 80;
+  }
+}
+
 export function getNetworkStreamViewerCount(): number {
   return networkStreamClients.size;
 }
@@ -1687,6 +1707,14 @@ async function processPendingNetworkAlertDeliveries(): Promise<void> {
                 autoCfg.timePeriods
               );
               firedGlobalStillOffline.push(formatted);
+              enqueueMobileNativeAlert({
+                id: formatted.id,
+                title: formatted.title,
+                body: formatted.body,
+                severity: 'warning',
+                kind: 'still_offline',
+                timestamp: formatted.timestamp,
+              });
               const id = `auto-followup-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`;
               const eligibleFollowupSubs = filterEligiblePushSubscriptions(
                 allSubs,
@@ -1843,6 +1871,21 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
   );
   if (isNeonPostgresConfigured()) {
     void recordNeonNetworkEvents(formattedEligible);
+  }
+  for (const ev of formattedEligible) {
+    enqueueMobileNativeAlert({
+      id: ev.id,
+      title: ev.title,
+      body: ev.body,
+      severity: ev.severity,
+      kind:
+        ev.type === 'connection_online'
+          ? 'online'
+          : ev.messageTemplate === 'connection_still_offline'
+            ? 'still_offline'
+            : 'offline',
+      timestamp: ev.timestamp,
+    });
   }
   const routedEvents = autoCfg.employeeRoutingEnabled
     ? eligible.filter((event) =>
@@ -2574,7 +2617,12 @@ export function createApiApp(): express.Express {
 
   // Transparent AES-256-GCM transport decryption & encryption for browser sessions using X-Sec-Session
   app.use('/api', (req, res, next) => {
-    if (req.path === '/sec/handshake' || req.path === '/health' || req.path === '/network/stream') {
+    if (
+      req.path === '/sec/handshake' ||
+      req.path === '/health' ||
+      req.path === '/network/stream' ||
+      req.path === '/mobile-local/alerts'
+    ) {
       next();
       return;
     }
@@ -2679,6 +2727,41 @@ export function createApiApp(): express.Express {
       sheetsConfigured: isSheetsDatabaseConfigured(db.appsScriptUrl),
       neonConfigured: isNeonPostgresConfigured(),
       dataDir: IS_SERVERLESS ? null : DATA_DIR,
+    });
+  });
+
+  // Loopback-only internal alert feed for the Android 24/7 Foreground Service (native lock-screen notifications)
+  app.get('/api/mobile-local/alerts', (req, res) => {
+    const expectedSecret = String(process.env.SPEEDNET_MOBILE_NOTIFY_SECRET || '').trim();
+    if (process.env.SPEEDNET_MOBILE_LOCAL !== '1' || !expectedSecret) {
+      res.status(404).json({ error: 'Not available' });
+      return;
+    }
+    const remoteIp = String(req.socket?.remoteAddress || req.ip || '').trim();
+    const isLoopback =
+      remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+    const provided = String(req.get('x-mobile-notify-secret') || '').trim();
+    if (!isLoopback || !provided || !verifyConstantTimeSecret(provided, expectedSecret)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const sessions = db.mikrotikSessions || [];
+    let onlineCount = 0;
+    let offlineCount = 0;
+    for (const s of sessions) {
+      if (findMatchingCustomerForSession(s, db.customers)) {
+        if (s.online) onlineCount += 1;
+        else offlineCount += 1;
+      }
+    }
+    const effective = resolveEffectiveMikrotikConfig(getMikrotikConfigForRuntime());
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      mikrotikConnected: Boolean(effective.apiUrl && !effective.paused && !effective.isDisconnected),
+      onlineCount,
+      offlineCount,
+      alerts: mobileNativeAlertQueue.slice(0, 30),
     });
   });
 
@@ -7330,6 +7413,19 @@ export function createApiApp(): express.Express {
         ? db.broadcastNotifications
         : [];
       db.broadcastNotifications = [record, ...prevBroadcasts].slice(0, 60);
+      enqueueMobileNativeAlert({
+        id: record.id,
+        title: record.title,
+        body: record.body,
+        severity:
+          record.priority === 'urgent'
+            ? 'critical'
+            : record.priority === 'warning'
+              ? 'warning'
+              : 'info',
+        kind: 'admin_notice',
+        timestamp: record.createdAt,
+      });
       await persistDatabase(db);
 
       res.status(201).json({

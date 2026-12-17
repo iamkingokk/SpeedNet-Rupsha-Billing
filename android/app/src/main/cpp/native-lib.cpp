@@ -53,9 +53,9 @@ static void start_stdio_redirect() {
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_com_speednetrupsha_billing_MainActivity_startNodeWithArguments(
+Java_com_speednetrupsha_billing_NodeRuntimeBridge_startNodeWithArguments(
     JNIEnv *env,
-    jobject /* thiz */,
+    jclass /* clazz */,
     jobjectArray arguments,
     jobjectArray envPairs
 ) {
