@@ -135,6 +135,7 @@ import type {
 import {
   addDaysToISO,
   DEFAULT_NEW_CONNECTION_DAYS,
+  formatLongDate,
   fromBengaliDigits,
   generateInvoiceNo,
   getBangladeshISODate as getLocalISODate,
@@ -150,6 +151,7 @@ import {
   sanitizeRouterWebPassword,
   sanitizeRouterWebPort,
   sanitizeRouterWebProtocol,
+  stripPppoeRealm,
 } from '../src/utils/network.js';
 import {
   buildSessionOutageKey,
@@ -2512,6 +2514,7 @@ export function createApiApp(): express.Express {
 
   const loginFailureLimiter = createSlidingRateLimiter(8, 15 * 60 * 1000);
   const publicEndpointLimiter = createSlidingRateLimiter(300, 60 * 1000);
+  const customerLookupLimiter = createSlidingRateLimiter(30, 60 * 1000);
 
   const isAllowedNativeOrigin = (origin: string): boolean => {
     const trimmed = origin.trim();
@@ -2545,22 +2548,32 @@ export function createApiApp(): express.Express {
     return false;
   };
 
-  // Global security headers + CORS for Android Capacitor APK & Office LAN Desktop sync
+  // Global security headers + CORS for Android Capacitor APK, Office LAN Desktop sync & public lookup API
   app.use((req, res, next) => {
-    const reqOrigin = String(req.get('origin') || '').trim();
-    if (reqOrigin && isAllowedNativeOrigin(reqOrigin)) {
-      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
-      res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader(
-        'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-Requested-With, X-Sec-Session'
-      );
-      res.setHeader('Access-Control-Expose-Headers', 'X-Sec-Encrypted, X-Sec-Rehandshake');
+    if (req.path === '/api/public/customer-lookup') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
+      }
+    } else {
+      const reqOrigin = String(req.get('origin') || '').trim();
+      if (reqOrigin && isAllowedNativeOrigin(reqOrigin)) {
+        res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-Requested-With, X-Sec-Session'
+        );
+        res.setHeader('Access-Control-Expose-Headers', 'X-Sec-Encrypted, X-Sec-Rehandshake');
+        if (req.method === 'OPTIONS') {
+          res.status(204).end();
+          return;
+        }
       }
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -2623,7 +2636,8 @@ export function createApiApp(): express.Express {
       req.path === '/sec/handshake' ||
       req.path === '/health' ||
       req.path === '/network/stream' ||
-      req.path === '/mobile-local/alerts'
+      req.path === '/mobile-local/alerts' ||
+      req.path === '/public/customer-lookup'
     ) {
       next();
       return;
@@ -2695,6 +2709,114 @@ export function createApiApp(): express.Express {
           employees: db.employees.length,
         },
         sheetsError: lastSheetsReadError || lastSheetsWriteError || null,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Public URL-only Customer Lookup API for external websites
+  // Usage: GET /api/public/customer-lookup?userId=<USER_ID>&mobile=<MOBILE>
+  // Returns ONLY Name, Package, and Expiry Date when BOTH User ID (or PPPoE username) and Mobile match.
+  app.get('/api/public/customer-lookup', async (req, res, next) => {
+    try {
+      const ip = getClientIp(req);
+      const rate = customerLookupLimiter.check(`lookup:${ip}`);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({
+          ok: false,
+          found: false,
+          error: `অতিরিক্ত রিকোয়েস্ট। ${rate.retryAfterSec} সেকেন্ড পরে আবার চেষ্টা করুন।`,
+        });
+        return;
+      }
+      customerLookupLimiter.hit(`lookup:${ip}`);
+
+      const rawUserId = String(
+        req.query.userId ??
+          req.query.userid ??
+          req.query.user_id ??
+          req.query.custId ??
+          req.query.cust_id ??
+          req.query.id ??
+          req.query.pppoe ??
+          req.query.username ??
+          ''
+      ).trim();
+      const rawMobile = String(
+        req.query.mobile ??
+          req.query.phone ??
+          req.query.number ??
+          req.query.mobileNumber ??
+          req.query.mobile_number ??
+          ''
+      ).trim();
+
+      const normalizedUserId = fromBengaliDigits(rawUserId).trim().toLowerCase().slice(0, 80);
+      const normalizedMobile = normalizeBdMobile(rawMobile);
+
+      if (!normalizedUserId || !rawMobile) {
+        res.status(400).json({
+          ok: false,
+          found: false,
+          error: 'User ID এবং Mobile নম্বর দুটোই দিতে হবে।',
+        });
+        return;
+      }
+
+      if (normalizedMobile.length < 10) {
+        res.status(400).json({
+          ok: false,
+          found: false,
+          error: 'সঠিক মোবাইল নম্বর দিন (কমপক্ষে ১০ সংখ্যা)।',
+        });
+        return;
+      }
+
+      if (
+        isSheetsDatabaseConfigured(db.appsScriptUrl) &&
+        (db.customers.length === 0 ||
+          (IS_SERVERLESS && Date.now() - lastHydratedAt > SERVERLESS_HYDRATE_TTL_MS))
+      ) {
+        await ensureHydrated({ pushIfEmpty: false });
+      }
+
+      const queryBaseUser = stripPppoeRealm(normalizedUserId);
+      const matched = db.customers.find((c) => {
+        const custMobile = normalizeBdMobile(c.mobile || '');
+        if (!custMobile || custMobile !== normalizedMobile) return false;
+
+        const custId = fromBengaliDigits(String(c.custId || '')).trim().toLowerCase();
+        if (custId && custId === normalizedUserId) return true;
+
+        const pppoe = String(c.pppoeUsername || '').trim().toLowerCase();
+        if (pppoe && pppoe === normalizedUserId) return true;
+        if (pppoe && queryBaseUser && stripPppoeRealm(pppoe) === queryBaseUser) return true;
+
+        return false;
+      });
+
+      if (!matched) {
+        res.status(404).json({
+          ok: false,
+          found: false,
+          error: 'এই User ID এবং Mobile নম্বরের সাথে কোনো গ্রাহক পাওয়া যায়নি।',
+        });
+        return;
+      }
+
+      const isoExp = parseFlexibleDate(matched.expDate) || String(matched.expDate || '').trim();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        found: true,
+        customer: {
+          name: String(matched.name || '').trim(),
+          package: String(matched.packageName || '').trim(),
+          expiryDate: isoExp,
+          expiryDateFormatted: isoExp ? formatLongDate(isoExp) : '—',
+        },
       });
     } catch (err) {
       next(err);
